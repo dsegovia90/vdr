@@ -381,6 +381,20 @@ mod tests {
     /// second. No recording, so nothing about a real voice is assumed beyond
     /// those textbook numbers.
     fn vowel(seconds: usize) -> Vec<f32> {
+        let mut out = source(48_000 * seconds);
+        for (i, sample) in out.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            // Syllables: up for most of each quarter second, a short dip between.
+            *sample *= (std::f32::consts::PI * (t * 4.0).fract()).sin().max(0.0).powf(0.5);
+        }
+        // Scaled to an ordinary speaking level.
+        let level = rms(&out);
+        out.iter_mut().for_each(|s| *s *= 0.1 / level);
+        out
+    }
+
+    /// The made-up voice with no shaping: `len` samples at 48 kHz.
+    fn source(len: usize) -> Vec<f32> {
         const RATE: f32 = 48_000.0;
         // Two-pole resonators at the first three formants of /a/.
         let formants = [(730.0f32, 90.0f32), (1_090.0, 110.0), (2_440.0, 170.0)];
@@ -393,8 +407,8 @@ mod tests {
             })
             .collect();
         let mut phase = 0.0f32;
-        let mut out = Vec::with_capacity(48_000 * seconds);
-        for i in 0..48_000 * seconds {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
             let t = i as f32 / RATE;
             let pitch = 120.0 + 20.0 * (2.0 * std::f32::consts::PI * 0.7 * t).sin();
             phase += pitch / RATE;
@@ -410,14 +424,69 @@ mod tests {
                 s[0] = y;
                 x = y;
             }
-            // Syllables: up for most of each quarter second, a short dip between.
-            let envelope = (std::f32::consts::PI * (t * 4.0).fract()).sin().max(0.0).powf(0.5);
-            out.push(x * envelope);
+            out.push(x);
         }
-        // Scaled to an ordinary speaking level.
-        let level = rms(&out);
-        out.iter_mut().for_each(|s| *s *= 0.1 / level);
         out
+    }
+
+    /// A short word the way a quick "yeah" goes: up in 20 ms, then dying
+    /// away, so it is loudest at its start. `level` is its RMS over its
+    /// length.
+    fn word(ms: usize, level: f32) -> Vec<f32> {
+        let mut out = source(48 * ms);
+        for (i, sample) in out.iter_mut().enumerate() {
+            let at = i as f32 / 48.0;
+            let rise = (at / 20.0).min(1.0);
+            let fall = (-(at - 20.0).max(0.0) / (ms as f32 / 4.0)).exp();
+            *sample *= rise * fall;
+        }
+        let measured = rms(&out);
+        out.iter_mut().for_each(|s| *s *= level / measured);
+        out
+    }
+
+    /// The whole of a peer's dot -- detector, loudness floor, hold -- over
+    /// `signal` in 20 ms stretches, as `net::audio` runs it.
+    fn dot(signal: &[f32]) -> Vec<bool> {
+        use crate::audio::{Floor, Talking, loudness};
+        let mut voice = VoiceActivity::new(48_000, 1);
+        let mut floor = Floor::default();
+        let mut talking = Talking::default();
+        let mut bytes = Vec::new();
+        signal
+            .chunks(960)
+            .map(|stretch| {
+                bytes.clear();
+                bytes.extend(stretch.iter().flat_map(|s| s.to_le_bytes()));
+                let heard = voice.hear(stretch);
+                let loud = floor.push(loudness(&bytes));
+                talking.hear(heard && loud)
+            })
+            .collect()
+    }
+
+    /// A short word after a second and a half of a quiet room, either
+    /// digital silence or a faint hiss, lights the dot, and for long enough
+    /// to see. Soft words are at or under the loudness bar on average: one
+    /// that fades fast is above it only for its first few frames, before the
+    /// detector has made up its mind. Asking for both in the same frame lit
+    /// nothing for the 120 ms ones here, which loudness alone used to light.
+    #[test]
+    fn a_short_word_lights_the_dot_long_enough_to_see() {
+        for hissing in [false, true] {
+            for level in [0.1f32, 0.02, 0.015] {
+                for ms in [120usize, 150, 200, 300] {
+                    let mut room = Hiss(7);
+                    let mut background = move || if hissing { room.next() * 0.003 } else { 0.0 };
+                    let mut signal: Vec<f32> = (0..72_000).map(|_| background()).collect();
+                    signal.extend(word(ms, level).into_iter().map(|s| s + background()));
+                    signal.extend((0..48_000).map(|_| background()));
+                    let lit = dot(&signal).iter().filter(|&&on| on).count();
+                    // Fifteen stretches is the 300 ms hold.
+                    assert!(lit >= 15, "{ms} ms at {level}, hiss {hissing}: lit for {lit} stretches");
+                }
+            }
+        }
     }
 
     #[test]

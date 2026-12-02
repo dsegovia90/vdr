@@ -31,7 +31,7 @@ use std::time::Duration;
 use moq_audio::{capture, decode, encode, playback};
 
 use crate::audio::catchup::{self, Catchup, Outcome};
-use crate::audio::{Controls, Speaking, Talking, VoiceActivity, loud_enough, loudness};
+use crate::audio::{Controls, Floor, Speaking, Talking, VoiceActivity, loudness};
 
 /// How far ahead newer audio has to be before a stalled group is abandoned.
 ///
@@ -375,6 +375,7 @@ async fn play(
     let mut talking = Talking::default();
     // Theirs alone, and new with each listener, like the sink.
     let mut voice = VoiceActivity::new(rate, channels);
+    let mut floor = Floor::default();
     // Released when this task ends *or is aborted*, which is how a peer leaving
     // mid-word stops counting as someone talking.
     let mut speaking = Speaking::new(stats.talking_flag());
@@ -451,7 +452,8 @@ async fn play(
         // Fed every frame, quiet or not, so the detector's sense of what came
         // before stays continuous.
         let heard = voice.hear(&samples);
-        speaking.set(talking.hear(heard && loud_enough(rms)));
+        let loud = floor.push(rms);
+        speaking.set(talking.hear(heard && loud));
         let late = audio_late.observe(frame.timestamp.as_micros() as u64, super::metrics::wall_us());
         decoded += 1;
         if decoded == REPORT_EVERY {

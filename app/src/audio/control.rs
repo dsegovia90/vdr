@@ -24,7 +24,8 @@ use crate::net::runtime::runtime;
 /// calibration is offered.
 ///
 /// For a peer it is a floor under the voice detector, not the whole test: a
-/// frame must hold a voice *and* be this loud. The detector does not care how
+/// frame must hold a voice, and it or one just before it must be this loud
+/// ([`Floor`]). The detector does not care how
 /// loud a voice is, so without the floor a television in the sender's next
 /// room, or what their echo canceller leaves of our own voice, could light
 /// their dot (inferred, not heard). Keeping the old bar also means the change
@@ -432,7 +433,7 @@ impl Talking {
     }
 
     /// Adds a frame that held a voice or did not, judged loud enough by
-    /// [`loud_enough`], and returns whether this reads as talking.
+    /// [`Floor`], and returns whether this reads as talking.
     pub(crate) fn hear(&mut self, talking: bool) -> bool {
         if talking {
             self.hold = self.full;
@@ -444,8 +445,41 @@ impl Talking {
 }
 
 /// Whether a frame of this loudness is loud enough to be someone talking.
-pub(crate) fn loud_enough(rms: f32) -> bool {
+fn loud_enough(rms: f32) -> bool {
     rms >= TALKING
+}
+
+/// Frames after a loud one that still count as loud enough: 100 ms.
+///
+/// **The voice detector answers late and a short word fades fast.** Measured
+/// on made-up words, the detector's answer turns to voice two to three 20 ms
+/// frames after the word's first loud frame. A quick, soft "yeah" can be above
+/// [`TALKING`] only in those first frames, so asking for voice and loudness
+/// in the *same* frame never lit the dot for it, where loudness alone used to.
+/// Five frames covers that delay with some to spare.
+const LOUD_WINDOW: u32 = 5;
+
+/// The loudness floor under a peer's voice detector, met by any frame in the
+/// last [`LOUD_WINDOW`] rather than only by the current one.
+#[derive(Debug)]
+pub(crate) struct Floor {
+    /// Frames since the last loud one.
+    quiet_for: u32,
+}
+
+impl Default for Floor {
+    /// Starts quiet: nothing heard yet is loud.
+    fn default() -> Self {
+        Self { quiet_for: LOUD_WINDOW }
+    }
+}
+
+impl Floor {
+    /// Adds one 20 ms frame's loudness and says whether the floor is met now.
+    pub(crate) fn push(&mut self, rms: f32) -> bool {
+        self.quiet_for = if loud_enough(rms) { 0 } else { self.quiet_for.saturating_add(1) };
+        self.quiet_for < LOUD_WINDOW
+    }
 }
 
 /// Loudness of one decoded frame, as RMS on a linear scale.
@@ -598,6 +632,21 @@ mod tests {
     fn the_floor_is_the_old_bar() {
         assert!(loud_enough(TALKING));
         assert!(!loud_enough(TALKING * 0.9));
+    }
+
+    #[test]
+    fn the_floor_starts_unmet() {
+        assert!(!Floor::default().push(0.0));
+    }
+
+    /// A word loud only at its start still meets the floor when the detector
+    /// catches up with it a few frames later, and not long after.
+    #[test]
+    fn a_loud_frame_meets_the_floor_for_the_window() {
+        let mut floor = Floor::default();
+        assert!(floor.push(0.1));
+        let met = (0..LOUD_WINDOW * 2).take_while(|_| floor.push(0.0)).count();
+        assert_eq!(met as u32, LOUD_WINDOW - 1);
     }
 
     #[test]
