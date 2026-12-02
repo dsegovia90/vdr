@@ -441,7 +441,7 @@ focus.
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
 | `channel.rs` | shared single-slot channel primitive |
-| `audio/` | `Controls` (mute, chosen devices, level), device enumeration, `catchup.rs` |
+| `audio/` | `Controls` (mute, chosen devices, level), device enumeration, `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector) |
 | `camera/hooks/` | chosen device, on/off, persistence, the stream and its watchdog |
 | `camera/pattern.rs` | the test pattern (`--test-pattern`): generated frames, and the thread that feeds them in where a camera's go |
 | `camera/frames.rs` | `FrameSlot`: newest-wins handoff, with its own neutral `Frame`/`Pixels` |
@@ -466,6 +466,6 @@ Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
-`camera/paint/fit.rs`, `audio/catchup.rs`, `components/layout.rs`,
+`camera/paint/fit.rs`, `audio/catchup.rs`, `audio/voice.rs`, `components/layout.rs`,
 `update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`) are where
 logic that can be tested without a window belongs.

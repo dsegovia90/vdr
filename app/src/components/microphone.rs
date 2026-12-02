@@ -116,8 +116,10 @@ pub fn MicControl(props: MicrophoneProps) -> Element {
             let spawned = std::thread::Builder::new()
                 .name("mic-meter".into())
                 .spawn(move || {
-                    // Our own tile's talking dot, by the same rule as everyone
-                    // else's, from the level we send (zero while muted).
+                    // Our own tile's talking dot, from the level we send (zero
+                    // while muted) and nothing else: this thread sees a level,
+                    // not samples, so there is nothing to run a voice detector
+                    // on. Typing can light this one, unlike a peer's.
                     let mut talking = Talking::every(POLL);
                     let mut sent: Option<Meter> = None;
                     loop {

@@ -31,7 +31,7 @@ use std::time::Duration;
 use moq_audio::{capture, decode, encode, playback};
 
 use crate::audio::catchup::{self, Catchup, Outcome};
-use crate::audio::{Controls, Speaking, Talking, loudness};
+use crate::audio::{Controls, Speaking, Talking, VoiceActivity, loud_enough, loudness};
 
 /// How far ahead newer audio has to be before a stalled group is abandoned.
 ///
@@ -133,7 +133,7 @@ pub(super) fn publish(
     // the periodic real frame among the near-empty ones being heard.
     //
     // Nothing here needs the bandwidth: one peer, one voice. And the talking
-    // indicator reads the decoded level instead, which is better anyway,
+    // indicator reads the decoded audio instead, which is better anyway,
     // because it works on a sender who has made the opposite choice.
     match engine {
         // Defaults are noise suppression and auto gain both on, which is what a
@@ -373,6 +373,8 @@ async fn play(
     let mut decoded = 0u32;
     let mut since = std::time::Instant::now();
     let mut talking = Talking::default();
+    // Theirs alone, and new with each listener, like the sink.
+    let mut voice = VoiceActivity::new(rate, channels);
     // Released when this task ends *or is aborted*, which is how a peer leaving
     // mid-word stops counting as someone talking.
     let mut speaking = Speaking::new(stats.talking_flag());
@@ -443,7 +445,13 @@ async fn play(
         }
         last_frame = Some(now);
         let rms = loudness(&frame.data);
-        speaking.set(talking.push(rms));
+        // The decoder emits little-endian `f32`, which is what the sink takes.
+        samples.clear();
+        samples.extend(frame.data.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)));
+        // Fed every frame, quiet or not, so the detector's sense of what came
+        // before stays continuous.
+        let heard = voice.hear(&samples);
+        speaking.set(talking.hear(heard && loud_enough(rms)));
         let late = audio_late.observe(frame.timestamp.as_micros() as u64, super::metrics::wall_us());
         decoded += 1;
         if decoded == REPORT_EVERY {
@@ -462,7 +470,7 @@ async fn play(
         // left" or "I joined" event whose loss could leave someone in another
         // subroom at full volume. Any change -- their presence, our click, the
         // slider, a reconnect -- lands on the next frame, about 20 ms later.
-        // Applied after `loudness` above, so their talking dot is unaffected,
+        // Applied after the talking check above, so their dot is unaffected,
         // and the quieter audio still goes into the mix the echo canceller
         // hears.
         let wanted = match &rooms {
@@ -474,9 +482,6 @@ async fn play(
             volume = wanted;
         }
 
-        // The decoder emits little-endian `f32`, which is what the sink takes.
-        samples.clear();
-        samples.extend(frame.data.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)));
         let silent = catchup::is_silent(rms, frame.activity);
         let outcome = catchup.process(&mut samples, depth, silent);
         let written = match outcome {

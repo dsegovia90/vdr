@@ -22,6 +22,14 @@ use crate::net::runtime::runtime;
 /// arriving from a sender that runs noise suppression sits well below it. The
 /// gap between the two is wide, which is why a plain threshold is enough and no
 /// calibration is offered.
+///
+/// For a peer it is a floor under the voice detector, not the whole test: a
+/// frame must hold a voice *and* be this loud. The detector does not care how
+/// loud a voice is, so without the floor a television in the sender's next
+/// room, or what their echo canceller leaves of our own voice, could light
+/// their dot (inferred, not heard). Keeping the old bar also means the change
+/// to voice detection only ever turns the dot off where it used to light, never
+/// on where it used to stay dark. For our own tile it is still the whole test.
 const TALKING: f32 = 0.02;
 
 /// How many frames the indicator stays on after the last one above threshold.
@@ -390,7 +398,9 @@ impl Drop for Speaking {
 /// so a peer with that setting off read as talking for as long as they were
 /// connected, and there was nothing a receiver could do about it. Loudness has
 /// no such asymmetry: it is a property of the audio rather than of how the
-/// other end was configured.
+/// other end was configured. So is voice, which is what a peer's dot asks
+/// about now ([`VoiceActivity`](super::voice::VoiceActivity)): loudness alone
+/// lit it for typing, a fan or a door.
 #[derive(Debug)]
 pub(crate) struct Talking {
     /// Frames left before the indicator goes out.
@@ -418,13 +428,24 @@ impl Talking {
 
     /// Adds a frame's loudness and returns whether this reads as talking.
     pub(crate) fn push(&mut self, rms: f32) -> bool {
-        if rms >= TALKING {
+        self.hear(rms >= TALKING)
+    }
+
+    /// Adds a frame that held a voice or did not, judged loud enough by
+    /// [`loud_enough`], and returns whether this reads as talking.
+    pub(crate) fn hear(&mut self, talking: bool) -> bool {
+        if talking {
             self.hold = self.full;
         } else {
             self.hold = self.hold.saturating_sub(1);
         }
         self.hold > 0
     }
+}
+
+/// Whether a frame of this loudness is loud enough to be someone talking.
+pub(crate) fn loud_enough(rms: f32) -> bool {
+    rms >= TALKING
 }
 
 /// Loudness of one decoded frame, as RMS on a linear scale.
@@ -561,6 +582,22 @@ mod tests {
             last = talking.push(0.0);
         }
         assert!(!last);
+    }
+
+    /// Voice in one frame of a stretch of silence lights the dot for the hold
+    /// and no longer: the same window as loudness had.
+    #[test]
+    fn one_voiced_frame_holds_for_the_hold() {
+        let mut talking = Talking::default();
+        assert!(talking.hear(true));
+        let on_for = (0..HOLD * 2).take_while(|_| talking.hear(false)).count();
+        assert_eq!(on_for as u32, HOLD - 1);
+    }
+
+    #[test]
+    fn the_floor_is_the_old_bar() {
+        assert!(loud_enough(TALKING));
+        assert!(!loud_enough(TALKING * 0.9));
     }
 
     #[test]
