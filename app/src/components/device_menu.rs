@@ -7,6 +7,8 @@
 
 use dioxus_native::prelude::*;
 
+use super::CaretIcon;
+
 /// Which device menu is open, if any -- one value for the whole page.
 ///
 /// **Shared, so switching menus is one click.** Each menu keeping its own open
@@ -72,15 +74,16 @@ pub fn DeviceMenu(props: DeviceMenuProps) -> Element {
             // below (z-5), so a click on the other menu's ▾ reaches it.
             button {
                 class: if open() {
-                    "relative z-[6] flex h-10 w-6 items-center justify-center rounded-md bg-neutral-700 text-xs text-neutral-200"
+                    "relative z-[6] flex h-10 w-6 items-center justify-center rounded-md bg-neutral-700 text-[rgb(229,229,229)]"
                 } else {
-                    "relative z-[6] flex h-10 w-6 items-center justify-center rounded-md text-xs text-neutral-400 hover:bg-neutral-800"
+                    "relative z-[6] flex h-10 w-6 items-center justify-center rounded-md text-[rgb(163,163,163)] hover:bg-neutral-800"
                 },
                 onclick: move |_| {
                     let next = if open() { None } else { Some(name.to_string()) };
                     current.set(next);
                 },
-                "\u{25BE}"
+                // Plain colours above, not palette shades: see `icons`.
+                CaretIcon {}
             }
             // **Mounted always, hidden while closed -- never removed.** The
             // layer and the panel have positive z-index, so blitz caches them
