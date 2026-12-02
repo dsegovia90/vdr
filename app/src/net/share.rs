@@ -79,6 +79,10 @@ pub struct ShareWish {
     /// the sharer's button reaches the share at once; set back to Standard
     /// whenever a share starts (see [`next_turn`]).
     quality: QualityChoice,
+    /// Bumped by each press of Change screen. The running share puts the
+    /// system's picker up again and swaps to what is picked, keeping the
+    /// screen it has until then (see [`pump`]).
+    switches: Arc<watch::Sender<u64>>,
 }
 
 impl ShareWish {
@@ -88,7 +92,20 @@ impl ShareWish {
             generation: Arc::default(),
             preview: FrameSlot::default(),
             quality: QualityChoice::default(),
+            switches: Arc::new(watch::Sender::new(0)),
         }
+    }
+
+    /// Asks the running share to let the person pick another screen with the
+    /// system's picker, without stopping what it shares meanwhile. Nothing
+    /// happens if no share runs, or while a pick is already up.
+    pub fn switch(&self) {
+        self.switches.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Where a call attempt's shares hear of [`switch`](Self::switch).
+    pub(super) fn switches(&self) -> watch::Receiver<u64> {
+        self.switches.subscribe()
     }
 
     /// The running share's quality, as last chosen.
@@ -240,6 +257,18 @@ pub fn lists() -> bool {
 /// moq-video's (`WAYLAND_DISPLAY` set).
 fn lists_sources(linux: bool, wayland: bool) -> bool {
     !(linux && wayland)
+}
+
+/// Whether the bar offers Change screen beside Share. Cheap, like [`lists`].
+pub fn offers_switch(sharing: bool) -> bool {
+    switches_here(sharing, lists())
+}
+
+/// Only while our share runs, and only where there is no list: a list's ▾
+/// already switches, and without one (Wayland) the only other way to another
+/// screen was Stop and Share again.
+fn switches_here(sharing: bool, lists: bool) -> bool {
+    sharing && !lists
 }
 
 /// Whether a window belongs to this app: "Vdr" as a bundle, "vdr" from a
@@ -482,6 +511,56 @@ fn encoder_config(
     config
 }
 
+/// Why a capture is opened, which decides whether the system may restore the
+/// screen it granted last time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    /// A person asked: Share pressed, a pick from the list, or Change screen.
+    Asked,
+    /// The same source again after it ended by itself (a resize, a
+    /// renegotiation), in the middle of a share.
+    Reopened,
+}
+
+impl Opening {
+    /// Whether the system's picker must be shown rather than the last grant
+    /// restored. On Wayland moq-video replays the portal's restore token on
+    /// every open, which is right for a reopen and wrong for a press: with a
+    /// token in hand the portal restores the last screen without a picker, so
+    /// a person could never choose another one until the app was restarted.
+    fn asks_afresh(self) -> bool {
+        self == Self::Asked
+    }
+
+    /// Readies the capture backend for this opening. Does nothing off
+    /// Wayland's portal.
+    fn prepare(self) {
+        if self.asks_afresh() {
+            moq_video::capture::forget_screen_grant();
+        }
+    }
+}
+
+/// The capture config for a share of `source`.
+fn capture_config(source: &ShareSource) -> moq_video::capture::Config {
+    let mut config = moq_video::capture::Config::default();
+    config.source = source.capture();
+    config.framerate = Some(share_rate());
+    config.cursor = true;
+    config
+}
+
+/// A pick of another screen, opened while the current one goes on.
+type Pick = std::pin::Pin<Box<dyn std::future::Future<Output = Result<moq_video::capture::Stream, moq_video::Error>>>>;
+
+/// Puts the system's picker up for another screen. Owns its config, so the
+/// share loop can hold it across frames.
+fn pick(source: &ShareSource) -> Pick {
+    let config = capture_config(source);
+    Opening::Asked.prepare();
+    Box::pin(async move { moq_video::capture::open(&config).await })
+}
+
 /// What went wrong, in words for the bar.
 fn problem(error: &moq_video::Error, macos: bool) -> String {
     match error {
@@ -515,6 +594,8 @@ pub(super) struct Call {
     pub metrics: Arc<Metrics>,
     /// The call's send budget, which the share reserves from and follows.
     pub link: adapt::Link,
+    /// Presses of Change screen (see [`ShareWish::switch`]).
+    pub switches: watch::Receiver<u64>,
 }
 
 /// One share in progress, from the serving task's side.
@@ -622,7 +703,14 @@ fn start(source: ShareSource, call: Call) -> Option<Running> {
                 tracing::warn!("[share] no runtime, so the screen cannot be shared");
                 return;
             };
-            runtime.block_on(share(source, call, turn, stopped));
+            {
+                // Dropped before `finished` is, on a panic too.
+                let _ended = Ended {
+                    local: call.local.clone(),
+                    turn,
+                };
+                runtime.block_on(share(source, call, turn, stopped));
+            }
             let _ = finished.send(());
         }
     });
@@ -635,17 +723,33 @@ fn start(source: ShareSource, call: Call) -> Option<Running> {
     }
 }
 
+/// Says our share is over when its thread ends, whichever way it ends.
+///
+/// **A panic included.** `share` says so itself on every path it returns by,
+/// but a panic skips that, and a `sharing` left on keeps the button green: a
+/// press then only stops a share that is not there, and nothing but leaving
+/// the call (which ends every turn) gave the button back.
+struct Ended {
+    local: Arc<PeerStats>,
+    turn: u64,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.local.set_own_sharing(self.turn, false);
+    }
+}
+
 /// Opens the capture, or reports why not. `None` when stopped first or refused.
 async fn open(
     source: &ShareSource,
+    opening: Opening,
     stop: &mut oneshot::Receiver<()>,
     local: &PeerStats,
     turn: u64,
 ) -> Option<moq_video::capture::Stream> {
-    let mut config = moq_video::capture::Config::default();
-    config.source = source.capture();
-    config.framerate = Some(share_rate());
-    config.cursor = true;
+    let config = capture_config(source);
+    opening.prepare();
     // Raced against the stop: on macOS the open can sit behind the permission
     // alert, on Wayland behind the portal's picker.
     tokio::select! {
@@ -683,9 +787,12 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
         quality: chosen,
         metrics,
         link,
+        mut switches,
     } = call;
+    // A press of Change screen before this share began is not for it.
+    switches.borrow_and_update();
     let fail = |text: String| local.set_own_share_problem(turn, text);
-    let Some(mut stream) = open(&source, &mut stop, &local, turn).await else {
+    let Some(mut stream) = open(&source, Opening::Asked, &mut stop, &local, turn).await else {
         return;
     };
     let (width, height) = share_size(stream.width(), stream.height());
@@ -797,6 +904,7 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
             metrics: &metrics,
             lane: &lane,
             reservation: &reservation,
+            switches: &mut switches,
         })
         .await;
         rate.abort();
@@ -852,6 +960,8 @@ struct Steering<'a> {
     lane: &'a adapt::Lane,
     /// The share's claim on the link, moved with its ceiling.
     reservation: &'a moq_net::bandwidth::Reservation,
+    /// Presses of Change screen.
+    switches: &'a mut watch::Receiver<u64>,
 }
 
 /// Replaces the encoder with one for `width` x `height` at `quality`, on the
@@ -916,6 +1026,25 @@ fn retarget(
     rate
 }
 
+/// The share was told to stop while it waited.
+struct Stopped;
+
+/// Waits for a pick that was up when the shared screen ended. `Ok(None)` if
+/// the person cancelled it or it failed. On `Err` the stop has been taken and
+/// must not be polled again: return.
+async fn settle(
+    pending: Pick,
+    stop: &mut oneshot::Receiver<()>,
+) -> Result<Option<moq_video::capture::Stream>, Stopped> {
+    tracing::info!("[share] the shared screen ended while another was being picked; waiting for the pick");
+    tokio::select! {
+        _ = stop => Err(Stopped),
+        picked = pending => Ok(picked
+            .map_err(|error| tracing::info!("[share] no other screen picked: {error:#}"))
+            .ok()),
+    }
+}
+
 /// Reads, encodes and publishes until stopped or the source is gone.
 ///
 /// `Ok` for an ending that is nobody's fault: a stop, or the source going away
@@ -939,6 +1068,7 @@ async fn pump(
         metrics,
         lane,
         reservation,
+        switches,
     } = steering;
     let current = |local: &PeerStats| local.share_is_current(turn);
     // The rate the encoder is at, so a target it is already at is not sent
@@ -956,7 +1086,36 @@ async fn pump(
     let mut since = Instant::now();
     // The first picture of a new encoder is a keyframe.
     let mut keyed = Instant::now();
+    // The picker Change screen put up, while it is up. **Awaited beside the
+    // frames, not instead of them**: a person can take many seconds to
+    // choose, and the room goes on seeing the screen already shared until
+    // they do. If they cancel, that screen simply goes on.
+    let mut picking: Option<Pick> = None;
+    // Whether Change screen can still reach us; the bar's side never goes
+    // while the app runs, but a closed channel must not wake the loop forever.
+    let mut switchable = true;
+    // A new capture to take over from the current one: the same source
+    // reopened, or another screen picked.
+    let mut incoming: Option<moq_video::capture::Stream> = None;
     loop {
+        if let Some(fresh) = incoming.take() {
+            // The old capture goes here, closing its portal session.
+            *stream = fresh;
+            last = None;
+            let (width, height) = share_size(stream.width(), stream.height());
+            if (width, height) != (config.width, config.height) {
+                let before = opened_at(config);
+                rebuild(encoder, producer, config, (width, height), using, metrics)?;
+                keyed = Instant::now();
+                // The rate follows the size, so a resize can move the cap.
+                let cap = share_bitrate(width, height, using);
+                rate = retarget(encoder, lane, reservation, before, cap, current(local).then_some(metrics));
+                if current(local) {
+                    metrics.set_share_cap_kbps((cap / 1000) as u32);
+                }
+                tracing::info!("[share] source now {width}x{height}");
+            }
+        }
         // Never waits past a keyframe that is due, so a still screen re-sends
         // its last frame as that keyframe, on time.
         let wait = HEARTBEAT
@@ -964,6 +1123,34 @@ async fn pump(
             .max(Duration::from_millis(10));
         let read = tokio::select! {
             _ = &mut *stop => return Ok(()),
+            changed = switches.changed(), if switchable && picking.is_none() => {
+                match changed {
+                    Ok(()) => {
+                        tracing::info!("[share] asking for another screen");
+                        picking = Some(pick(source));
+                    }
+                    Err(_) => switchable = false,
+                }
+                continue;
+            }
+            picked = async { picking.as_mut().expect("polled only while picking").await }, if picking.is_some() => {
+                picking = None;
+                match picked {
+                    Ok(fresh) => {
+                        tracing::info!("[share] switching to {}", fresh.label());
+                        incoming = Some(fresh);
+                    }
+                    // The portal's refusal: the person closed or cancelled
+                    // its picker.
+                    Err(moq_video::Error::PermissionDenied(_)) => {
+                        tracing::info!("[share] no other screen picked; still sharing {}", stream.label());
+                    }
+                    Err(error) => {
+                        tracing::warn!("[share] could not open another screen, still sharing {}: {error:#}", stream.label());
+                    }
+                }
+                continue;
+            }
             read = tokio::time::timeout(wait, stream.read()) => read,
         };
         // Whether this frame is new: only new ones reach our card's preview.
@@ -984,33 +1171,37 @@ async fn pump(
             // A benign end (a resize, a renegotiation): reopen once, the same
             // source, on the same broadcast.
             Ok(Ok(None)) => {
+                // A pick that is up is what the person wants next, so it is
+                // waited for rather than raced by a reopen for the portal.
+                if let Some(pending) = picking.take() {
+                    match settle(pending, stop).await {
+                        Err(Stopped) => return Ok(()),
+                        Ok(Some(fresh)) => {
+                            incoming = Some(fresh);
+                            continue;
+                        }
+                        Ok(None) => {}
+                    }
+                }
                 if reopened.is_some_and(|at| at.elapsed() < REOPEN_WINDOW) {
                     return Ok(());
                 }
                 reopened = Some(Instant::now());
                 tracing::info!("[share] {} ended; reopening it", source.key());
-                let Some(fresh) = open(source, stop, local, turn).await else {
+                let Some(fresh) = open(source, Opening::Reopened, stop, local, turn).await else {
                     return Ok(());
                 };
-                *stream = fresh;
-                last = None;
-                let (width, height) = share_size(stream.width(), stream.height());
-                if (width, height) != (config.width, config.height) {
-                    let before = opened_at(config);
-                    rebuild(encoder, producer, config, (width, height), using, metrics)?;
-                    keyed = Instant::now();
-                    // The rate follows the size, so a resize can move the cap.
-                    let cap = share_bitrate(width, height, using);
-                    rate = retarget(encoder, lane, reservation, before, cap, current(local).then_some(metrics));
-                    if current(local) {
-                        metrics.set_share_cap_kbps((cap / 1000) as u32);
-                    }
-                    tracing::info!("[share] source now {width}x{height}");
-                }
+                incoming = Some(fresh);
                 continue;
             }
             Ok(Err(error)) => {
                 tracing::info!("[share] the source is gone: {error:#}");
+                if let Some(pending) = picking.take() {
+                    if let Ok(Some(fresh)) = settle(pending, stop).await {
+                        incoming = Some(fresh);
+                        continue;
+                    }
+                }
                 return Ok(());
             }
         };
@@ -1247,6 +1438,55 @@ mod tests {
         assert!(wish.get().is_some());
         wish.clear_if(&ShareSource::Display(None));
         assert_eq!((wish.generation(), wish.get()), (start + 2, None));
+    }
+
+    #[test]
+    fn a_press_asks_afresh_and_a_reopen_may_restore() {
+        assert!(Opening::Asked.asks_afresh(), "a person's press puts the picker up");
+        assert!(!Opening::Reopened.asks_afresh(), "the same screen reopened mid-share keeps its grant");
+    }
+
+    #[test]
+    fn change_screen_shows_only_while_sharing_without_a_list() {
+        assert!(switches_here(true, false), "sharing on Wayland");
+        assert!(!switches_here(false, false), "nothing to change before a share");
+        assert!(!switches_here(true, true), "a list's arrow switches instead");
+        assert!(!switches_here(false, true));
+    }
+
+    #[test]
+    fn a_share_hears_only_switches_made_while_it_runs() {
+        let wish = ShareWish::new();
+        let mut switches = wish.switches();
+        wish.switch();
+        // What a share does as it starts.
+        switches.borrow_and_update();
+        assert!(!switches.has_changed().unwrap(), "a press before the share is not for it");
+        wish.switch();
+        assert!(switches.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_share_thread_that_ends_says_so_even_by_panicking() {
+        let local = Arc::new(PeerStats::default());
+        local.begin_share(7);
+        local.set_own_sharing(7, true);
+        let ended = std::thread::spawn({
+            let local = local.clone();
+            move || {
+                let _ended = Ended { local, turn: 7 };
+                panic!("a share thread failing");
+            }
+        })
+        .join();
+        assert!(ended.is_err());
+        assert!(!local.sharing(), "the button is not left on");
+
+        // A replaced share's thread cannot turn the next one off.
+        local.begin_share(8);
+        local.set_own_sharing(8, true);
+        drop(Ended { local: local.clone(), turn: 7 });
+        assert!(local.sharing());
     }
 
     #[test]

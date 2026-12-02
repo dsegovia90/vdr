@@ -167,7 +167,10 @@ focus.
     taps the samples it encodes (`PublicationOptions::tap`), which is how our
     own tile's talking dot hears us by the same rule as everyone else's.
   - `moq-video`: its PipeWire capture dropped every DMA-BUF frame from
-    Hyprland's portal.
+    Hyprland's portal. It also replays the portal's restore token on every
+    open, so a second share silently got the first one's screen;
+    `capture::forget_screen_grant` lets `net/share.rs` ask afresh when a
+    person asks, and only then.
   - `blitz-dom`: hit-testing a node that was just removed panicked. It also keeps
     scrollbar thumbs visible wherever content overflows (blitz fades them out
     until a scroll); the `scrollbars` feature on `dioxus-native` turns them on.

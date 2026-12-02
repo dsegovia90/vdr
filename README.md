@@ -188,7 +188,10 @@ the relay is down: that run answers `1`. Over `http(s)` it needs no key; over
   the room, beside the sharer's camera. While you share, *Sharpen* beside
   the Share button lets a large screen (1080p and up) use up to 6 Mbps of
   upload instead of 2.5, for crisper text; press it again to go back. Every
-  share starts without it.
+  share starts without it. On Wayland your desktop's own picker chooses the
+  screen each time you press Share, and *Change screen* beside it, while you
+  share, opens that picker again; the room keeps seeing the current screen
+  until you pick another, and cancelling the picker changes nothing.
 - **Mute and camera off** are in the bar and shown on your tile to the room.
 
 ### Settings and keyboard shortcuts

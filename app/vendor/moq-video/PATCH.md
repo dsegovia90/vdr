@@ -2,8 +2,9 @@
 
 The crate as published on crates.io (MIT OR Apache-2.0, see `Cargo.toml`),
 vendored unchanged in its own commit. Every change is in
-`src/capture/pipewire.rs` and marked `vid patch`, so the diff against that
-commit is the whole patch.
+`src/capture/pipewire.rs` or `src/capture/mod.rs` and marked `vid patch`, so
+the diff against that commit is the whole patch. There are two: the DMA-BUF
+chunk size (below) and forgetting the screen grant (at the end).
 
 ## The bug: Wayland screen share never starts on Hyprland
 
@@ -61,3 +62,33 @@ xdph source as the reference:
 <https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/master/src/portals/Screencopy.cpp>.
 Drop the vendored copy and the `[patch.crates-io]` entry in `app/Cargo.toml`
 once a release carries a fix.
+
+## Second patch: a person cannot pick another screen on Wayland
+
+**Symptom (reported, not reproduced here).** On Wayland, someone who stops
+sharing and presses Share again cannot choose a different screen.
+
+**Cause (read in the source; inferred for the reporter's machine).**
+`pipewire::open` keeps the portal's restore token in a process-wide
+`RESTORE_TOKEN`, asks with `PersistMode::Application`, and replays the token on
+every open. That exists for `publish_capture`, which closes the capture while
+nobody watches and reopens it on demand without a dialog. The token is
+forgotten only when the compositor ends the stream; our own teardown never
+reaches that path. The ScreenCast portal's spec says a restore token is single
+use and the Start response carries a new one, so the chain never breaks:
+every later open restores the same screen with no picker, for the life of the
+process. xdg-desktop-portal-hyprland issues a token only when the selection
+allows one (`SELECTION.allowToken`, from its picker), and a restored selection
+sets `allowToken` again (read in `src/portals/Screencopy.cpp`, master), so on
+Hyprland this happens once a token has been allowed.
+
+**The patch.** `capture::forget_screen_grant()` (in `mod.rs`, public on every
+platform, a no-op without the `pipewire` feature) calls
+`pipewire::forget_grant()`, which clears `RESTORE_TOKEN`. vid calls it before
+an open a person asked for, and not before reopening the same screen in the
+middle of a share. Upstream's own `publish_capture` never calls it, so its
+behaviour is unchanged.
+
+**Leaving.** Upstream could take the choice in `Config` instead of a global;
+until a release offers some way to ask afresh, keep this.
+

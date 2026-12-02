@@ -62,6 +62,13 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// capture session (and its `Stream`) is torn down between opens.
 static RESTORE_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
+// vid patch: lets a caller that opens a screen because a person asked for one
+// drop the grant, so the next `open` puts the picker up instead of silently
+// restoring the screen chosen last time. See `capture::forget_screen_grant`.
+pub(super) fn forget_grant() {
+	*RESTORE_TOKEN.lock().unwrap() = None;
+}
+
 fn err(ctx: &str, e: impl std::fmt::Display) -> Error {
 	Error::Codec(anyhow::anyhow!("{ctx}: {e}"))
 }
