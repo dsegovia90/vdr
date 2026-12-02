@@ -130,6 +130,37 @@ pub struct PublicationOptions {
 	pub encode: Options,
 	/// The shared clock used to align this track with concurrent media.
 	pub clock: moq_mux::Clock,
+	/// vid patch, not in moq-audio 0.1.21: hears every buffer the encoder is
+	/// given, after the capture processing chain. `None` changes nothing.
+	pub tap: Option<Tap>,
+}
+
+/// vid patch, not in moq-audio 0.1.21: what a [`Tap`] is told.
+///
+/// Both calls run on the driver's task, never on the device's realtime
+/// callback, and in the order the driver makes them. They must not block or
+/// take long: the next buffer waits for them.
+pub trait SampleTap: Send + Sync {
+	/// One buffer of interleaved `f32` samples, exactly as it goes to the
+	/// encoder and is measured for [`Publication::level`]. Its length is
+	/// whatever the device delivered, so not a fixed duration.
+	fn samples(&self, samples: &[f32], sample_rate: u32, channels: u32);
+
+	/// The input stopped delivering samples: closed, muted, waiting for a
+	/// listener, failed or ended. Called wherever the level drops to zero, and
+	/// possibly more than once in a row.
+	fn silence(&self);
+}
+
+/// vid patch, not in moq-audio 0.1.21: a shared [`SampleTap`] for
+/// [`PublicationOptions::tap`].
+#[derive(Clone)]
+pub struct Tap(pub Arc<dyn SampleTap>);
+
+impl fmt::Debug for Tap {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Tap").finish_non_exhaustive()
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +271,7 @@ impl Publication {
 			track: Some(Track::Reserved(reserved)),
 			encode: options.encode,
 			clock: options.clock,
+			tap: options.tap,
 			supervisor,
 			desired: desired_tx.consume(),
 			state: state_tx,
@@ -342,6 +374,8 @@ pub struct Driver<E: CatalogExt = ()> {
 	/// The codec settings the rendition is built from once the layout is known.
 	encode: Options,
 	clock: moq_mux::Clock,
+	/// vid patch: see [`PublicationOptions::tap`].
+	tap: Option<Tap>,
 	supervisor: Supervisor,
 	desired: kio::Consumer<Desired>,
 	state: kio::Producer<PublishedState>,
@@ -495,6 +529,8 @@ impl<E: CatalogExt> Driver<E> {
 				continue;
 			}
 
+			// vid patch: the layout the encoder is given, for the tap.
+			let layout = self.supervisor.layout;
 			let event = {
 				// Borrow the field, not all of `self`: the select below needs the rest.
 				let producer = self
@@ -510,6 +546,7 @@ impl<E: CatalogExt> Driver<E> {
 					state: &self.state,
 					level: &self.level,
 					device: None,
+					tap: self.tap.as_ref().zip(layout),
 				};
 				tokio::select! {
 					biased;
@@ -599,6 +636,10 @@ impl<E: CatalogExt> Driver<E> {
 
 	/// The meter reads zero whenever no supervisor is delivering samples.
 	fn silence(&self) {
+		// vid patch: the tap hears it too.
+		if let Some(tap) = &self.tap {
+			tap.0.silence();
+		}
 		if let Ok(mut level) = self.level.write()
 			&& *level != Level::default()
 		{
@@ -829,6 +870,8 @@ struct EncoderOutput<'a, E: CatalogExt> {
 	state: &'a kio::Producer<PublishedState>,
 	level: &'a kio::Producer<Level>,
 	device: Option<capture::Device>,
+	/// vid patch: the tap, with the layout of what `write` is given.
+	tap: Option<(&'a Tap, capture::Layout)>,
 }
 
 impl<E: CatalogExt> Output for EncoderOutput<'_, E> {
@@ -870,6 +913,10 @@ impl<E: CatalogExt> Output for EncoderOutput<'_, E> {
 
 	fn write(&mut self, samples: capture::Samples, timestamp_us: u64) -> Result<(), Error> {
 		self.publish_level(Level::measure(&samples.data));
+		// vid patch: the same samples the level was just measured on.
+		if let Some((tap, layout)) = self.tap {
+			tap.0.samples(&samples.data, layout.sample_rate, layout.channels);
+		}
 		self.producer.write(&frame(&samples.data, timestamp_us)?)
 	}
 }
@@ -887,6 +934,10 @@ impl<E: CatalogExt> EncoderOutput<'_, E> {
 
 	/// Drop the meter to zero whenever the input is not delivering samples.
 	fn silence(&self) {
+		// vid patch: the tap hears it too.
+		if let Some((tap, _)) = self.tap {
+			tap.0.silence();
+		}
 		self.publish_level(Level::default());
 	}
 }
@@ -1655,6 +1706,55 @@ mod tests {
 		publication.stop();
 		wait_for(&mut publication, Status::Stopped).await;
 		assert_eq!(publication.level(), Level::default());
+
+		drop(publication);
+		task.await.unwrap().unwrap();
+	}
+
+	/// vid patch: the tap hears the buffer the level is measured on, and
+	/// hears the input close wherever the level is zeroed.
+	#[tokio::test]
+	async fn the_tap_hears_samples_and_silence() {
+		#[derive(Default)]
+		struct Recorder {
+			samples: std::sync::Mutex<Vec<f32>>,
+			silences: AtomicUsize,
+		}
+		impl SampleTap for Recorder {
+			fn samples(&self, samples: &[f32], _sample_rate: u32, _channels: u32) {
+				self.samples.lock().unwrap().extend_from_slice(samples);
+			}
+			fn silence(&self) {
+				self.silences.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+
+		let (events, input) = stream(None);
+		let (mut publication, driver, source, _subscription, _catalog) = setup_publication([Open::Stream(input)]).await;
+		let recorder = Arc::new(Recorder::default());
+		let driver = Driver {
+			tap: Some(Tap(recorder.clone())),
+			..driver
+		};
+		let task = tokio::spawn(driver.run_with(source));
+		wait_for(&mut publication, Status::Live).await;
+
+		events
+			.try_push(Ok(capture::Samples::plain(vec![0.5, -0.5], false)))
+			.unwrap();
+		tokio::time::timeout(Duration::from_secs(1), async {
+			while recorder.samples.lock().unwrap().is_empty() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the tap heard nothing");
+		assert_eq!(*recorder.samples.lock().unwrap(), vec![0.5, -0.5]);
+
+		let before = recorder.silences.load(Ordering::Relaxed);
+		publication.stop();
+		wait_for(&mut publication, Status::Stopped).await;
+		assert!(recorder.silences.load(Ordering::Relaxed) > before, "stopping was not heard");
 
 		drop(publication);
 		task.await.unwrap().unwrap();

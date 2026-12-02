@@ -1,8 +1,9 @@
 # vid's patch to moq-audio 0.1.21
 
 The crate as published on crates.io (MIT OR Apache-2.0, see `Cargo.toml`),
-vendored unchanged in its own commit. Every change is in `src/aec.rs` and
-marked `vid patch`, so the diff against that commit is the whole patch.
+vendored unchanged in its own commit. Every change is in `src/aec.rs`,
+`src/encode/capture.rs` and `src/encode/mod.rs`, and marked `vid patch`, so
+the diff against that commit is the whole patch.
 
 **Moved from 0.0.22 to 0.1.21 on 2026-11-06.** Upstream renamed `Canceller`
 to `Control` (with a crate-private `Attachment` for the microphone side); the
@@ -63,6 +64,36 @@ reading these from another thread would leak about 10 ms of echo each time.
 Instead the callback copies them into separate small slots once a second,
 while it already holds the lock, again with `try_lock`. Everything copied is
 plain numbers, so nothing allocates on the audio thread.
+
+## 3. A tap on the samples the encoder is given
+
+**What.** `encode::PublicationOptions::tap: Option<encode::Tap>`, a shared
+`encode::SampleTap` with two calls:
+
+- `samples(&[f32], sample_rate, channels)`, from `EncoderOutput::write`, with
+  the very buffer `Publication::level` is measured on, just before it is
+  encoded: after echo cancellation, noise suppression and gain, and after the
+  driver's conversion to the published layout.
+- `silence()`, wherever the level is set to zero (both `silence` functions):
+  input closed, muted, waiting for a listener, failed, ended.
+
+Both run on the driver's task, not the device's realtime callback. `None`,
+the default, changes nothing.
+
+**Why.** vid shows a talking dot on your own tile, and it should follow the
+same rule as everyone else's: a voice detector on the audio, not loudness
+alone. The crate gives out only the level, and the only other way to the
+processed samples is to subscribe to our own track, which counts as a
+listener and so keeps the microphone open whenever a call is up, even with
+nobody listening.
+
+**Buffer sizes are not fixed** at that point: one per device callback,
+converted, cut to at most 4096 frames (`capture/buffer.rs`). The crate's
+comments call 10 ms the common callback cadence; vid's side measures time
+from the sample count rather than assume it.
+
+**Leaving.** Not upstream in any form. Needs its own upstream PR, or another
+way to the processed samples, before the vendored copy can go.
 
 ## Leaving
 
