@@ -31,3 +31,6 @@ pub use producer::{Options, Producer};
 
 #[cfg(feature = "capture")]
 pub use capture::{Driver, Level, Publication, PublicationOptions, State, Status, publish_capture};
+// vid patch: the sample tap.
+#[cfg(feature = "capture")]
+pub use capture::{SampleTap, Tap};

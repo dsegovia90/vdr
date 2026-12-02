@@ -11,9 +11,11 @@
 pub(crate) mod catchup;
 mod control;
 mod devices;
+mod voice;
 
 pub use control::{Controls, Crosstalk, MicStatus};
 pub(crate) use control::{loudness, Speaking, Talking};
+pub(crate) use voice::Speech;
 pub use devices::{
     use_microphones_provider, use_outputs_provider, use_shared_microphones, use_shared_outputs,
 };

@@ -11,9 +11,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use moq_audio::{capture, encode, playback};
 
+use super::voice::Speech;
 use crate::net::runtime::runtime;
 
 /// Loudness, as RMS on a linear scale, above which a frame counts as speech.
@@ -22,6 +24,15 @@ use crate::net::runtime::runtime;
 /// arriving from a sender that runs noise suppression sits well below it. The
 /// gap between the two is wide, which is why a plain threshold is enough and no
 /// calibration is offered.
+///
+/// It is a floor under the voice detector, not the whole test: a stretch
+/// must hold a voice, and it or one just before it must be this loud
+/// ([`Floor`]). The detector does not care how
+/// loud a voice is, so without the floor a television in the sender's next
+/// room, or what their echo canceller leaves of our own voice, could light
+/// their dot (inferred, not heard). Keeping the old bar also means the change
+/// to voice detection only ever turns the dot off where it used to light, never
+/// on where it used to stay dark. Our own tile follows the same rule.
 const TALKING: f32 = 0.02;
 
 /// How many frames the indicator stays on after the last one above threshold.
@@ -137,6 +148,9 @@ pub struct Controls {
     mic: Mutex<Mic>,
     output: Mutex<Output>,
     crosstalk: Mutex<Crosstalk>,
+    /// Whether we are talking, heard on what we send. Outlives each call's
+    /// publication, like the rest of this.
+    own: Arc<OwnVoice>,
 }
 
 impl PartialEq for Controls {
@@ -207,6 +221,20 @@ impl Controls {
             .ok()
             .and_then(|mic| mic.publication.as_ref().map(|p| p.level().rms()))
             .unwrap_or(0.0)
+    }
+
+    /// Whether we have talked since the last time this was asked: a voice in
+    /// what we send, loud enough, by the same rule as a peer's dot. Asking
+    /// clears it, so a word shorter than the asker's interval still counts
+    /// once. False while the input is closed, which includes muted.
+    pub(crate) fn talked(&self) -> bool {
+        self.own.heard.swap(false, Ordering::Relaxed)
+    }
+
+    /// The tap for a new publication: hears our microphone after echo
+    /// cancellation and noise suppression, the samples the encoder is given.
+    pub(crate) fn voice_tap(&self) -> encode::Tap {
+        encode::Tap(self.own.clone())
     }
 
     /// What the microphone is doing.
@@ -343,6 +371,56 @@ async fn switch_output(engine: playback::Engine, device: Option<String>) {
     }
 }
 
+/// Our own voice detector, run on the microphone's samples where the capture
+/// driver hands them to the encoder.
+///
+/// **On the capture driver's thread, so nothing here may wait or allocate
+/// per buffer.** The detector is built on the first buffer and only reset
+/// after that. The lock is only ever taken from that one thread, and with
+/// `try_lock`, so it never waits; the interface reads the atomic.
+/// Each detector frame puts about 4 KB on that thread's stack (the crate's
+/// working arrays), which a thread's default stack holds easily (inferred).
+#[derive(Default)]
+struct OwnVoice {
+    speech: Mutex<Option<Speech>>,
+    /// Talking heard since the interface last asked. Set, never cleared,
+    /// by a buffer; cleared by asking and by silence.
+    heard: AtomicBool,
+    /// The input closed since the last buffer, so the next one starts over.
+    closed: AtomicBool,
+}
+
+impl encode::SampleTap for OwnVoice {
+    fn samples(&self, samples: &[f32], rate: u32, channels: u32) {
+        let Ok(mut speech) = self.speech.try_lock() else { return };
+        let channels = channels as usize;
+        let speech = match &mut *speech {
+            Some(speech) if speech.fits(rate, channels) => {
+                // Reopened after a mute or a change of input: the last word
+                // heard before must not light the dot now.
+                if self.closed.swap(false, Ordering::Relaxed) {
+                    speech.restart();
+                }
+                speech
+            }
+            // The first buffer, or an input of another shape: the one
+            // allocation, not repeated per buffer.
+            slot => {
+                self.closed.store(false, Ordering::Relaxed);
+                slot.insert(Speech::new(rate, channels))
+            }
+        };
+        if speech.hear(samples) {
+            self.heard.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn silence(&self) {
+        self.heard.store(false, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Relaxed);
+    }
+}
+
 /// One peer's talking dot, which goes out however their audio task ends.
 ///
 /// **A guard, because a peer's audio task does not get to finish.** A peer
@@ -390,7 +468,9 @@ impl Drop for Speaking {
 /// so a peer with that setting off read as talking for as long as they were
 /// connected, and there was nothing a receiver could do about it. Loudness has
 /// no such asymmetry: it is a property of the audio rather than of how the
-/// other end was configured.
+/// other end was configured. So is voice, which is what a peer's dot asks
+/// about now ([`VoiceActivity`](super::voice::VoiceActivity)): loudness alone
+/// lit it for typing, a fan or a door.
 #[derive(Debug)]
 pub(crate) struct Talking {
     /// Frames left before the indicator goes out.
@@ -416,14 +496,58 @@ impl Talking {
         Self { hold: 0, full }
     }
 
-    /// Adds a frame's loudness and returns whether this reads as talking.
-    pub(crate) fn push(&mut self, rms: f32) -> bool {
-        if rms >= TALKING {
+    /// Adds a frame that held a voice or did not, judged loud enough by
+    /// [`Floor`], and returns whether this reads as talking.
+    pub(crate) fn hear(&mut self, talking: bool) -> bool {
+        if talking {
             self.hold = self.full;
         } else {
             self.hold = self.hold.saturating_sub(1);
         }
         self.hold > 0
+    }
+}
+
+/// Whether a frame of this loudness is loud enough to be someone talking.
+fn loud_enough(rms: f32) -> bool {
+    rms >= TALKING
+}
+
+/// How long after a loud stretch the floor still counts as met.
+///
+/// **The voice detector answers late and a short word fades fast.** Measured
+/// on made-up words, the detector's answer turns to voice two to three 20 ms
+/// frames after the word's first loud frame. A quick, soft "yeah" can be above
+/// [`TALKING`] only in those first frames, so asking for voice and loudness
+/// in the *same* frame never lit the dot for it, where loudness alone used to.
+/// A hundred milliseconds covers that delay with some to spare.
+///
+/// A duration rather than a count of calls, because the two callers hear
+/// different lengths: a peer's decoded audio in 20 ms frames, our microphone
+/// in whatever buffers the device delivers.
+const LOUD_WINDOW: Duration = Duration::from_millis(100);
+
+/// The loudness floor under the voice detector, met by anything loud in the
+/// last [`LOUD_WINDOW`] rather than only by what is heard now.
+#[derive(Debug)]
+pub(crate) struct Floor {
+    /// How long since the end of the last loud stretch.
+    quiet_for: Duration,
+}
+
+impl Default for Floor {
+    /// Starts quiet: nothing heard yet is loud.
+    fn default() -> Self {
+        Self { quiet_for: LOUD_WINDOW }
+    }
+}
+
+impl Floor {
+    /// Adds one stretch of audio, `length` long, and says whether the floor
+    /// is met now.
+    pub(crate) fn push(&mut self, rms: f32, length: Duration) -> bool {
+        self.quiet_for = if loud_enough(rms) { Duration::ZERO } else { self.quiet_for.saturating_add(length) };
+        self.quiet_for < LOUD_WINDOW
     }
 }
 
@@ -455,13 +579,102 @@ mod tests {
         let mut talking = Talking::default();
         let mut last = false;
         for rms in frames {
-            last = talking.push(rms);
+            last = talking.hear(loud_enough(rms));
         }
         last
     }
 
     fn pcm(samples: &[f32]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    /// A word in 10 ms stereo buffers, as a microphone delivers them.
+    fn spoken(controls: &Controls, word: &[f32]) {
+        let tap = controls.voice_tap();
+        let mut buffer = Vec::with_capacity(960);
+        for chunk in word.chunks(480) {
+            buffer.clear();
+            buffer.extend(chunk.iter().flat_map(|&s| [s, s]));
+            tap.0.samples(&buffer, 48_000, 2);
+        }
+    }
+
+    /// A made-up "ah" (a pulse train through three vowel resonances) at an
+    /// ordinary speaking level, after a moment of silence.
+    fn ah() -> Vec<f32> {
+        let mut out = vec![0.0f32; 24_000];
+        let (mut phase, mut state) = (0.0f32, [[0.0f32; 2]; 3]);
+        let resonances: Vec<(f32, f32)> = [(730.0f32, 90.0f32), (1_090.0, 110.0), (2_440.0, 170.0)]
+            .iter()
+            .map(|&(f, bw)| {
+                let r = (-std::f32::consts::PI * bw / 48_000.0).exp();
+                (2.0 * r * (2.0 * std::f32::consts::PI * f / 48_000.0).cos(), -r * r)
+            })
+            .collect();
+        for _ in 0..24_000 {
+            phase += 120.0 / 48_000.0;
+            let mut x = if phase >= 1.0 {
+                phase -= 1.0;
+                1.0
+            } else {
+                0.0
+            };
+            for (s, &(a1, a2)) in state.iter_mut().zip(&resonances) {
+                let y = x + a1 * s[0] + a2 * s[1];
+                s[1] = s[0];
+                s[0] = y;
+                x = y;
+            }
+            out.push(x);
+        }
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        out.iter_mut().for_each(|s| *s *= 0.3 / peak);
+        out
+    }
+
+    #[test]
+    fn our_own_voice_is_heard_once_per_asking() {
+        let controls = Controls::default();
+        assert!(!controls.talked(), "nothing said yet");
+        spoken(&controls, &ah());
+        assert!(controls.talked());
+        assert!(!controls.talked(), "asking clears it");
+    }
+
+    #[test]
+    fn our_own_silence_and_noise_are_not_talking() {
+        let controls = Controls::default();
+        spoken(&controls, &[0.0; 48_000]);
+        assert!(!controls.talked());
+        // From the first moment, as `voice`'s own noise tests; out of silence
+        // it can read as a voice at its onset, which those tests pin down.
+        let controls = Controls::default();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<f32> = (0..96_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * 0.3
+            })
+            .collect();
+        spoken(&controls, &noise);
+        assert!(!controls.talked());
+    }
+
+    /// Muting closes the input, which the tap hears as silence: the dot goes
+    /// out as it did when it followed the level, and what was being said
+    /// does not light it again at unmute.
+    #[test]
+    fn muting_clears_our_own_dot_and_unmuting_starts_over() {
+        let controls = Controls::default();
+        spoken(&controls, &ah());
+        controls.voice_tap().0.silence();
+        assert!(!controls.talked(), "muted: cleared");
+        spoken(&controls, &[0.0; 9_600]);
+        assert!(!controls.talked(), "unmuted into silence: nothing carried over");
+        spoken(&controls, &ah());
+        assert!(controls.talked(), "and talking again is heard");
     }
 
     #[test]
@@ -518,9 +731,9 @@ mod tests {
     fn a_slower_sampler_holds_the_same_time() {
         // At 66 ms a sample, 300 ms is about 4 samples, not 15.
         let mut talking = Talking::every(std::time::Duration::from_millis(66));
-        talking.push(0.1);
+        talking.hear(loud_enough(0.1));
         let mut on_for = 0;
-        while talking.push(0.0) {
+        while talking.hear(loud_enough(0.0)) {
             on_for += 1;
         }
         assert!((3..=5).contains(&on_for), "held for {on_for} samples");
@@ -542,12 +755,12 @@ mod tests {
     fn a_gap_between_words_does_not_read_as_stopping() {
         let mut talking = Talking::default();
         for _ in 0..20 {
-            talking.push(0.1);
+            talking.hear(loud_enough(0.1));
         }
         // Shorter than the hold: still talking.
         let mut last = true;
         for _ in 0..HOLD - 1 {
-            last = talking.push(0.0);
+            last = talking.hear(loud_enough(0.0));
         }
         assert!(last, "a pause shorter than the hold is still talking");
     }
@@ -555,18 +768,62 @@ mod tests {
     #[test]
     fn talking_goes_out_once_the_hold_expires() {
         let mut talking = Talking::default();
-        talking.push(0.1);
+        talking.hear(loud_enough(0.1));
         let mut last = true;
         for _ in 0..HOLD {
-            last = talking.push(0.0);
+            last = talking.hear(loud_enough(0.0));
         }
         assert!(!last);
+    }
+
+    /// Voice in one frame of a stretch of silence lights the dot for the hold
+    /// and no longer: the same window as loudness had.
+    #[test]
+    fn one_voiced_frame_holds_for_the_hold() {
+        let mut talking = Talking::default();
+        assert!(talking.hear(true));
+        let on_for = (0..HOLD * 2).take_while(|_| talking.hear(false)).count();
+        assert_eq!(on_for as u32, HOLD - 1);
+    }
+
+    #[test]
+    fn the_floor_is_the_old_bar() {
+        assert!(loud_enough(TALKING));
+        assert!(!loud_enough(TALKING * 0.9));
+    }
+
+    const FRAME: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn the_floor_starts_unmet() {
+        assert!(!Floor::default().push(0.0, FRAME));
+    }
+
+    /// A word loud only at its start still meets the floor when the detector
+    /// catches up with it a few frames later, and not long after: four more
+    /// 20 ms frames, as when the window was counted in frames.
+    #[test]
+    fn a_loud_frame_meets_the_floor_for_the_window() {
+        let mut floor = Floor::default();
+        assert!(floor.push(0.1, FRAME));
+        let met = (0..10).take_while(|_| floor.push(0.0, FRAME)).count();
+        assert_eq!(met, 4);
+    }
+
+    /// The same window whatever the buffer size: a microphone's 10 ms buffers
+    /// keep it met for nine more, not four.
+    #[test]
+    fn the_window_is_time_not_calls() {
+        let mut floor = Floor::default();
+        floor.push(0.1, Duration::from_millis(10));
+        let met = (0..20).take_while(|_| floor.push(0.0, Duration::from_millis(10))).count();
+        assert_eq!(met, 9);
     }
 
     #[test]
     fn silence_never_starts_the_indicator() {
         let mut talking = Talking::default();
-        assert!(!talking.push(0.0), "no audio must not read as talking");
+        assert!(!talking.hear(loud_enough(0.0)), "no audio must not read as talking");
     }
 
     #[test]
