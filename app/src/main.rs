@@ -12,6 +12,7 @@ mod recent;
 mod settings;
 mod update;
 mod web_layout;
+mod who;
 
 use dioxus_native::prelude::*;
 
@@ -20,6 +21,14 @@ use dioxus_native::prelude::*;
 const TAILWIND_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
+    // Before anything else, the log above all: `--who` must not open, rotate
+    // or write the app's log, which a running call is writing.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(request) = who::parse(&args) {
+        who::init_logging();
+        install_crypto_provider();
+        std::process::exit(who::run(request));
+    }
     init_logging();
     install_crypto_provider();
     warn_if_unbundled();

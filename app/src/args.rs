@@ -40,7 +40,13 @@
 //! vdr --show-routes                       # border hosts' videos, brighter while they carry the call
 //! vdr --no-spare-route                    # no spare offer beside the one in use (--spare-route: one)
 //! vdr --fake-web 100,50                   # the Topology tab's room map draws a made-up room of 100 people, 50 relays
+//! vdr --who team --json                   # who is in a room, printed, then exit; no window (see `who`)
 //! ```
+//!
+//! `--who` is read by `crate::who`, before this parser and before logging
+//! starts: it is a different program sharing the binary, whose bad
+//! arguments must fail with an exit code rather than a log line, and which
+//! must not open the app's log file.
 //!
 //! **The command line is not going away.** In-app key entry is a second
 //! way in, not a replacement: driving two instances from a script is how the
