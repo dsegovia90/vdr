@@ -47,6 +47,9 @@ use futures_util::StreamExt as _;
 #[path = "sessions.rs"]
 mod sessions;
 
+#[path = "roster.rs"]
+pub(crate) mod roster;
+
 use super::adapt;
 use super::arrival;
 use super::audio;

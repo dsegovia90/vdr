@@ -424,6 +424,20 @@ impl RecentRooms {
     fn load_from(path: &Path) -> Self {
         // A file from before it was written private, or loosened by hand.
         crate::settings::private(path);
+        Self::read_from(path)
+    }
+
+    /// Reads the file and changes nothing about it, not even its mode: for
+    /// `vdr --who`, which may run beside the app and must leave its files
+    /// as they are.
+    pub fn peek() -> Self {
+        match path() {
+            Some(path) => Self::read_from(&path),
+            None => Self::default(),
+        }
+    }
+
+    fn read_from(path: &Path) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),

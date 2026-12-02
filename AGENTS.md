@@ -226,6 +226,15 @@ focus.
 - **`FrameTap` is one frame deep and overwrites.** A correctness requirement,
   not an optimisation: the bounded queue it replaced made calls publish at
   2 fps, and the symptom looked entirely like a network fault.
+- **`vdr --who` must stay invisible to the room.** It reads who is there
+  over a session with a subscriber and no publisher: nothing of ours is
+  announced, so no member's attendance loop has anything to show. Its socket
+  tests (`net/roster.rs`) fail if a member is given a tile or the relay is
+  offered any path that is not a member's; keep them that way when changing
+  it. It refuses a room behind a door, because a host counts every session
+  it accepts as a guest (Network tab, its own tile's border). It never opens
+  the app's log, settings or identity, and reads `rooms.json` with
+  `RecentRooms::peek`, which does not even tighten its mode.
 - **Two processes can share one camera on macOS.** `--camera` tells two
   windows apart; it is not a workaround for `DeviceInUse`.
 - **The microphone capture driver runs on its own thread, and must.** It is
@@ -430,13 +439,14 @@ focus.
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--who` is read apart, in `who.rs`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
+| `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
 | `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
@@ -454,6 +464,7 @@ focus.
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
 | `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry, with each link's streams counted per direction and where a sender's word and its receivers part |
 | `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports included) |
+| `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure) |
 | `net/audio.rs` | the audio half: Opus out, each peer's voice in, echo cancelled |
 | `net/share.rs` | screen sharing: capture and its own broadcast |
@@ -467,5 +478,5 @@ Frames never touch the DOM:
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/catchup.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`) are where
 logic that can be tested without a window belongs.

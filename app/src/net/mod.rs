@@ -48,6 +48,7 @@ pub use metrics::{Ask, Metrics, Path, PeerStats};
 pub use share::{ShareOption, ShareQuality, ShareSource, ShareWish, available as share_available, lists as share_lists, sources as share_sources};
 pub use status::RemoteStatus;
 pub(crate) use call::redacted;
+pub(crate) use call::roster;
 use call::HostNews;
 
 use crate::args::{Args, Peering};
