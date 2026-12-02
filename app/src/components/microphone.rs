@@ -116,10 +116,11 @@ pub fn MicControl(props: MicrophoneProps) -> Element {
             let spawned = std::thread::Builder::new()
                 .name("mic-meter".into())
                 .spawn(move || {
-                    // Our own tile's talking dot, from the level we send (zero
-                    // while muted) and nothing else: this thread sees a level,
-                    // not samples, so there is nothing to run a voice detector
-                    // on. Typing can light this one, unlike a peer's.
+                    // Our own tile's talking dot, by the same rule as everyone
+                    // else's: a voice in what we send, loud enough, held as
+                    // long. Heard on the capture thread; this only asks
+                    // whether we talked since the last poll. Nothing while
+                    // muted, since the input is closed.
                     let mut talking = Talking::every(POLL);
                     let mut sent: Option<Meter> = None;
                     loop {
@@ -129,7 +130,7 @@ pub fn MicControl(props: MicrophoneProps) -> Element {
                             status: audio.status(),
                             enabled: audio.enabled(),
                         };
-                        local.set_talking(talking.push(level));
+                        local.set_talking(talking.hear(audio.talked()));
                         // Only a change is sent. Any message wakes the page, and blitz repaints
                         // the whole window whenever the page wakes, changed or not.
                         if sent != Some(next) {

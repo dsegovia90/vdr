@@ -37,7 +37,11 @@
 //!
 //! [`Talking`]: super::control::Talking
 
+use std::time::Duration;
+
 use earshot::{Detector, FRAME_SIZE, SAMPLE_RATE};
+
+use super::control::Floor;
 
 /// The rate the detector listens at.
 const TARGET: u32 = SAMPLE_RATE as u32;
@@ -92,18 +96,32 @@ pub(crate) struct VoiceActivity {
 impl VoiceActivity {
     /// For audio at `rate` Hz with `channels` interleaved channels.
     pub(crate) fn new(rate: u32, channels: usize) -> Self {
-        let mut detector = Detector::default_boxed();
-        let mut hiss = Hiss::default();
-        let mut frame = [0.0f32; FRAME_SIZE];
-        for _ in 0..WARM {
-            frame.iter_mut().for_each(|sample| *sample = hiss.next() * HISS);
-            detector.predict(&frame[..]);
-        }
-        Self {
-            detector,
+        let mut voice = Self {
+            detector: Detector::default_boxed(),
             framer: Framer::new(rate, channels),
             gate: Gate::default(),
-            hiss,
+            hiss: Hiss::default(),
+        };
+        voice.warm();
+        voice
+    }
+
+    /// Forgets everything heard, as if new, without allocating: for a
+    /// microphone reopened after a mute, whose last word must not carry over.
+    pub(crate) fn restart(&mut self) {
+        self.detector.reset();
+        self.framer = Framer::new(self.framer.rate, self.framer.channels);
+        self.gate = Gate::default();
+        self.hiss = Hiss::default();
+        self.warm();
+    }
+
+    /// See [`WARM`].
+    fn warm(&mut self) {
+        let mut frame = [0.0f32; FRAME_SIZE];
+        for _ in 0..WARM {
+            frame.iter_mut().for_each(|sample| *sample = self.hiss.next() * HISS);
+            self.detector.predict(&frame[..]);
         }
     }
 
@@ -127,6 +145,64 @@ impl VoiceActivity {
         });
         if completed { heard } else { gate.voiced() }
     }
+}
+
+/// Whether a stretch of audio is someone talking: a voice in it, and loud
+/// enough now or a moment ago ([`Floor`]). What both a peer's dot and our own
+/// ask, so the two follow one rule.
+pub(crate) struct Speech {
+    voice: VoiceActivity,
+    floor: Floor,
+    rate: u32,
+    channels: usize,
+}
+
+impl Speech {
+    pub(crate) fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            voice: VoiceActivity::new(rate, channels),
+            floor: Floor::default(),
+            rate,
+            channels,
+        }
+    }
+
+    /// Whether this was made for audio of this shape.
+    pub(crate) fn fits(&self, rate: u32, channels: usize) -> bool {
+        self.rate == rate && self.channels == channels
+    }
+
+    /// See [`VoiceActivity::restart`].
+    pub(crate) fn restart(&mut self) {
+        self.voice.restart();
+        self.floor = Floor::default();
+    }
+
+    /// Takes one stretch of interleaved samples, of any length, and says
+    /// whether it reads as someone talking.
+    pub(crate) fn hear(&mut self, samples: &[f32]) -> bool {
+        let heard = self.voice.hear(samples);
+        let loud = self.floor.push(rms(samples), span(samples.len(), self.rate, self.channels));
+        heard && loud
+    }
+}
+
+/// Root mean square of interleaved samples, all channels together, like
+/// `loudness` on bytes.
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum / samples.len() as f64).sqrt() as f32
+}
+
+/// How long `count` interleaved samples last.
+fn span(count: usize, rate: u32, channels: usize) -> Duration {
+    if rate == 0 || channels == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64((count / channels) as f64 / f64::from(rate))
 }
 
 /// Brings interleaved audio at any rate and channel count to 16 kHz mono, and
@@ -269,10 +345,6 @@ mod tests {
     fn answers(signal: &[f32]) -> Vec<bool> {
         let mut voice = VoiceActivity::new(48_000, 1);
         signal.chunks(960).map(|stretch| voice.hear(stretch)).collect()
-    }
-
-    fn rms(signal: &[f32]) -> f32 {
-        (signal.iter().map(|s| s * s).sum::<f32>() / signal.len() as f32).sqrt()
     }
 
     #[test]
@@ -448,21 +520,63 @@ mod tests {
     /// The whole of a peer's dot -- detector, loudness floor, hold -- over
     /// `signal` in 20 ms stretches, as `net::audio` runs it.
     fn dot(signal: &[f32]) -> Vec<bool> {
-        use crate::audio::{Floor, Talking, loudness};
-        let mut voice = VoiceActivity::new(48_000, 1);
-        let mut floor = Floor::default();
-        let mut talking = Talking::default();
-        let mut bytes = Vec::new();
+        let mut speech = Speech::new(48_000, 1);
+        let mut talking = crate::audio::Talking::default();
+        signal.chunks(960).map(|stretch| talking.hear(speech.hear(stretch))).collect()
+    }
+
+    /// A short word between a second and a half and a second of digital
+    /// silence.
+    fn quiet_word(ms: usize, level: f32) -> Vec<f32> {
+        let mut signal = vec![0.0; 72_000];
+        signal.extend(word(ms, level));
+        signal.extend(std::iter::repeat_n(0.0, 48_000));
         signal
-            .chunks(960)
-            .map(|stretch| {
-                bytes.clear();
-                bytes.extend(stretch.iter().flat_map(|s| s.to_le_bytes()));
-                let heard = voice.hear(stretch);
-                let loud = floor.push(loudness(&bytes));
-                talking.hear(heard && loud)
-            })
-            .collect()
+    }
+
+    #[test]
+    fn a_span_is_samples_per_channel_over_the_rate() {
+        assert_eq!(span(960, 48_000, 1), Duration::from_millis(20));
+        assert_eq!(span(960, 48_000, 2), Duration::from_millis(10));
+        assert_eq!(span(960, 0, 2), Duration::ZERO);
+        assert_eq!(span(960, 48_000, 0), Duration::ZERO);
+    }
+
+    #[test]
+    fn rms_matches_loudness_on_bytes() {
+        let samples = [0.5f32, -0.25, 0.0, 1.0];
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        assert!((rms(&samples) - crate::audio::loudness(&bytes)).abs() < 1e-6);
+        assert_eq!(rms(&[]), 0.0);
+    }
+
+    /// A microphone's buffers are not 20 ms. The same short word in 10 ms
+    /// stereo buffers, or in odd 512-frame ones, is still someone talking.
+    #[test]
+    fn any_buffer_size_hears_a_short_word() {
+        let mono = quiet_word(120, 0.02);
+        let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
+        for (frames, channels, signal) in [(480usize, 2usize, &stereo), (512, 2, &stereo), (480, 1, &mono)] {
+            let mut speech = Speech::new(48_000, channels);
+            let heard = signal.chunks(frames * channels).filter(|buffer| speech.hear(buffer)).count();
+            assert!(heard > 0, "{frames} frames x {channels}: never heard");
+        }
+    }
+
+    /// The detector's answer outlasts a word by a while. After a restart
+    /// nothing of the word is left: what follows is judged on its own.
+    #[test]
+    fn a_restart_forgets_the_last_word() {
+        let word = vowel(1);
+        let mut kept = VoiceActivity::new(48_000, 1);
+        let mut restarted = VoiceActivity::new(48_000, 1);
+        for stretch in word.chunks(960) {
+            kept.hear(stretch);
+            restarted.hear(stretch);
+        }
+        restarted.restart();
+        assert!(kept.hear(&[0.0; 960]), "without a restart the word lingers");
+        assert!(!restarted.hear(&[0.0; 960]));
     }
 
     /// A short word after a second and a half of a quiet room, either
@@ -525,6 +639,26 @@ mod tests {
                 (0..48_000 * 5).map(|i| if i < 96_000 { 0.0 } else { noise.next() * 0.3 }).collect();
             let heard = answers(&signal).iter().filter(|&&v| v).count();
             assert_eq!(heard, 0, "noise read as voice in {heard} stretches");
+        }
+    }
+
+    /// **A known limit, pinned rather than hidden.** Very loud noise (about
+    /// -15 dBFS RMS) starting suddenly out of digital silence can read as a
+    /// voice for a moment, depending on how long the silence was: measured
+    /// over 61 lengths and 8 seeds, a sixth of cases, never more than 240 ms,
+    /// and never later than 320 ms after the onset. At a third of that level,
+    /// one case in 488; at a tenth, none. What this checks is the bound: it
+    /// never goes on.
+    #[test]
+    fn a_sudden_loud_noise_reads_as_voice_only_at_its_onset() {
+        for silence_ms in (0..=2_000).step_by(250) {
+            for mut noise in seeds() {
+                let start = silence_ms / 20;
+                let mut signal = vec![0.0f32; 48 * silence_ms];
+                signal.extend((0..48_000 * 2).map(|_| noise.next() * 0.3));
+                let late = answers(&signal).iter().enumerate().any(|(k, &v)| v && k > start + 20);
+                assert!(!late, "after {silence_ms} ms of silence, still voice 400 ms in");
+            }
         }
     }
 

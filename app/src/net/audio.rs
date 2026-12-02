@@ -31,7 +31,7 @@ use std::time::Duration;
 use moq_audio::{capture, decode, encode, playback};
 
 use crate::audio::catchup::{self, Catchup, Outcome};
-use crate::audio::{Controls, Floor, Speaking, Talking, VoiceActivity, loudness};
+use crate::audio::{Controls, Speaking, Speech, Talking, loudness};
 
 /// How far ahead newer audio has to be before a stalled group is abandoned.
 ///
@@ -113,6 +113,8 @@ pub(super) fn publish(
     catalog: super::fresh::Catalog,
     engine: Option<&playback::Engine>,
     bandwidth: moq_net::bandwidth::Allocator,
+    // Our own tile's talking dot, heard on what we send (`Controls::voice_tap`).
+    tap: encode::Tap,
 ) -> Result<(encode::Publication, encode::Driver<super::fresh::Ext>, Option<moq_audio::aec::Control>), String> {
     // Opus at 20 ms, the system default input.
     let mut options = encode::PublicationOptions::default();
@@ -120,6 +122,7 @@ pub(super) fn publish(
     // audio's priority, and does not follow the slice back (read): what this
     // buys is the video streams sizing themselves against what is left.
     options.encode.bandwidth = bandwidth;
+    options.tap = Some(tap);
     // A clone handed back for `report_aec`: clones share one adaptive filter,
     // so this one sees what the microphone's does.
     let mut canceller = None;
@@ -374,8 +377,7 @@ async fn play(
     let mut since = std::time::Instant::now();
     let mut talking = Talking::default();
     // Theirs alone, and new with each listener, like the sink.
-    let mut voice = VoiceActivity::new(rate, channels);
-    let mut floor = Floor::default();
+    let mut speech = Speech::new(rate, channels);
     // Released when this task ends *or is aborted*, which is how a peer leaving
     // mid-word stops counting as someone talking.
     let mut speaking = Speaking::new(stats.talking_flag());
@@ -451,9 +453,7 @@ async fn play(
         samples.extend(frame.data.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)));
         // Fed every frame, quiet or not, so the detector's sense of what came
         // before stays continuous.
-        let heard = voice.hear(&samples);
-        let loud = floor.push(rms);
-        speaking.set(talking.hear(heard && loud));
+        speaking.set(talking.hear(speech.hear(&samples)));
         let late = audio_late.observe(frame.timestamp.as_micros() as u64, super::metrics::wall_us());
         decoded += 1;
         if decoded == REPORT_EVERY {

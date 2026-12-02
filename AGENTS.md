@@ -163,7 +163,9 @@ focus.
   `[patch]` in `app/Cargo.toml`. Each has a `PATCH.md` saying what and why. Do
   not drop one until an upstream release carries its fix:
   - `moq-audio`: fixes echo cancellation (the canceller never received the
-    speaker signal, so every call echoed) and exposes its statistics.
+    speaker signal, so every call echoed) and exposes its statistics. It also
+    taps the samples it encodes (`PublicationOptions::tap`), which is how our
+    own tile's talking dot hears us by the same rule as everyone else's.
   - `moq-video`: its PipeWire capture dropped every DMA-BUF frame from
     Hyprland's portal.
   - `blitz-dom`: hit-testing a node that was just removed panicked. It also keeps

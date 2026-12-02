@@ -107,7 +107,13 @@ async fn pump(
     let published = if no_audio {
         Err("--no-audio".to_string())
     } else {
-        audio::publish(broadcast.clone(), catalog, engine.as_ref(), moq_net::bandwidth::Allocator::unlimited())
+        audio::publish(
+            broadcast.clone(),
+            catalog,
+            engine.as_ref(),
+            moq_net::bandwidth::Allocator::unlimited(),
+            controls.voice_tap(),
+        )
     };
     match published {
         Ok((publication, driver, canceller)) => {

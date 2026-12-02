@@ -1320,7 +1320,13 @@ async fn run(
         let published = if no_audio {
             Err("--no-audio".to_string())
         } else {
-            audio::publish(broadcast.clone(), catalog.clone(), engine.as_ref(), link.allocator.clone())
+            audio::publish(
+                broadcast.clone(),
+                catalog.clone(),
+                engine.as_ref(),
+                link.allocator.clone(),
+                controls.voice_tap(),
+            )
         };
         match published {
             Ok((publication, driver, canceller)) => {
