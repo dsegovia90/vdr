@@ -53,6 +53,9 @@ anyrender = "0.14"
 peniko = "0.6"
 anyhow = "1"
 bytes = "1"
+# Voice detection for each peer's talking dot, so typing or a fan does not
+# light it. Pure Rust with no dependencies of its own.
+earshot = "2"
 futures-channel = "0.3"
 # Only for `EndpointId`, which is how a peer is named on the command line.
 # `moq-native` does not re-export it. No features of our own: cargo unifies this
