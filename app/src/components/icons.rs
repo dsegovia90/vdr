@@ -363,3 +363,26 @@ pub fn PinIcon(on: bool) -> Element {
         }
     }
 }
+
+/// A small downward triangle: opens a menu.
+///
+/// **Drawn, not the ▾ character.** A glyph depends on the system's fonts, and
+/// on Linux the text engine looks for a fallback font by script, not by
+/// character (read in fontique's fontconfig backend, not seen on a screen), so
+/// a sans font without U+25BE can leave the arrow blank there.
+#[component]
+pub fn CaretIcon() -> Element {
+    rsx! {
+        svg {
+            // Needed: blitz hands the serialized subtree to usvg, which only
+            // accepts a root in the SVG namespace.
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "10",
+            height: "10",
+            view_box: "0 0 24 24",
+            fill: "currentColor",
+            stroke: "none",
+            path { d: "M4 8h16l-8 10z" }
+        }
+    }
+}

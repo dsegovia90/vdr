@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dioxus_native::prelude::*;
 
-use super::SpeakerIcon;
+use super::{CaretIcon, SpeakerIcon};
 use super::device_menu::OpenMenu;
 use crate::audio::{Controls, Crosstalk};
 use crate::net::PeerStats;
@@ -211,7 +211,7 @@ pub fn SubroomMenu(props: SubroomMenuProps) -> Element {
                 if !invited.is_empty() {
                     span { class: "h-2 w-2 shrink-0 rounded-full bg-emerald-400" }
                 }
-                span { class: "shrink-0 text-xs text-neutral-400", "\u{25BE}" }
+                span { class: "flex shrink-0 items-center text-[rgb(163,163,163)]", CaretIcon {} }
             }
             // **Mounted always, hidden while closed -- never removed**, as in
             // `device_menu`: blitz panics hit-testing a removed node that had a

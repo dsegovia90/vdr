@@ -401,6 +401,18 @@ impl Synthetic {
 	}
 }
 
+/// vid patch: forget the screen grant the portal last gave, so the next
+/// Wayland display [`open`] asks with the system's picker rather than restoring
+/// the screen chosen before. For a share a person has just asked for: the
+/// silent restore exists for `publish_capture`'s reopen on demand, where
+/// asking again would be wrong, but it also meant a person could never pick
+/// another screen for the rest of the process. Does nothing where there is no
+/// portal (other platforms, or Linux without the `pipewire` feature).
+pub fn forget_screen_grant() {
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	pipewire::forget_grant();
+}
+
 /// Open the capture source described by `config`.
 pub async fn open(config: &Config) -> Result<Stream, Error> {
 	match &config.source {

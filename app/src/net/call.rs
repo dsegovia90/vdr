@@ -1745,6 +1745,7 @@ async fn run(
                 quality: share.quality_choice(),
                 metrics: metrics.clone(),
                 link: link.clone(),
+                switches: share.switches(),
             },
             share.clone(),
             share_quit,

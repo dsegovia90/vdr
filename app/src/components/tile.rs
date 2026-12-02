@@ -15,7 +15,7 @@ use dioxus_native::prelude::*;
 
 use super::device_menu::OpenMenu;
 use super::tile_menu::{TileMenu, menu_name, move_item};
-use super::{Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through};
+use super::{CaretIcon, Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through};
 use crate::audio::Crosstalk;
 use crate::camera::{FrameSlot, Mirror};
 use crate::channel::use_channel;
@@ -425,7 +425,7 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                     SignalBars { quality }
                 }
                 if !mine {
-                    span { class: "text-xs text-neutral-400", "\u{25BE}" }
+                    span { class: "flex items-center text-[rgb(163,163,163)]", CaretIcon {} }
                 }
             }
             // Beside the label, not inside it: a click on an item would

@@ -1,5 +1,6 @@
 //! Sharing a screen, as the page shows it: the bar's Share button with its ▾,
-//! the Sharpen button beside them while we share, and a shared screen's tile.
+//! Change screen where there is no ▾ and Sharpen beside them while we share,
+//! and a shared screen's tile.
 
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use super::device_menu::OpenMenu;
 use super::{Button, DeviceMenu, DropdownOption, MenuSection, OwnShare, ParticipantVideo, ScreenIcon, Tone};
 use crate::camera::{Fit, FrameSlot, Mirror};
 use crate::channel::use_channel;
-use crate::net::{ShareOption, ShareQuality, ShareSource, ShareWish, share_lists, share_sources};
+use crate::net::{ShareOption, ShareQuality, ShareSource, ShareWish, share_lists, share_offers_switch, share_sources};
 
 /// This menu's name among the page's menus.
 const NAME: &str = "share";
@@ -35,7 +36,10 @@ pub struct ShareControlProps {
 /// and guessing confused the first person to try it -- and picking from the
 /// list shares. Sharing, it stops. The ▾ opens the same list, to switch source.
 /// Where there is no list (Wayland, where the system's portal is the picker),
-/// the button starts the portal directly.
+/// the button starts the portal directly, and while sharing, **Change screen**
+/// beside it puts the picker up again. The share goes on showing the screen
+/// it has until another is picked, and goes on unchanged if the picker is
+/// cancelled.
 ///
 /// **Sharpen is beside the button, not in the ▾**, so it is there on Wayland,
 /// which has no ▾, and in sight while the share runs, which is when someone
@@ -201,6 +205,17 @@ pub fn ShareControl(props: ShareControlProps) -> Element {
                         },
                     ],
                     onrescan: move |_| list.call(()),
+                }
+            }
+            // Wayland's way to another screen without stopping first.
+            if share_offers_switch(sharing) {
+                Button {
+                    tone: Tone::Secondary,
+                    onclick: {
+                        let share = props.share.clone();
+                        move |_| share.switch()
+                    },
+                    "Change screen"
                 }
             }
             // Only while our share runs: before it there is nothing to
