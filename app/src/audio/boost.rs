@@ -20,8 +20,11 @@
 //! The talking dot is decided before any of this (`net::audio`), so the
 //! listener's setting never changes whether someone is shown talking.
 
-/// The loudest a person can be set to: 200%.
-pub const MAX: f32 = 2.0;
+/// The highest a person's volume can be set: 200% on the slider.
+pub const SET_MAX: f32 = 2.0;
+
+/// The gain that setting plays at: the square of it, see [`heard`].
+pub const MAX: f32 = SET_MAX * SET_MAX;
 
 /// The peak a boosted frame is held under: about -1 dBFS, below the mixer's
 /// clip so a little of another person on top does not tip it over.
@@ -33,24 +36,42 @@ pub(crate) const CEILING: f32 = 0.9;
 /// from what limiters commonly use, not tested by ear here).
 const RELEASE_SECS: f32 = 0.25;
 
-/// A person's volume, from whatever a caller holds: clamped to
-/// `0.0..=`[`MAX`], with anything non-finite read as the default.
+/// A person's volume as set, from whatever a caller holds: clamped to
+/// `0.0..=`[`SET_MAX`], with anything non-finite read as the default.
 pub fn clamp(volume: f32) -> f32 {
-    if volume.is_finite() { volume.clamp(0.0, MAX) } else { 1.0 }
+    if volume.is_finite() { volume.clamp(0.0, SET_MAX) } else { 1.0 }
 }
 
-/// The volume a person plays at: where they are, times what we set for them.
+/// The gain a set volume plays at: its square. Loudness as heard grows
+/// roughly with the logarithm of the signal, so a slider that multiplied
+/// the signal directly did little down to 50% and nearly everything in its
+/// last fifth, and 200% was a modest lift. Squared, 50% is a quarter of
+/// the signal (about half as loud to the ear), 200% is four times (about
+/// twice as loud), and 100% is still exactly 1.
+pub(crate) fn heard(set: f32) -> f32 {
+    let set = clamp(set);
+    set * set
+}
+
+/// A gain, whatever arithmetic produced it: `0.0..=`[`MAX`], non-finite
+/// read as unity.
+fn gain(gain: f32) -> f32 {
+    if gain.is_finite() { gain.clamp(0.0, MAX) } else { 1.0 }
+}
+
+/// The gain a person plays at: where they are, times what we set for them
+/// as it is [`heard`].
 /// `place` is the out-of-room volume while they are outside our subroom
 /// (zero while that is muted) and 1 otherwise.
 pub(crate) fn total(place: f32, personal: f32) -> f32 {
     let place = if place.is_finite() { place.clamp(0.0, 1.0) } else { 1.0 };
-    place * clamp(personal)
+    place * heard(personal)
 }
 
 /// Splits a total volume into the sink's share (`0.0..=1.0`) and the boost
 /// applied to the samples (`1.0..=`[`MAX`]). One of the two is always 1.
 pub(crate) fn split(total: f32) -> (f32, f32) {
-    let total = clamp(total);
+    let total = gain(total);
     (total.min(1.0), total.max(1.0))
 }
 
@@ -74,7 +95,7 @@ impl Boost {
     /// samples are left exactly as they came**, so a person at 100% or below
     /// is played as before this existed.
     pub(crate) fn apply(&mut self, samples: &mut [f32], channels: usize, boost: f32) -> bool {
-        let boost = clamp(boost).max(1.0);
+        let boost = gain(boost).max(1.0);
         if boost == 1.0 && self.applied == 1.0 {
             return false;
         }
@@ -239,12 +260,22 @@ mod tests {
 
     #[test]
     fn where_they_are_and_what_we_set_multiply() {
-        assert_eq!(total(1.0, 1.5), 1.5);
-        assert_eq!(total(0.2, 2.0), 0.4);
+        assert_eq!(total(1.0, 1.5), 2.25);
+        assert_eq!(total(0.2, 2.0), 0.8);
         assert_eq!(total(0.0, 2.0), 0.0, "a muted subroom stays muted");
         assert_eq!(total(1.0, 0.0), 0.0);
         assert_eq!(total(1.0, 7.0), MAX);
-        assert_eq!(total(f32::NAN, 0.5), 0.5);
+        assert_eq!(total(f32::NAN, 0.5), 0.25);
+    }
+
+    #[test]
+    fn a_set_volume_is_heard_as_its_square() {
+        assert_eq!(heard(0.0), 0.0);
+        assert_eq!(heard(0.5), 0.25);
+        assert_eq!(heard(1.0), 1.0, "the default is untouched");
+        assert_eq!(heard(2.0), MAX);
+        assert_eq!(heard(9.0), MAX);
+        assert_eq!(heard(f32::NAN), 1.0);
     }
 
     #[test]

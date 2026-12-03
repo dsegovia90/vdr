@@ -273,6 +273,8 @@ focus.
 - **A person's volume above 100% is applied to the samples in our code**
   (`audio/boost.rs`, behind a limiter), not through the sink: moq-audio's
   sink volume stops at 1. The part up to 1 still goes through the sink.
+  The slider's value is squared into a gain (`boost::heard`), so 200% is
+  four times the signal: a plain multiplier sounded uneven.
   The talking dot is taken from the samples before either, so it never
   changes with the listener's setting.
 - **Audio is not video's shape.** Video is newest-wins end to end; audio is
