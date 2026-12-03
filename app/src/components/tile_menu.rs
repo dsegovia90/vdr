@@ -42,6 +42,17 @@ pub(super) fn percent_at(x: f64) -> u16 {
     if percent.abs_diff(100) <= SNAP { 100 } else { percent }
 }
 
+/// How near the end of the fill, in pixels either side, the pointer counts
+/// as on the part that slides.
+const GRIP: f64 = 8.0;
+
+/// Whether `x` px along the track is on the end of the fill for `percent`:
+/// there a press drags from where the volume is, anywhere else it jumps to
+/// the pointer, and the cursor says which.
+pub(super) fn on_grip(x: f64, percent: u16) -> bool {
+    x.is_finite() && (x - f64::from(percent.min(200)) / 200.0 * TRACK).abs() <= GRIP
+}
+
 /// Seconds since the Unix epoch, for when a volume was set. A clock before
 /// 1970 is read as the epoch, which only makes that entry the first to go.
 fn now_secs() -> u64 {
@@ -167,6 +178,8 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
         move || (audio.peer_volume(&who) * 100.0).round() as u16
     });
     let mut dragging = use_signal(|| false);
+    // Whether the pointer is on the end of the fill, for the cursor.
+    let mut gripped = use_signal(|| false);
     let set_volume = {
         let audio = props.audio.clone();
         let who = props.who.clone();
@@ -254,7 +267,11 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                 // at the same left edge, so `element_coordinates` gives the
                 // same x whichever of them the pointer is over.
                 div {
-                    class: "flex h-5 w-40 shrink-0 flex-row items-center",
+                    class: if gripped() || dragging() {
+                        "flex h-5 w-40 shrink-0 cursor-ew-resize flex-row items-center"
+                    } else {
+                        "flex h-5 w-40 shrink-0 cursor-pointer flex-row items-center"
+                    },
                     onmousedown: {
                         let mut set_volume = set_volume.clone();
                         move |evt: MouseEvent| {
@@ -265,8 +282,14 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                     onmousemove: {
                         let mut set_volume = set_volume.clone();
                         move |evt: MouseEvent| {
+                            let x = evt.data().element_coordinates().x;
                             if *dragging.peek() {
-                                set_volume(percent_at(evt.data().element_coordinates().x));
+                                set_volume(percent_at(x));
+                            }
+                            // Set only on a change: any write wakes the page.
+                            let on = on_grip(x, *volume.peek());
+                            if *gripped.peek() != on {
+                                gripped.set(on);
                             }
                         }
                     },
@@ -343,6 +366,17 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_the_fill_is_the_part_that_slides() {
+        assert!(on_grip(TRACK / 2.0, 100));
+        assert!(on_grip(TRACK / 2.0 - GRIP, 100));
+        assert!(!on_grip(TRACK / 2.0 + GRIP + 1.0, 100));
+        assert!(on_grip(0.0, 0));
+        assert!(on_grip(TRACK, 200));
+        assert!(!on_grip(TRACK, 0));
+        assert!(!on_grip(f64::NAN, 100));
+    }
 
     #[test]
     fn the_volume_track_fits_the_panel() {
