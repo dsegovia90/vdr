@@ -46,11 +46,12 @@ pub(super) fn percent_at(x: f64) -> u16 {
 /// as on the part that slides.
 const GRIP: f64 = 8.0;
 
-/// Whether `x` px along the track is on the end of the fill for `percent`:
-/// there a press drags from where the volume is, anywhere else it jumps to
-/// the pointer, and the cursor says which.
-pub(super) fn on_grip(x: f64, percent: u16) -> bool {
-    x.is_finite() && (x - f64::from(percent.min(200)) / 200.0 * TRACK).abs() <= GRIP
+/// Where the part that slides starts and ends, in px along the track, for a
+/// volume of `percent`: there a press drags from where the volume is,
+/// anywhere else it jumps to the pointer, and the cursor says which.
+pub(super) fn grip(percent: u16) -> (f64, f64) {
+    let end = f64::from(percent.min(200)) / 200.0 * TRACK;
+    ((end - GRIP).max(0.0), (end + GRIP).min(TRACK))
 }
 
 /// Seconds since the Unix epoch, for when a volume was set. A clock before
@@ -178,8 +179,6 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
         move || (audio.peer_volume(&who) * 100.0).round() as u16
     });
     let mut dragging = use_signal(|| false);
-    // Whether the pointer is on the end of the fill, for the cursor.
-    let mut gripped = use_signal(|| false);
     let set_volume = {
         let audio = props.audio.clone();
         let who = props.who.clone();
@@ -208,6 +207,7 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
     };
     let percent = volume();
     let fill = percent / 2;
+    let (grip_start, grip_end) = grip(percent);
 
     let offered = items(props.their_room.as_deref(), props.our_room.as_deref(), props.their_mic, props.moving.clone());
     let invite_to = match props.our_room.as_deref() {
@@ -267,10 +267,10 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                 // at the same left edge, so `element_coordinates` gives the
                 // same x whichever of them the pointer is over.
                 div {
-                    class: if gripped() || dragging() {
-                        "flex h-5 w-40 shrink-0 cursor-ew-resize flex-row items-center"
+                    class: if dragging() {
+                        "relative flex h-5 w-40 shrink-0 cursor-ew-resize flex-row items-center"
                     } else {
-                        "flex h-5 w-40 shrink-0 cursor-pointer flex-row items-center"
+                        "relative flex h-5 w-40 shrink-0 cursor-pointer flex-row items-center"
                     },
                     onmousedown: {
                         let mut set_volume = set_volume.clone();
@@ -282,14 +282,8 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                     onmousemove: {
                         let mut set_volume = set_volume.clone();
                         move |evt: MouseEvent| {
-                            let x = evt.data().element_coordinates().x;
                             if *dragging.peek() {
-                                set_volume(percent_at(x));
-                            }
-                            // Set only on a change: any write wakes the page.
-                            let on = on_grip(x, *volume.peek());
-                            if *gripped.peek() != on {
-                                gripped.set(on);
+                                set_volume(percent_at(evt.data().element_coordinates().x));
                             }
                         }
                     },
@@ -315,6 +309,27 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                         // count from its own edge, so a drag crossing it
                         // jumped to nearly zero.
                         div { class: "absolute left-0 -top-0.5 h-3 w-20 border-r-2 border-neutral-300" }
+                    }
+                    // **The cursor comes from two clear boxes, not from a
+                    // class that changes.** Blitz sends the cursor to the
+                    // window only when the hovered node changes, so one
+                    // element switching its cursor as the pointer moves
+                    // along it kept whichever it showed first. The wider
+                    // box ends just past the fill and slides; the narrower
+                    // one on top ends just short of it and points, like the
+                    // track to the right of both. Each starts at the left
+                    // edge, as everything here must.
+                    div {
+                        class: "absolute left-0 top-0 h-5 cursor-ew-resize",
+                        style: "width: {grip_end}px",
+                    }
+                    div {
+                        class: if dragging() {
+                            "absolute left-0 top-0 h-5 cursor-ew-resize"
+                        } else {
+                            "absolute left-0 top-0 h-5 cursor-pointer"
+                        },
+                        style: "width: {grip_start}px",
                     }
                 }
             }
@@ -369,13 +384,11 @@ mod tests {
 
     #[test]
     fn the_end_of_the_fill_is_the_part_that_slides() {
-        assert!(on_grip(TRACK / 2.0, 100));
-        assert!(on_grip(TRACK / 2.0 - GRIP, 100));
-        assert!(!on_grip(TRACK / 2.0 + GRIP + 1.0, 100));
-        assert!(on_grip(0.0, 0));
-        assert!(on_grip(TRACK, 200));
-        assert!(!on_grip(TRACK, 0));
-        assert!(!on_grip(f64::NAN, 100));
+        assert_eq!(grip(100), (TRACK / 2.0 - GRIP, TRACK / 2.0 + GRIP));
+        // Clipped to the track at either end.
+        assert_eq!(grip(0), (0.0, GRIP));
+        assert_eq!(grip(200), (TRACK - GRIP, TRACK));
+        assert_eq!(grip(900), grip(200));
     }
 
     #[test]
