@@ -1,7 +1,10 @@
-//! The menu under a peer's tile label: join their subroom, invite them to
-//! ours, mute their microphone, and, with moving the call switched on in
-//! Experimental, move the call to them when they host the room, or back to
-//! the relay from the tile of the host it is on.
+//! The menu under a peer's tile label: how loud they are played, join their
+//! subroom, invite them to ours, mute their microphone, and, with moving the
+//! call switched on in Experimental, move the call to them when they host
+//! the room, or back to the relay from the tile of the host it is on.
+//!
+//! Their volume is ours alone: it changes what we hear of them and nothing
+//! goes on the wire. It is remembered by their endpoint id, across calls.
 //!
 //! Joining is local and instant: subrooms are open, so it only sets our own
 //! room. Inviting and muting are requests said in our presence document and
@@ -18,7 +21,47 @@ use dioxus_native::prelude::*;
 use super::Rooms;
 use super::device_menu::OpenMenu;
 use super::subroom::join;
+use crate::audio::Controls;
 use crate::net::{Ask, PeerStats};
+use crate::settings::Settings;
+
+/// The volume track's width in pixels: `w-40`. The two must change together.
+///
+/// Sized to fit the panel: `w-48` less its `p-1` and the row's `px-2.5`
+/// leaves 164 px.
+const TRACK: f64 = 160.0;
+
+/// How close to 100% a drag lands on exactly 100%, in percent: the default
+/// is otherwise hard to hit again by hand on a 160 px track.
+const SNAP: u16 = 4;
+
+/// The percentage at `x` px along the track, `0..=200`, snapped to 100
+/// near it.
+pub(super) fn percent_at(x: f64) -> u16 {
+    let percent = if x.is_finite() { (x / TRACK * 200.0).round().clamp(0.0, 200.0) as u16 } else { 100 };
+    if percent.abs_diff(100) <= SNAP { 100 } else { percent }
+}
+
+/// How near the end of the fill, in pixels either side, the pointer counts
+/// as on the part that slides.
+const GRIP: f64 = 8.0;
+
+/// Where the part that slides starts and ends, in px along the track, for a
+/// volume of `percent`: there a press drags from where the volume is,
+/// anywhere else it jumps to the pointer, and the cursor says which.
+pub(super) fn grip(percent: u16) -> (f64, f64) {
+    let end = f64::from(percent.min(200)) / 200.0 * TRACK;
+    ((end - GRIP).max(0.0), (end + GRIP).min(TRACK))
+}
+
+/// Seconds since the Unix epoch, for when a volume was set. A clock before
+/// 1970 is read as the epoch, which only makes that entry the first to go.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
 
 /// One thing the menu offers.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +147,8 @@ pub struct TileMenuProps {
     pub local: Arc<PeerStats>,
     /// Our key in [`Rooms`].
     pub me: String,
+    /// Where their volume is set for their audio to read.
+    pub audio: Arc<Controls>,
 }
 
 #[component]
@@ -125,6 +170,44 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
             }
         }
     });
+
+    // Only this menu sets their volume, so it is read once and then kept
+    // here as it changes.
+    let mut volume = use_signal({
+        let audio = props.audio.clone();
+        let who = props.who.clone();
+        move || (audio.peer_volume(&who) * 100.0).round() as u16
+    });
+    let mut dragging = use_signal(|| false);
+    let set_volume = {
+        let audio = props.audio.clone();
+        let who = props.who.clone();
+        move |percent: u16| {
+            audio.set_peer_volume(&who, percent as f32 / 100.0);
+            volume.set(percent);
+        }
+    };
+    let save = {
+        let who = props.who.clone();
+        move |percent: u16| {
+            let who = who.clone();
+            tracing::info!("set {who}'s volume to {percent}%");
+            Settings::update(move |settings| settings.set_peer_volume(&who, percent, now_secs()));
+        }
+    };
+    // Saved once, when the drag ends, not on every move.
+    let release = {
+        let save = save.clone();
+        move || {
+            if *dragging.peek() {
+                dragging.set(false);
+                save(*volume.peek());
+            }
+        }
+    };
+    let percent = volume();
+    let fill = percent / 2;
+    let (grip_start, grip_end) = grip(percent);
 
     let offered = items(props.their_room.as_deref(), props.our_room.as_deref(), props.their_mic, props.moving.clone());
     let invite_to = match props.our_room.as_deref() {
@@ -160,8 +243,98 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                 div { class: "px-2.5 pb-1.5 pt-1 text-xs text-neutral-400", "{line}" }
                 div { class: "my-1 h-px bg-neutral-800" }
             }
-            if offered.is_empty() {
-                div { class: "px-2.5 py-2 text-sm text-neutral-500", "Nothing to do" }
+            div { class: "flex flex-row items-center gap-2 px-2.5 pt-1.5",
+                span { class: "grow text-xs text-neutral-500", "Volume" }
+                span { class: "shrink-0 text-xs text-neutral-300", "{percent}%" }
+                if percent != 100 {
+                    button {
+                        class: "shrink-0 whitespace-nowrap rounded px-1.5 text-xs text-neutral-300 hover:bg-neutral-800",
+                        onclick: {
+                            let mut set_volume = set_volume.clone();
+                            let save = save.clone();
+                            move |_| {
+                                set_volume(100);
+                                save(100);
+                            }
+                        },
+                        "Reset"
+                    }
+                }
+            }
+            div { class: "px-2.5 pb-2 pt-1",
+                // **Hand-built: blitz has no range input**, as in the
+                // subroom menu: the track, its fill and this hit area start
+                // at the same left edge, so `element_coordinates` gives the
+                // same x whichever of them the pointer is over.
+                div {
+                    class: if dragging() {
+                        "relative flex h-5 w-40 shrink-0 cursor-ew-resize flex-row items-center"
+                    } else {
+                        "relative flex h-5 w-40 shrink-0 cursor-pointer flex-row items-center"
+                    },
+                    onmousedown: {
+                        let mut set_volume = set_volume.clone();
+                        move |evt: MouseEvent| {
+                            dragging.set(true);
+                            set_volume(percent_at(evt.data().element_coordinates().x));
+                        }
+                    },
+                    onmousemove: {
+                        let mut set_volume = set_volume.clone();
+                        move |evt: MouseEvent| {
+                            if *dragging.peek() {
+                                set_volume(percent_at(evt.data().element_coordinates().x));
+                            }
+                        }
+                    },
+                    onmouseup: {
+                        let mut release = release.clone();
+                        move |_| release()
+                    },
+                    // Released outside the slider must not leave it
+                    // following the pointer.
+                    onmouseleave: {
+                        let mut release = release.clone();
+                        move |_| release()
+                    },
+                    div { class: "relative h-2 w-40 rounded-full bg-neutral-700",
+                        div {
+                            class: "absolute left-0 top-0 h-2 rounded-full bg-blue-500",
+                            style: "width: {fill}%",
+                        }
+                        // Where 100% is, half way along: the right edge of
+                        // a clear box that starts at the track's left edge.
+                        // A mark placed at the middle would be its own
+                        // pointer target, and `element_coordinates` over it
+                        // count from its own edge, so a drag crossing it
+                        // jumped to nearly zero.
+                        div { class: "absolute left-0 -top-0.5 h-3 w-20 border-r-2 border-neutral-300" }
+                    }
+                    // **The cursor comes from two clear boxes, not from a
+                    // class that changes.** Blitz sends the cursor to the
+                    // window only when the hovered node changes, so one
+                    // element switching its cursor as the pointer moves
+                    // along it kept whichever it showed first. The wider
+                    // box ends just past the fill and slides; the narrower
+                    // one on top ends just short of it and points, like the
+                    // track to the right of both. Each starts at the left
+                    // edge, as everything here must.
+                    div {
+                        class: "absolute left-0 top-0 h-5 cursor-ew-resize",
+                        style: "width: {grip_end}px",
+                    }
+                    div {
+                        class: if dragging() {
+                            "absolute left-0 top-0 h-5 cursor-ew-resize"
+                        } else {
+                            "absolute left-0 top-0 h-5 cursor-pointer"
+                        },
+                        style: "width: {grip_start}px",
+                    }
+                }
+            }
+            if !offered.is_empty() {
+                div { class: "my-1 h-px bg-neutral-800" }
             }
             for item in offered {
                 div {
@@ -208,6 +381,37 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_the_fill_is_the_part_that_slides() {
+        assert_eq!(grip(100), (TRACK / 2.0 - GRIP, TRACK / 2.0 + GRIP));
+        // Clipped to the track at either end.
+        assert_eq!(grip(0), (0.0, GRIP));
+        assert_eq!(grip(200), (TRACK - GRIP, TRACK));
+        assert_eq!(grip(900), grip(200));
+    }
+
+    #[test]
+    fn the_volume_track_fits_the_panel() {
+        // `w-48` (192) less `p-1` and the row's `px-2.5` each side.
+        const { assert!(TRACK <= 192.0 - 8.0 - 20.0) };
+    }
+
+    #[test]
+    fn the_track_runs_from_silent_to_double_and_snaps_to_the_default() {
+        assert_eq!(percent_at(0.0), 0);
+        assert_eq!(percent_at(-20.0), 0);
+        assert_eq!(percent_at(TRACK), 200);
+        assert_eq!(percent_at(TRACK + 40.0), 200);
+        assert_eq!(percent_at(TRACK / 2.0), 100);
+        assert_eq!(percent_at(TRACK * 0.25), 50);
+        assert_eq!(percent_at(TRACK * 0.75), 150);
+        // Within the snap either side lands on exactly 100.
+        assert_eq!(percent_at(TRACK * 0.48), 100);
+        assert_eq!(percent_at(TRACK * 0.52), 100);
+        assert_eq!(percent_at(TRACK * 0.47), 94);
+        assert_eq!(percent_at(f64::NAN), 100);
+    }
 
     #[test]
     fn same_room_with_their_mic_on_offers_mute() {
