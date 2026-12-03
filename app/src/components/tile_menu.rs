@@ -285,8 +285,13 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
                             class: "absolute left-0 top-0 h-2 rounded-full bg-blue-500",
                             style: "width: {fill}%",
                         }
-                        // Where 100% is, half way along.
-                        div { class: "absolute left-[79px] -top-0.5 h-3 w-0.5 rounded-full bg-neutral-300" }
+                        // Where 100% is, half way along: the right edge of
+                        // a clear box that starts at the track's left edge.
+                        // A mark placed at the middle would be its own
+                        // pointer target, and `element_coordinates` over it
+                        // count from its own edge, so a drag crossing it
+                        // jumped to nearly zero.
+                        div { class: "absolute left-0 -top-0.5 h-3 w-20 border-r-2 border-neutral-300" }
                     }
                 }
             }
