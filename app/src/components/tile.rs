@@ -16,7 +16,7 @@ use dioxus_native::prelude::*;
 use super::device_menu::OpenMenu;
 use super::tile_menu::{TileMenu, menu_name, move_item};
 use super::{CaretIcon, Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through};
-use crate::audio::Crosstalk;
+use crate::audio::{Controls, Crosstalk};
 use crate::camera::{FrameSlot, Mirror};
 use crate::channel::use_channel;
 use crate::net::arrival::{self, MeetsAt, Sending};
@@ -128,6 +128,8 @@ pub struct ParticipantTileProps {
     /// Our key in [`Rooms`]. The tile whose `who` is this is ours, and has no
     /// menu.
     pub me: String,
+    /// Where a peer's menu sets how loud they are played.
+    pub audio: Arc<Controls>,
     /// Our own call's numbers, on our own tile: whether we are forwarding
     /// for anyone. `None` on a peer's.
     #[props(default)]
@@ -441,6 +443,7 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                     our_room,
                     local: props.local.clone(),
                     me: props.me.clone(),
+                    audio: props.audio.clone(),
                 }
             }
             // **Last, so it covers everything above, the talking dot

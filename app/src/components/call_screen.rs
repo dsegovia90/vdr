@@ -421,6 +421,7 @@ pub fn CallScreen() -> Element {
                                 dim: item.dim,
                                 local: remote.local.clone(),
                                 me: me.clone(),
+                                audio: remote.audio.clone(),
                             }
                         } else {
                             ParticipantTile {
@@ -440,6 +441,7 @@ pub fn CallScreen() -> Element {
                                 dim: item.dim,
                                 local: remote.local.clone(),
                                 me: me.clone(),
+                                audio: remote.audio.clone(),
                                 metrics: Some(remote.metrics.clone()),
                             }
                         }

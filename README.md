@@ -178,8 +178,11 @@ the relay is down: that run answers `1`. Over `http(s)` it needs no key; over
   remembered across launches. Tiles are grouped under their subroom's label
   and the ones outside yours are dimmed.
 - **Tile menu.** A person's name under their tile (or their short id, if
-  they have not set a name) is a menu: join their subroom, invite them to
-  yours, or ask them to mute. When they have a name, the menu also shows
+  they have not set a name) is a menu: set how loud they are, join their
+  subroom, invite them to yours, or ask them to mute. Their volume goes
+  from 0% to 200% (100% is the default, and *Reset* returns to it); it
+  changes only what you hear, and is remembered for that person across
+  calls and launches. When they have a name, the menu also shows
   their short id, so two people with the same name can be told apart. An
   invite shows up in the other person's subroom menu as a one-click *Join*;
   it never moves anyone. A mute runs their own mute, so they see it and can

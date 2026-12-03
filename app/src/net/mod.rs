@@ -324,6 +324,10 @@ pub fn use_remote() -> Remote {
         if let Some(muted) = saved.crosstalk_muted {
             audio.set_crosstalk_muted(muted);
         }
+        // Each person's volume, the same way: a tile's menu saves it.
+        for (who, voice) in &saved.peer_volumes {
+            audio.set_peer_volume(who, voice.percent as f32 / 100.0);
+        }
         let metrics = Arc::new(Metrics::default());
         let local = Arc::new(PeerStats::default());
         // Our name, as last saved or as this run was told; the Profile tab

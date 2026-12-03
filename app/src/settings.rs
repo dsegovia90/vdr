@@ -283,9 +283,45 @@ pub struct Settings {
     /// the map then redraws the window only when the room changes.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
     pub animate_map: Option<bool>,
+
+    /// How loud each person is played, as we set it from their tile's menu,
+    /// keyed by endpoint id, never by name. Someone at 100% has no entry.
+    /// At most [`PEER_VOLUMES_MAX`], the ones set longest ago going first,
+    /// so meeting new people for years does not grow the file for ever.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_peer_volumes")]
+    pub peer_volumes: BTreeMap<String, PeerVolume>,
+}
+
+/// The most people whose volume is remembered.
+pub const PEER_VOLUMES_MAX: usize = 256;
+
+/// The longest key kept in `peer_volumes`. An endpoint id is 64 characters;
+/// anything far longer is not one, and is not kept.
+const PEER_ID_MAX: usize = 128;
+
+/// One person's volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerVolume {
+    /// `0..=200`. A whole percent, so 100 is exactly the default.
+    pub percent: u16,
+    /// When it was set, in seconds since the Unix epoch: what decides who is
+    /// forgotten first.
+    pub set: u64,
 }
 
 impl Settings {
+    /// Remembers `who`'s volume, set `now` (Unix seconds). 100% forgets
+    /// them, since that is the default anyway.
+    pub fn set_peer_volume(&mut self, who: &str, percent: u16, now: u64) {
+        if percent == 100 || who.is_empty() || who.len() > PEER_ID_MAX {
+            self.peer_volumes.remove(who);
+            return;
+        }
+        let percent = percent.min(200);
+        self.peer_volumes.insert(who.to_string(), PeerVolume { percent, set: now });
+        cap_peer_volumes(&mut self.peer_volumes);
+    }
+
     /// Whether the automatic update check is on.
     pub fn checks_updates(&self) -> bool {
         self.check_updates.unwrap_or(true)
@@ -381,6 +417,48 @@ fn lenient_hotkeys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
             }
         })
         .collect())
+}
+
+/// Drops the volumes set longest ago until at most [`PEER_VOLUMES_MAX`]
+/// remain. Ties go by id, so the result does not depend on map order.
+fn cap_peer_volumes(volumes: &mut BTreeMap<String, PeerVolume>) {
+    while volumes.len() > PEER_VOLUMES_MAX {
+        let oldest = volumes.iter().min_by_key(|(who, voice)| (voice.set, *who)).map(|(who, _)| who.clone());
+        match oldest {
+            Some(who) => volumes.remove(&who),
+            None => break,
+        };
+    }
+}
+
+/// The `peer_volumes` table, keeping each entry that makes sense and
+/// dropping the rest with a log line naming the short id only: a hand edit
+/// costs that one person's volume, not the file.
+fn lenient_peer_volumes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, PeerVolume>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(entries) = value else {
+        if !value.is_null() {
+            tracing::warn!("settings: peer_volumes is not a table; ignoring it");
+        }
+        return Ok(BTreeMap::new());
+    };
+    let mut volumes: BTreeMap<String, PeerVolume> = entries
+        .into_iter()
+        .filter_map(|(who, entry)| {
+            let kept = (!who.is_empty() && who.len() <= PEER_ID_MAX)
+                .then(|| serde_json::from_value::<PeerVolume>(entry).ok())
+                .flatten()
+                .filter(|voice| voice.percent <= 200 && voice.percent != 100);
+            if kept.is_none() {
+                tracing::warn!("settings: ignoring the volume saved for {}", crate::name::short(&who));
+            }
+            kept.map(|voice| (who, voice))
+        })
+        .collect();
+    cap_peer_volumes(&mut volumes);
+    Ok(volumes)
 }
 
 impl Settings {
@@ -768,6 +846,75 @@ mod tests {
         assert_eq!(back.output, None, "a missing output is the default");
         assert_eq!(back.crosstalk_volume, None, "a missing volume is the default");
         assert_eq!(back.crosstalk_muted, None, "a missing mute is the default");
+    }
+
+    #[test]
+    fn peer_volumes_round_trip_and_an_older_file_has_none() {
+        let mut settings = Settings::default();
+        settings.set_peer_volume("aaaa", 150, 10);
+        settings.set_peer_volume("bbbb", 0, 11);
+        let json = serde_json::to_string(&settings).expect("serialises");
+        let back: Settings = serde_json::from_str(&json).expect("deserialises");
+        assert_eq!(back, settings);
+        assert_eq!(back.peer_volumes["aaaa"], PeerVolume { percent: 150, set: 10 });
+
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc"}"#).expect("an older file is valid");
+        assert!(older.peer_volumes.is_empty());
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("peer_volumes"), "absent when empty");
+    }
+
+    #[test]
+    fn a_bad_peer_volume_costs_only_itself() {
+        let long = "x".repeat(PEER_ID_MAX + 1);
+        let json = format!(
+            r#"{{"camera":"abc","peer_volumes":{{"good":{{"percent":40,"set":1}},"loud":{{"percent":201,"set":1}},
+            "text":{{"percent":"50","set":1}},"bare":7,"default":{{"percent":100,"set":1}},"{long}":{{"percent":50,"set":1}}}}}}"#
+        );
+        let back: Settings = serde_json::from_str(&json).expect("one bad entry does not spoil the file");
+        assert_eq!(back.camera.as_deref(), Some("abc"));
+        assert_eq!(back.peer_volumes.keys().collect::<Vec<_>>(), vec!["good"]);
+
+        let back: Settings = serde_json::from_str(r#"{"camera":"abc","peer_volumes":[1,2]}"#).expect("not a table");
+        assert!(back.peer_volumes.is_empty());
+        assert_eq!(back.camera.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn a_person_set_back_to_100_is_forgotten() {
+        let mut settings = Settings::default();
+        settings.set_peer_volume("aaaa", 150, 10);
+        settings.set_peer_volume("aaaa", 100, 11);
+        assert!(settings.peer_volumes.is_empty());
+        settings.set_peer_volume("aaaa", 999, 12);
+        assert_eq!(settings.peer_volumes["aaaa"].percent, 200, "clamped");
+    }
+
+    #[test]
+    fn the_volumes_set_longest_ago_are_forgotten_first() {
+        let mut settings = Settings::default();
+        for n in 0..PEER_VOLUMES_MAX as u64 {
+            // Set in an order unrelated to the ids.
+            settings.set_peer_volume(&format!("p{:03}", (n * 7) % PEER_VOLUMES_MAX as u64), 50, 1000 + n);
+        }
+        assert_eq!(settings.peer_volumes.len(), PEER_VOLUMES_MAX);
+        // The first set is p000; setting it again makes p007 the oldest.
+        settings.set_peer_volume("p000", 60, 5000);
+        settings.set_peer_volume("new", 70, 5001);
+        assert_eq!(settings.peer_volumes.len(), PEER_VOLUMES_MAX);
+        assert!(settings.peer_volumes.contains_key("p000"), "set again, so recent");
+        assert!(!settings.peer_volumes.contains_key("p007"), "the oldest went");
+        assert!(settings.peer_volumes.contains_key("new"));
+
+        // A hand-grown file is capped as it loads, keeping the newest.
+        let mut grown = serde_json::Map::new();
+        for n in 0..PEER_VOLUMES_MAX + 10 {
+            grown.insert(format!("q{n:03}"), serde_json::json!({ "percent": 50, "set": n }));
+        }
+        let json = serde_json::json!({ "peer_volumes": grown }).to_string();
+        let back: Settings = serde_json::from_str(&json).expect("valid");
+        assert_eq!(back.peer_volumes.len(), PEER_VOLUMES_MAX);
+        assert!(!back.peer_volumes.contains_key("q009"));
+        assert!(back.peer_volumes.contains_key("q010"));
     }
 
     #[test]

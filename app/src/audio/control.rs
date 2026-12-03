@@ -8,6 +8,7 @@
 //! direction -- a level worth drawing changes faster than anything wants to be
 //! pushed a message about -- so that half is polled.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -148,6 +149,9 @@ pub struct Controls {
     mic: Mutex<Mic>,
     output: Mutex<Output>,
     crosstalk: Mutex<Crosstalk>,
+    /// How loud each person is played, as we set it, keyed by endpoint id;
+    /// someone absent is at 1. A listener setting, like `crosstalk`.
+    voices: Mutex<BTreeMap<String, f32>>,
     /// Whether we are talking, heard on what we send. Outlives each call's
     /// publication, like the rest of this.
     own: Arc<OwnVoice>,
@@ -333,6 +337,30 @@ impl Controls {
     pub fn set_crosstalk_muted(&self, muted: bool) {
         if let Ok(mut crosstalk) = self.crosstalk.lock() {
             crosstalk.muted = muted;
+        }
+    }
+
+    /// How loud `who` is played, `0.0..=2.0`, as we set it for them; 1 for
+    /// anyone we have not.
+    ///
+    /// Read by their audio task on every frame, like the crosstalk volume.
+    pub fn peer_volume(&self, who: &str) -> f32 {
+        self.voices.lock().ok().and_then(|voices| voices.get(who).copied()).unwrap_or(1.0)
+    }
+
+    /// Sets how loud `who` is played, clamped to `0.0..=2.0`. A non-finite
+    /// value is ignored, as for the crosstalk volume.
+    pub fn set_peer_volume(&self, who: &str, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        let volume = super::boost::clamp(volume);
+        if let Ok(mut voices) = self.voices.lock() {
+            if volume == 1.0 {
+                voices.remove(who);
+            } else {
+                voices.insert(who.to_string(), volume);
+            }
         }
     }
 
@@ -702,6 +730,23 @@ mod tests {
         assert_eq!(controls.crosstalk_volume(), 0.0);
         controls.set_crosstalk_volume(f32::NAN);
         assert_eq!(controls.crosstalk_volume(), 0.0, "NaN is ignored");
+    }
+
+    #[test]
+    fn a_person_is_at_full_volume_until_set_and_clamped_after() {
+        let controls = Controls::default();
+        assert_eq!(controls.peer_volume("a"), 1.0);
+        controls.set_peer_volume("a", 1.5);
+        assert_eq!(controls.peer_volume("a"), 1.5);
+        assert_eq!(controls.peer_volume("b"), 1.0, "only them");
+        controls.set_peer_volume("a", 3.0);
+        assert_eq!(controls.peer_volume("a"), 2.0);
+        controls.set_peer_volume("a", -1.0);
+        assert_eq!(controls.peer_volume("a"), 0.0);
+        controls.set_peer_volume("a", f32::NAN);
+        assert_eq!(controls.peer_volume("a"), 0.0, "NaN is ignored");
+        controls.set_peer_volume("a", 1.0);
+        assert_eq!(controls.peer_volume("a"), 1.0);
     }
 
     #[test]

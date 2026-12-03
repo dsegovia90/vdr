@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use moq_audio::{capture, decode, encode, playback};
 
+use crate::audio::boost::{self, Boost};
 use crate::audio::catchup::{self, Catchup, Outcome};
 use crate::audio::{Controls, Speaking, Speech, Talking, loudness};
 
@@ -271,7 +272,7 @@ pub(super) async fn subscribe(
     // the subroom they say they are in.
     stats: Arc<super::PeerStats>,
     // `None` plays them at full volume always: the loopback has no presence,
-    // so no room to be outside of.
+    // so no room to be outside of, and is ourselves, so no volume set for us.
     rooms: Option<Rooms>,
     // The loopback's `--audio-stall`: hold decoded audio back this long, once.
     stall: Option<Duration>,
@@ -386,6 +387,8 @@ async fn play(
     // The sink's own default. A peer already outside our subroom is turned down
     // below before their first frame is written.
     let mut volume = 1.0f32;
+    // What the sink's volume cannot do: above 100%, applied to the samples.
+    let mut booster = Boost::new(rate);
 
     let enabled = !crate::args::Args::get().no_catchup;
     let mut catchup = Catchup::new(rate, channels, enabled);
@@ -475,10 +478,16 @@ async fn play(
         // Applied after the talking check above, so their dot is unaffected,
         // and the quieter audio still goes into the mix the echo canceller
         // hears.
-        let wanted = match &rooms {
-            Some(rooms) if stats.room() != rooms.local.room() => rooms.controls.crosstalk_volume(),
-            _ => 1.0,
+        // Our own volume for them multiplies the subroom's, and is read the
+        // same way. Its part above 1 is a boost on the samples, below.
+        let total = match &rooms {
+            Some(rooms) => {
+                let place = if stats.room() != rooms.local.room() { rooms.controls.crosstalk_volume() } else { 1.0 };
+                boost::total(place, rooms.controls.peer_volume(&peer))
+            }
+            None => 1.0,
         };
+        let (wanted, gain) = boost::split(total);
         if wanted != volume {
             sink.set_volume(wanted);
             volume = wanted;
@@ -486,14 +495,22 @@ async fn play(
 
         let silent = catchup::is_silent(rms, frame.activity);
         let outcome = catchup.process(&mut samples, depth, silent);
+        // After catch-up, so its silence test and stretching see the voice
+        // as sent; untouched at 100% and below.
+        let boosted = !matches!(outcome, Outcome::Drop) && booster.apply(&mut samples, channels, gain);
+        if boosted {
+            bytes.clear();
+            bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        }
         let written = match outcome {
             // Idle: the decoder's own bytes, untouched.
-            Outcome::Play { changed: false } => Some(sink.write(&frame.data)),
-            Outcome::Play { changed: true } => {
+            Outcome::Play { changed: false } if !boosted => Some(sink.write(&frame.data)),
+            Outcome::Play { changed: true } if !boosted => {
                 bytes.clear();
                 bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
                 Some(sink.write(&bytes))
             }
+            Outcome::Play { .. } => Some(sink.write(&bytes)),
             Outcome::Drop => None,
             Outcome::SkipToLive => {
                 tracing::warn!(
@@ -515,7 +532,8 @@ async fn play(
                         // A fresh sink may refuse its first write, as every
                         // sink does before the device has read; that is not an
                         // overflow.
-                        if let Ok(write) = sink.write(&frame.data) {
+                        let first = if boosted { &bytes[..] } else { &frame.data[..] };
+                        if let Ok(write) = sink.write(first) {
                             fresh = write.accepted_sample_frames == 0;
                         }
                         None
@@ -527,7 +545,7 @@ async fn play(
                         tracing::warn!("[sync] {peer}: could not open a fresh sink, so not skipping: {error:#}");
                         sink.set_volume(volume);
                         catchup.skip_failed();
-                        Some(sink.write(&frame.data))
+                        Some(sink.write(if boosted { &bytes[..] } else { &frame.data[..] }))
                     }
                 }
             }
