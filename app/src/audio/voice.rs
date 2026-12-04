@@ -132,18 +132,45 @@ impl VoiceActivity {
     /// stretch too short to complete one answers as the last frame did, so a
     /// short read does not switch the dot off.
     pub(crate) fn hear(&mut self, samples: &[f32]) -> bool {
-        let Self { detector, framer, gate, hiss } = self;
         let mut completed = false;
         let mut heard = false;
+        self.listen(samples, false, |_, voiced| {
+            completed = true;
+            heard |= voiced;
+        });
+        if completed { heard } else { self.gate.voiced() }
+    }
+
+    /// Takes one stretch of interleaved samples and hands `each` every 16 kHz
+    /// mono frame it completes, as heard (without [`HISS`]), with whether the
+    /// detector called that frame a voice. For cutting speech out
+    /// (`audio::segment`), which needs the audio as well as the answer.
+    ///
+    /// **Non-finite samples become silence here**, before the detector and
+    /// before `each`: what is handed on may be kept and passed to a speech
+    /// model. The dot's [`hear`](Self::hear) does not do this, so its answers
+    /// stay exactly what they were.
+    #[allow(dead_code)] // Its caller arrives with the transcriber.
+    pub(crate) fn frames(&mut self, samples: &[f32], each: impl FnMut(&[f32; FRAME_SIZE], bool)) {
+        self.listen(samples, true, each);
+    }
+
+    /// The one path from samples to answers that [`hear`](Self::hear) and
+    /// [`frames`](Self::frames) share; `clean` is what tells them apart.
+    fn listen(&mut self, samples: &[f32], clean: bool, mut each: impl FnMut(&[f32; FRAME_SIZE], bool)) {
+        let Self { detector, framer, gate, hiss } = self;
+        let mut heard = [0.0f32; FRAME_SIZE];
         let mut floored = [0.0f32; FRAME_SIZE];
         framer.push(samples, |frame| {
-            completed = true;
-            for (out, &sample) in floored.iter_mut().zip(frame) {
+            heard.copy_from_slice(frame);
+            if clean {
+                heard.iter_mut().filter(|sample| !sample.is_finite()).for_each(|sample| *sample = 0.0);
+            }
+            for (out, &sample) in floored.iter_mut().zip(&heard) {
                 *out = sample + hiss.next() * HISS;
             }
-            heard |= gate.step(detector.predict(&floored[..]).as_f32());
+            each(&heard, gate.step(detector.predict(&floored[..]).as_f32()));
         });
-        if completed { heard } else { gate.voiced() }
     }
 }
 
@@ -198,7 +225,7 @@ fn rms(samples: &[f32]) -> f32 {
 }
 
 /// How long `count` interleaved samples last.
-fn span(count: usize, rate: u32, channels: usize) -> Duration {
+pub(super) fn span(count: usize, rate: u32, channels: usize) -> Duration {
     if rate == 0 || channels == 0 {
         return Duration::ZERO;
     }
@@ -325,7 +352,7 @@ impl Gate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Everything a framer hands on, as frames.
@@ -452,7 +479,7 @@ mod tests {
     /// by three resonances where an "ah" has them, in syllables four times a
     /// second. No recording, so nothing about a real voice is assumed beyond
     /// those textbook numbers.
-    fn vowel(seconds: usize) -> Vec<f32> {
+    pub(crate) fn vowel(seconds: usize) -> Vec<f32> {
         let mut out = source(48_000 * seconds);
         for (i, sample) in out.iter_mut().enumerate() {
             let t = i as f32 / 48_000.0;
@@ -504,7 +531,7 @@ mod tests {
     /// A short word the way a quick "yeah" goes: up in 20 ms, then dying
     /// away, so it is loudest at its start. `level` is its RMS over its
     /// length.
-    fn word(ms: usize, level: f32) -> Vec<f32> {
+    pub(crate) fn word(ms: usize, level: f32) -> Vec<f32> {
         let mut out = source(48 * ms);
         for (i, sample) in out.iter_mut().enumerate() {
             let at = i as f32 / 48.0;

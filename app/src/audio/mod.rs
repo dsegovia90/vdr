@@ -12,6 +12,7 @@ pub(crate) mod boost;
 pub(crate) mod catchup;
 mod control;
 mod devices;
+mod segment;
 mod voice;
 
 pub use control::{Controls, Crosstalk, MicStatus};
