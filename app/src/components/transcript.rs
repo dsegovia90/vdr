@@ -384,9 +384,14 @@ pub fn TranscriptPanel() -> Element {
                                 copied.set(None);
                             }
                         },
-                        span { class: "mr-2 text-xs text-neutral-500", "{row.clock}" }
-                        span { class: if row.own { "mr-2 font-medium text-blue-300" } else { "mr-2 font-medium text-neutral-100" }, "{row.speaker}" }
-                        span { class: "text-neutral-200", "{row.text}" }
+                        // Who and when on a line of their own, as a flex row:
+                        // a margin on an inline span does nothing in blitz
+                        // (seen: time, name and text ran together).
+                        div { class: "flex flex-row items-baseline gap-2",
+                            span { class: if row.own { "min-w-0 truncate text-xs font-medium text-blue-300" } else { "min-w-0 truncate text-xs font-medium text-neutral-100" }, "{row.speaker}" }
+                            span { class: "shrink-0 text-xs text-neutral-500", "{row.clock}" }
+                        }
+                        div { class: "text-neutral-200", "{row.text}" }
                     }
                 }
                 // Remounted at each settle, to scroll from its mount; see
