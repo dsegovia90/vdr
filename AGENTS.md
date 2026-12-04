@@ -121,7 +121,8 @@ focus.
   speed. `VDR_TEST_STT_MODEL=<gguf> cargo test -- --ignored a_real_model` runs
   the engine's test that needs a model.
 - **`--transcribe <model id | path.gguf>`** (testing only) turns the call's
-  transcription on from the start, until the settings switch exists: a model
+  transcription on from the start, whatever the Experimental tab's switch
+  says, until that switch is touched: a model
   id must already be in the data folder's `models/` (`--model-fetch`), so an
   `--ephemeral` run takes a path to the file instead. Nothing it hears is
   logged; `RUST_LOG=vdr=debug` shows `[transcribe] a line from …` per line
@@ -508,6 +509,8 @@ focus.
 | `transcribe/feed.rs` | the taps: `Feed` (on or off as one atomic, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on, never waits, and is a drop guard |
 | `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
 | `transcribe/filler.rs` | dropping a short lone "Yeah."/"Okay." a model invents from a cough or a key, and what that costs, measured (pure) |
+| `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure) and what the tab draws, sent only when it changes |
+| `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line, appended and flushed per line; local time (`Stamp`), the file name and the line format the panel's copy shares (pure) |
 | `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
 | `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
 | `transcript.rs` | the transcript panel's lines (by when said, capped), the marked range, the copy text, whether the pane is at its bottom (pure); the panel and its bar button are `components/transcript.rs` |
