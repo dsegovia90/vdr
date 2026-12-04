@@ -49,14 +49,36 @@
 //! would look exactly like a layout this renderer does not support. The
 //! numbers that vary go through the container's inline `style` as custom
 //! properties instead, which Stylo reads directly and [`TILE`] divides by.
+//!
+//! **With the transcript open, the breakpoints move by its width.** The
+//! panel sits inside the container, out of flow, and the container leaves
+//! room for it with padding, so every card's percentage shrinks with it. But
+//! the columns are chosen by the window's width, not the container's: blitz
+//! has no container queries (its `query_container_size` returns nothing).
+//! So [`TILE_PANEL`] and the panel's line breaks are [`TILE`] and the plain
+//! ones with `md:` and `xl:` moved up by [`PANEL_PX`], as whole literals; a
+//! test holds the two tables to each other.
 
 use std::collections::BTreeMap;
 
 use super::subroom::room_order;
 
 /// The container the cards wrap inside.
+/// `relative` so the transcript panel can sit inside it; nothing else here
+/// is placed against it.
 pub(super) const CONTAINER: &str =
-    "flex w-full min-h-0 flex-1 flex-row flex-wrap content-center justify-center gap-x-3";
+    "relative flex w-full min-h-0 flex-1 flex-row flex-wrap content-center justify-center gap-x-3";
+
+/// The container with the transcript open: the right padding is the
+/// panel's width and the gap before it, [`PANEL_PX`].
+pub(super) const CONTAINER_PANEL: &str =
+    "relative flex w-full min-h-0 flex-1 flex-row flex-wrap content-center justify-center gap-x-3 pr-[336px]";
+
+/// What the open transcript takes from the cards' width, in pixels: its
+/// `w-80` and a `gap-4`. The padding above and the breakpoints below must
+/// change with it. Only the tests read it.
+#[cfg(test)]
+const PANEL_PX: usize = 336;
 
 /// Columns at each width: narrow, `md`, `xl`, from the total number of tiles.
 pub(super) fn columns(tiles: usize) -> [usize; 3] {
@@ -81,6 +103,10 @@ pub(super) fn columns(tiles: usize) -> [usize; 3] {
 /// capped card is narrower than 16:9: the video's sides are cropped to fit
 /// (`camera/paint/fit.rs`).
 pub(super) const TILE: &str = "relative my-1.5 aspect-video h-[calc((100%-var(--labels)*24px)/var(--rows-n)-12px)] md:h-[calc((100%-var(--labels)*24px)/var(--rows-md)-12px)] xl:h-[calc((100%-var(--labels)*24px)/var(--rows-xl)-12px)] max-w-[calc((100%-(var(--cols-n)-1)*12px)/var(--cols-n))] md:max-w-[calc((100%-(var(--cols-md)-1)*12px)/var(--cols-md))] xl:max-w-[calc((100%-(var(--cols-xl)-1)*12px)/var(--cols-xl))]";
+
+/// [`TILE`] with the transcript open: `md:` is `min-[1104px]:` and `xl:` is
+/// `min-[1616px]:`, each moved up by [`PANEL_PX`].
+pub(super) const TILE_PANEL: &str = "relative my-1.5 aspect-video h-[calc((100%-var(--labels)*24px)/var(--rows-n)-12px)] min-[1104px]:h-[calc((100%-var(--labels)*24px)/var(--rows-md)-12px)] min-[1616px]:h-[calc((100%-var(--labels)*24px)/var(--rows-xl)-12px)] max-w-[calc((100%-(var(--cols-n)-1)*12px)/var(--cols-n))] min-[1104px]:max-w-[calc((100%-(var(--cols-md)-1)*12px)/var(--cols-md))] min-[1616px]:max-w-[calc((100%-(var(--cols-xl)-1)*12px)/var(--cols-xl))]";
 
 /// A label row's height in pixels: `h-6`, and the `24px` in [`TILE`]. The
 /// three must change together, or rows and labels stop adding up to the area
@@ -227,12 +253,25 @@ pub(super) fn sizing(rows: [usize; 3], cols: [usize; 3], labels: usize) -> Strin
 /// The line break that goes after the card at `position` (1-based) of a group
 /// of `count`, if a row ends there at any width; the classes show it only at
 /// the widths where it does. None after a group's last card: the next group's
-/// label, or the end of the area, ends that row.
-pub(super) fn break_after(cols: [usize; 3], count: usize, position: usize) -> Option<&'static str> {
+/// label, or the end of the area, ends that row. `panel`: the transcript is
+/// open, and the breakpoints are [`TILE_PANEL`]'s.
+pub(super) fn break_after(cols: [usize; 3], count: usize, position: usize, panel: bool) -> Option<&'static str> {
     if position == 0 || position >= count {
         return None;
     }
     let [narrow, md, xl] = cols.map(|cols| position.is_multiple_of(cols));
+    if panel {
+        return match (narrow, md, xl) {
+            (true, true, true) => Some("basis-full h-0"),
+            (true, true, false) => Some("basis-full h-0 min-[1616px]:hidden"),
+            (true, false, true) => Some("basis-full h-0 min-[1104px]:hidden min-[1616px]:block"),
+            (true, false, false) => Some("basis-full h-0 min-[1104px]:hidden"),
+            (false, true, true) => Some("hidden min-[1104px]:block basis-full h-0"),
+            (false, true, false) => Some("hidden min-[1104px]:block min-[1616px]:hidden basis-full h-0"),
+            (false, false, true) => Some("hidden min-[1616px]:block basis-full h-0"),
+            (false, false, false) => None,
+        };
+    }
     match (narrow, md, xl) {
         (true, true, true) => Some("basis-full h-0"),
         (true, true, false) => Some("basis-full h-0 xl:hidden"),
@@ -255,7 +294,7 @@ mod tests {
         let mut rows = vec![0];
         for position in 1..=tiles {
             *rows.last_mut().unwrap() += 1;
-            if break_after(cols, tiles, position).is_some() && position.is_multiple_of(cols[width]) {
+            if break_after(cols, tiles, position, false).is_some() && position.is_multiple_of(cols[width]) {
                 rows.push(0);
             }
         }
@@ -298,10 +337,10 @@ mod tests {
     fn breaks_show_exactly_where_a_row_ends() {
         // Three tiles: narrow breaks after 1 and 2, md after 2, xl never.
         let cols = columns(3);
-        assert_eq!(break_after(cols, 3, 1), Some("basis-full h-0 md:hidden"));
-        assert_eq!(break_after(cols, 3, 2), Some("basis-full h-0 xl:hidden"));
+        assert_eq!(break_after(cols, 3, 1, false), Some("basis-full h-0 md:hidden"));
+        assert_eq!(break_after(cols, 3, 2, false), Some("basis-full h-0 xl:hidden"));
         // Never after the last card.
-        assert_eq!(break_after(cols, 3, 3), None);
+        assert_eq!(break_after(cols, 3, 3, false), None);
     }
 
     #[test]
@@ -309,8 +348,8 @@ mod tests {
         // Three tiles in all, two of them in a group: at xl the global three
         // columns mean no break inside the pair, at narrow one after the first.
         let cols = columns(3);
-        assert_eq!(break_after(cols, 2, 1), Some("basis-full h-0 md:hidden"));
-        assert_eq!(break_after(cols, 2, 2), None);
+        assert_eq!(break_after(cols, 2, 1, false), Some("basis-full h-0 md:hidden"));
+        assert_eq!(break_after(cols, 2, 2, false), None);
     }
 
     #[test]
@@ -462,5 +501,34 @@ mod tests {
             sizing([0, 2, 1], [1, 2, 0], 0),
             "--rows-n:1;--rows-md:2;--rows-xl:1;--cols-n:1;--cols-md:2;--cols-xl:1;--labels:0"
         );
+    }
+
+    /// `md:` and `xl:` moved up by the panel's width.
+    fn moved(class: &str) -> String {
+        class.replace("md:", &format!("min-[{}px]:", 768 + PANEL_PX)).replace("xl:", &format!("min-[{}px]:", 1280 + PANEL_PX))
+    }
+
+    #[test]
+    fn the_panel_tile_is_the_tile_with_its_breakpoints_moved() {
+        assert_eq!(TILE_PANEL, moved(TILE));
+    }
+
+    #[test]
+    fn the_panel_breaks_are_the_breaks_with_their_breakpoints_moved() {
+        for tiles in 1..=12 {
+            let cols = columns(tiles);
+            for position in 0..=tiles {
+                assert_eq!(
+                    break_after(cols, tiles, position, true).map(str::to_string),
+                    break_after(cols, tiles, position, false).map(moved),
+                    "{tiles} tiles, after {position}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_container_leaves_the_panel_its_width() {
+        assert_eq!(CONTAINER_PANEL, format!("{CONTAINER} pr-[{PANEL_PX}px]"));
     }
 }
