@@ -38,7 +38,9 @@
 //! written down on this computer. The switch, the model and the downloads
 //! live in `transcribe::switch`, which outlives this tab; the tab draws what
 //! it sends and calls in. Switching on never downloads: with no model on
-//! disk, the tab offers the download.
+//! disk, the tab offers the download. Under the models, while it is on, the
+//! words to know: terms handed to the model with every phrase so it spells
+//! them as listed, applied from the next phrase without reloading it.
 //!
 //! **Off means neither publish nor show.** The flag lives on our own entry,
 //! where the presence announcer reads it four times a second (a report
@@ -51,6 +53,7 @@ use std::time::Duration;
 
 use dioxus_native::prelude::*;
 
+use super::super::keys::{KeyFocus, SettingsPanel};
 use super::Row;
 use super::updates::Switch;
 use crate::channel::use_channel;
@@ -59,6 +62,7 @@ use crate::net::PeerStats;
 use crate::settings::Settings;
 use crate::transcribe::models::Model;
 use crate::transcribe::switch::{Shown, Transcription, View};
+use crate::transcribe::words;
 use crate::transcribe::worker::Status;
 
 /// How often the tab looks at where the call is: a move arrives from the
@@ -294,7 +298,130 @@ fn TranscribeCalls() -> Element {
         for (model, shown) in now.models.iter().cloned() {
             ModelRow { key: "{model.id}", model, shown, chosen: model.id == chosen.id }
         }
+        if now.on {
+            WordsToKnow { words: now.words.clone(), takes_words: now.takes_words }
+        }
     }
+}
+
+/// The words to know: a field that adds what is typed on Enter or the
+/// button, and each term with a button that removes it. Every change goes
+/// to the transcriber at once and to the settings file.
+#[component]
+fn WordsToKnow(words: Arc<[String]>, takes_words: Option<bool>) -> Element {
+    let transcription = use_context::<Arc<Transcription>>();
+    let focus = use_context::<KeyFocus>();
+    let SettingsPanel { mut recording, .. } = use_context::<SettingsPanel>();
+    let mut draft = use_signal(String::new);
+    let apply = {
+        let transcription = transcription.clone();
+        move |next: Vec<String>| {
+            transcription.set_words(&next);
+            Settings::update(move |settings| settings.transcribe_words = (!next.is_empty()).then_some(next));
+        }
+    };
+    let add = {
+        let words = words.clone();
+        let apply = apply.clone();
+        move || {
+            // Read into a local first: no read guard is held past here.
+            let typed = draft.peek().clone();
+            let next = words::add(&words, &typed);
+            if next[..] != words[..] {
+                apply(next);
+            }
+            draft.set(String::new());
+        }
+    };
+    let full = words.len() >= words::COUNT_MAX;
+    rsx! {
+        div { class: "flex flex-col gap-2 border-t border-neutral-800 py-3",
+            div { class: "flex flex-col gap-0.5",
+                span { class: "text-sm text-neutral-100", "Words to know" }
+                span { class: "text-xs text-neutral-500",
+                    "Names and terms the transcript should spell right. One per line or separated by commas. Write them as they should appear."
+                }
+                if takes_words == Some(false) {
+                    span { class: "text-xs text-amber-400", "This model does not use the list." }
+                }
+                if full {
+                    span { class: "text-xs text-amber-400", "The list is full: {words::COUNT_MAX} terms at most." }
+                }
+            }
+            div { class: "flex flex-row items-center gap-2",
+                input {
+                    class: "min-w-0 flex-1 rounded-md bg-neutral-800 px-3 py-2 text-sm text-neutral-100",
+                    r#type: "text",
+                    placeholder: "Parakeet, MoQ, Dioxus",
+                    value: "{draft}",
+                    // Shortcuts pause while this has the keyboard, as for the
+                    // display name: `m` here is a letter of a word. Noted on
+                    // the press too, before blitz moves focus here, so the
+                    // page's root does not take it straight back.
+                    onmousedown: move |_| {
+                        if recording.peek().is_some() {
+                            recording.set(None);
+                        }
+                        focus.set_typing(true);
+                    },
+                    onfocus: move |_| focus.set_typing(true),
+                    onblur: move |_| focus.set_typing(false),
+                    oninput: move |evt: FormEvent| draft.set(evt.value()),
+                    onkeydown: {
+                        let mut add = add.clone();
+                        move |evt: KeyboardEvent| {
+                            // Enter arrives as a named key or as a newline
+                            // character depending on the platform's IME path.
+                            let is_enter = matches!(evt.key(), Key::Enter)
+                                || matches!(evt.key(), Key::Character(ref s) if s == "\n");
+                            if is_enter {
+                                evt.prevent_default();
+                                add();
+                            }
+                        }
+                    },
+                }
+                Button {
+                    size: Size::Small,
+                    disabled: full,
+                    onclick: {
+                        let mut add = add.clone();
+                        move |_| add()
+                    },
+                    "Add"
+                }
+            }
+            if !words.is_empty() {
+                // Wrapped rows of chips; spacing by gap, since a margin on an
+                // inline element does nothing in blitz.
+                div { class: "flex flex-row flex-wrap gap-2",
+                    for term in words.iter().cloned() {
+                        div {
+                            key: "{term}",
+                            class: "flex flex-row items-center gap-1 rounded-md bg-neutral-800 py-0.5 pl-2 pr-0.5",
+                            span { class: "text-sm text-neutral-100", "{term}" }
+                            Button {
+                                size: Size::Small,
+                                onclick: {
+                                    let words = words.clone();
+                                    let apply = apply.clone();
+                                    let term = term.clone();
+                                    move |_| apply(without(&words, &term))
+                                },
+                                "\u{d7}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `words` without `term`. By the term, not its place: the terms are
+/// unique, and a place could have moved since the button was drawn.
+fn without(words: &[String], term: &str) -> Vec<String> {
+    words.iter().filter(|kept| *kept != term).cloned().collect()
 }
 
 /// One model: chosen by a click on it, with its size, where it stands, the
@@ -415,7 +542,16 @@ mod tests {
                 .map(|model| (model, if model.id == chosen.id { shown.clone() } else { Shown::Absent }))
                 .collect(),
             status,
+            words: Arc::from([]),
+            takes_words: None,
         }
+    }
+
+    #[test]
+    fn removing_takes_only_that_term() {
+        let words = vec!["MoQ".to_string(), "iroh".to_string(), "Blitz".to_string()];
+        assert_eq!(without(&words, "iroh"), ["MoQ", "Blitz"]);
+        assert_eq!(without(&words, "Iroh"), words, "case counts");
     }
 
     #[test]

@@ -99,7 +99,7 @@ pub fn run(request: Result<Request, String>) -> i32 {
     };
     let loaded = loading.elapsed();
     let running = Instant::now();
-    match engine.transcribe(&samples) {
+    match engine.transcribe(&samples, &[]) {
         Ok(text) => {
             let ran = running.elapsed();
             println!("{text}");

@@ -33,6 +33,12 @@
 //! one-word answer looks the same, and a transcript must not lose it.
 //! Cleaning stray words is left to whoever reads it.
 //!
+//! **Words to know reach every phrase without a restart.** The list is held
+//! here as one shared slice and read as each segment is taken, so a change
+//! in the tab applies from the next phrase, and the model stays loaded.
+//! Whether the loaded model uses them is known once it has loaded, for the
+//! tab to say.
+//!
 //! **Nothing said is ever logged**: counts, lengths and timings only. A
 //! [`Line`]'s `Debug` leaves its text out.
 
@@ -69,12 +75,21 @@ const LOOK: Duration = Duration::from_millis(250);
 /// What turns samples into text: the engine, or a stand-in in tests.
 pub trait Recognise {
     /// The text in `samples` (16 kHz mono), trimmed; empty for nothing.
-    fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError>;
+    /// `words`: the words to know, which a model that does not take them
+    /// ignores.
+    fn transcribe(&mut self, samples: &[f32], words: &[String]) -> Result<String, EngineError>;
+
+    /// Whether this model uses the words to know.
+    fn takes_words(&self) -> bool;
 }
 
 impl Recognise for Engine {
-    fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError> {
-        Engine::transcribe(self, samples)
+    fn transcribe(&mut self, samples: &[f32], words: &[String]) -> Result<String, EngineError> {
+        Engine::transcribe(self, samples, words)
+    }
+
+    fn takes_words(&self) -> bool {
+        Engine::takes_words(self)
     }
 }
 
@@ -163,6 +178,12 @@ struct Shared {
     state: Mutex<(u64, Status)>,
     listeners: Mutex<Vec<UnboundedSender<Event>>>,
     counts: Mutex<Counts>,
+    /// The words to know, cleaned: swapped whole, so a segment is given one
+    /// list or the next, never half of each.
+    words: Mutex<Arc<[String]>>,
+    /// Whether the current turn-on's model uses them; `None` until it has
+    /// loaded, and while off.
+    takes_words: Mutex<Option<bool>>,
     /// Bumped once per worker that ends, for tests to wait on.
     ended: AtomicU64,
 }
@@ -178,6 +199,8 @@ impl Transcriber {
                 state: Mutex::new((0, Status::Off)),
                 listeners: Mutex::new(Vec::new()),
                 counts: Mutex::new(Counts::default()),
+                words: Mutex::new(Arc::from([])),
+                takes_words: Mutex::new(None),
                 ended: AtomicU64::new(0),
             }),
             control: Mutex::new((0, None)),
@@ -269,6 +292,26 @@ impl Transcriber {
         self.shared.counts.lock().map(|counts| *counts).unwrap_or_default()
     }
 
+    /// The words to know, from the next segment on, whatever is loaded.
+    /// Cleaned here too, so nothing uncleaned reaches the model.
+    pub fn set_words(&self, words: &[String]) {
+        let words: Arc<[String]> = super::words::clean(words).into();
+        if let Ok(mut held) = self.shared.words.lock() {
+            *held = words;
+        }
+    }
+
+    /// The words to know as they stand.
+    pub fn words(&self) -> Arc<[String]> {
+        self.shared.words()
+    }
+
+    /// Whether the model loaded now uses the words to know: `None` while
+    /// off or loading. Known before the status says on.
+    pub fn takes_words(&self) -> Option<bool> {
+        self.shared.takes_words.lock().map(|takes| *takes).unwrap_or(None)
+    }
+
     /// Sends `listener` the status now, then every change and every line
     /// until it is closed. Lines said before it listened are not sent.
     pub fn listen(&self, listener: UnboundedSender<Event>) {
@@ -309,6 +352,7 @@ impl Shared {
         let Ok(mut state) = self.state.lock() else { return };
         state.0 = generation;
         self.feed.close();
+        self.set_takes_words(None);
         self.set(&mut state, status);
     }
 
@@ -335,6 +379,16 @@ impl Shared {
     fn emit(&self, event: Event) {
         if let Ok(mut listeners) = self.listeners.lock() {
             listeners.retain(|listener| listener.unbounded_send(event.clone()).is_ok());
+        }
+    }
+
+    fn words(&self) -> Arc<[String]> {
+        self.words.lock().map(|words| words.clone()).unwrap_or_else(|_| Arc::from([]))
+    }
+
+    fn set_takes_words(&self, takes: Option<bool>) {
+        if let Ok(mut held) = self.takes_words.lock() {
+            *held = takes;
         }
     }
 
@@ -371,7 +425,12 @@ fn work(shared: &Shared, generation: u64, load: Loader) {
             return;
         }
     };
-    if shared.current(generation, |state| shared.set(state, Status::On)).is_none() {
+    let takes_words = engine.takes_words();
+    let on = shared.current(generation, |state| {
+        shared.set_takes_words(Some(takes_words));
+        shared.set(state, Status::On);
+    });
+    if on.is_none() {
         return;
     }
     tracing::info!("[transcribe] on");
@@ -418,7 +477,8 @@ fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: B
             shared.current(generation, |state| shared.set(state, Status::Behind));
         }
         if let Some(piece) = queue.pop() {
-            let said = engine.transcribe(&piece.segment.samples);
+            let words = shared.words();
+            let said = engine.transcribe(&piece.segment.samples, &words);
             if shared.current(generation, |_| ()).is_none() {
                 return;
             }
@@ -486,18 +546,33 @@ mod tests {
 
     /// Says `texts[k]` for a segment whose first sample is `k`; waits for
     /// a go on `gate` first when it has one; marks `dropped` when freed.
+    /// Notes the words to know each call was given in `heard`, and says
+    /// whether it takes them as `takes` does.
     struct Fake {
         texts: Vec<&'static str>,
         gate: Option<Receiver<()>>,
         dropped: Arc<AtomicBool>,
+        heard: Arc<Mutex<Vec<Vec<String>>>>,
+        takes: bool,
+    }
+
+    impl Fake {
+        fn new(texts: &[&'static str], gate: Option<Receiver<()>>, dropped: Arc<AtomicBool>) -> Self {
+            Fake { texts: texts.to_vec(), gate, dropped, heard: Arc::default(), takes: true }
+        }
     }
 
     impl Recognise for Fake {
-        fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError> {
+        fn transcribe(&mut self, samples: &[f32], words: &[String]) -> Result<String, EngineError> {
             if let Some(gate) = &self.gate {
                 let _ = gate.recv_timeout(Duration::from_secs(10));
             }
+            self.heard.lock().unwrap().push(words.to_vec());
             Ok(self.texts[samples[0] as usize].to_string())
+        }
+
+        fn takes_words(&self) -> bool {
+            self.takes
         }
     }
 
@@ -525,14 +600,14 @@ mod tests {
 
     fn fake(texts: &[&'static str]) -> (Loader, Arc<AtomicBool>) {
         let dropped = Arc::new(AtomicBool::new(false));
-        let engine = Fake { texts: texts.to_vec(), gate: None, dropped: dropped.clone() };
+        let engine = Fake::new(texts, None, dropped.clone());
         (Box::new(move || Ok(Box::new(engine) as Box<dyn Recognise>)), dropped)
     }
 
     fn gated(texts: &[&'static str]) -> (Loader, Arc<AtomicBool>, Sender<()>) {
         let dropped = Arc::new(AtomicBool::new(false));
         let (go, gate) = channel();
-        let engine = Fake { texts: texts.to_vec(), gate: Some(gate), dropped: dropped.clone() };
+        let engine = Fake::new(texts, Some(gate), dropped.clone());
         (Box::new(move || Ok(Box::new(engine) as Box<dyn Recognise>)), dropped, go)
     }
 
@@ -733,7 +808,7 @@ mod tests {
         let seen = first_dropped.clone();
         let loaded_after_free = Arc::new(AtomicBool::new(false));
         let noted = loaded_after_free.clone();
-        let second = Fake { texts: vec!["Two."], gate: None, dropped: Arc::new(AtomicBool::new(false)) };
+        let second = Fake::new(&["Two."], None, Arc::new(AtomicBool::new(false)));
         rig.transcriber.start_with(Box::new(move || {
             noted.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(Box::new(second) as Box<dyn Recognise>)
@@ -801,6 +876,57 @@ mod tests {
         let (tx, mut late) = unbounded();
         rig.transcriber.listen(tx);
         assert_eq!(next(&mut late), Event::Status(Status::Off));
+    }
+
+    /// Each segment is given the list as it stands when it is taken; a
+    /// change applies from the next one, with the same model loaded.
+    #[test]
+    fn words_to_know_reach_each_segment_and_a_change_applies_to_the_next() {
+        let mut rig = rig();
+        let (go, gate) = channel();
+        let engine = Fake::new(&["One.", "Two.", "Three."], Some(gate), Arc::new(AtomicBool::new(false)));
+        let heard = engine.heard.clone();
+        rig.transcriber.set_words(&["MoQ".to_string(), " iroh ".to_string(), "MoQ".to_string()]);
+        assert_eq!(&*rig.transcriber.words(), ["MoQ", "iroh"], "cleaned as set");
+        let loads = Arc::new(AtomicU64::new(0));
+        let counted = loads.clone();
+        rig.transcriber.start_with(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(engine) as Box<dyn Recognise>)
+        }));
+        until("on", || rig.transcriber.status() == Status::On);
+        assert_eq!(rig.transcriber.takes_words(), Some(true));
+        say(&rig.feed, piece(ada(), 0, 0.0, 1.0));
+        go.send(()).unwrap();
+        until("the first", || heard.lock().unwrap().len() == 1);
+        rig.transcriber.set_words(&["Blitz".to_string()]);
+        say(&rig.feed, piece(ada(), 1, 2.0, 1.0));
+        go.send(()).unwrap();
+        until("the second", || heard.lock().unwrap().len() == 2);
+        rig.transcriber.set_words(&[]);
+        say(&rig.feed, piece(ada(), 2, 4.0, 1.0));
+        go.send(()).unwrap();
+        until("the third", || heard.lock().unwrap().len() == 3);
+        let heard = heard.lock().unwrap().clone();
+        assert_eq!(heard, [vec!["MoQ".to_string(), "iroh".to_string()], vec!["Blitz".to_string()], vec![]]);
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "never reloaded");
+        let lines = settled(&mut rig.events).into_iter().filter(|event| matches!(event, Event::Line(_))).count();
+        assert_eq!(lines, 3);
+    }
+
+    /// Whether the model uses the list is known by the time the status
+    /// says on, and forgotten when off.
+    #[test]
+    fn a_model_without_words_says_so_and_off_forgets() {
+        let rig = rig();
+        let mut engine = Fake::new(&[], None, Arc::new(AtomicBool::new(false)));
+        engine.takes = false;
+        assert_eq!(rig.transcriber.takes_words(), None);
+        rig.transcriber.start_with(Box::new(move || Ok(Box::new(engine) as Box<dyn Recognise>)));
+        until("on", || rig.transcriber.status() == Status::On);
+        assert_eq!(rig.transcriber.takes_words(), Some(false));
+        rig.transcriber.stop();
+        assert_eq!(rig.transcriber.takes_words(), None);
     }
 
     #[test]

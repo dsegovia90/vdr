@@ -22,14 +22,25 @@
 //! would be killed by an illegal instruction the first time a model ran, so
 //! [`Engine::load`] refuses first, with words that can be shown as they are.
 //!
+//! **Words to know go only to a model that takes them.** The runtime says
+//! so per model (`Model::supports(Feature::Vocabulary)`); read in the sys
+//! crate's source, Parakeet's transducer models say yes and its CTC ones and
+//! Moonshine say no. Handed to one that does not, the runtime drops them
+//! with a warning on every call, so they are never handed over there. The
+//! runtime rebuilds its matcher only when the terms change, so passing the
+//! same list with every phrase costs nothing (read in its source).
+//!
 //! **Nothing heard is ever logged here**, only sizes, timings and the
 //! library's own diagnostics, which say nothing about the audio's content.
+//! Of the words to know, only how many: they are the person's own, but a
+//! log is attached to bug reports. (The runtime itself logs a term it
+//! cannot spell, by name, once per change of the list.)
 
 use std::path::Path;
 use std::sync::Once;
 use std::time::Instant;
 
-use transcribe_cpp::{Model, ModelOptions, RunOptions, Session, SessionOptions};
+use transcribe_cpp::{Feature, Model, ModelOptions, RunOptions, Session, SessionOptions};
 
 /// The only sample rate the engine takes, in one channel.
 pub const RATE: u32 = 16_000;
@@ -74,6 +85,10 @@ pub struct Engine {
     model: Model,
     session: Session,
     threads: i32,
+    /// Whether this model takes words to know.
+    takes_words: bool,
+    /// How many words to know the last call was given, to log a change.
+    words: usize,
 }
 
 impl Engine {
@@ -98,7 +113,11 @@ impl Engine {
             model.variant(),
             model.backend()
         );
-        Ok(Engine { model, session, threads })
+        let takes_words = model.supports(Feature::Vocabulary);
+        if !takes_words {
+            tracing::info!("this speech model does not use words to know; they are not passed to it");
+        }
+        Ok(Engine { model, session, threads, takes_words, words: 0 })
     }
 
     /// Where it runs, as the library names it (`MTL0`, `CPU`, …).
@@ -111,6 +130,11 @@ impl Engine {
         self.threads
     }
 
+    /// Whether this model takes words to know.
+    pub fn takes_words(&self) -> bool {
+        self.takes_words
+    }
+
     /// The most samples one call takes, when the model has a limit
     /// (Moonshine's is 81.92 s; Parakeet has none).
     pub fn max_samples(&self) -> Option<usize> {
@@ -119,16 +143,23 @@ impl Engine {
     }
 
     /// The text in `samples` (16 kHz, mono, -1..1), trimmed; empty when
-    /// nothing was said. Blocks for the whole computation.
-    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError> {
+    /// nothing was said. `words`: names and terms to spell as listed,
+    /// cleaned already; ignored by a model that does not take them. Blocks
+    /// for the whole computation.
+    pub fn transcribe(&mut self, samples: &[f32], words: &[String]) -> Result<String, EngineError> {
         if samples.is_empty() {
             return Ok(String::new());
         }
         if let Some(max) = self.max_samples().filter(|max| samples.len() > *max) {
             return Err(EngineError::TooLong { samples: samples.len(), max });
         }
+        let options = run_options(self.takes_words, words);
+        if options.vocabulary.len() != self.words {
+            self.words = options.vocabulary.len();
+            tracing::info!("speech model given {} words to know", self.words);
+        }
         let started = Instant::now();
-        let transcript = self.session.run(samples, &RunOptions::default()).map_err(EngineError::Run)?;
+        let transcript = self.session.run(samples, &options).map_err(EngineError::Run)?;
         tracing::debug!(
             "transcribed {:.2} s of audio in {} ms",
             samples.len() as f64 / RATE as f64,
@@ -136,6 +167,13 @@ impl Engine {
         );
         Ok(transcript.text.trim().to_string())
     }
+}
+
+/// The options for one call: the words to know only for a model that takes
+/// them.
+fn run_options(takes_words: bool, words: &[String]) -> RunOptions {
+    let vocabulary = if takes_words { words.to_vec() } else { Vec::new() };
+    RunOptions { vocabulary, ..Default::default() }
 }
 
 /// Threads for a machine with `available` cores: half of them, from one to
@@ -205,6 +243,18 @@ mod tests {
     }
 
     #[test]
+    fn words_go_only_to_a_model_that_takes_them() {
+        let words = vec!["MoQ".to_string(), "Blitz Dom".to_string()];
+        assert_eq!(run_options(true, &words).vocabulary, words);
+        assert!(run_options(false, &words).vocabulary.is_empty());
+        assert!(run_options(true, &[]).vocabulary.is_empty());
+        // Everything else stays the library's default.
+        let defaults = RunOptions::default();
+        let given = run_options(true, &words);
+        assert_eq!((given.language, given.prompt, given.prefix), (defaults.language, defaults.prompt, defaults.prefix));
+    }
+
+    #[test]
     fn an_engine_can_move_to_its_worker_thread() {
         fn send<T: Send>() {}
         send::<Engine>();
@@ -244,10 +294,11 @@ mod tests {
         };
         let mut engine = Engine::load(Path::new(&path)).expect("model loads");
         assert!(!engine.backend().is_empty());
-        assert_eq!(engine.transcribe(&[]).expect("empty is fine"), "");
+        assert_eq!(engine.transcribe(&[], &[]).expect("empty is fine"), "");
         // Not asserted empty: Moonshine Small says "You" to one second of
         // digital zeros, though not to ten.
         let silence = vec![0.0f32; RATE as usize];
-        engine.transcribe(&silence).expect("silence transcribes");
+        engine.transcribe(&silence, &[]).expect("silence transcribes");
+        engine.transcribe(&silence, &["MoQ".to_string()]).expect("with words to know, whether or not it takes them");
     }
 }
