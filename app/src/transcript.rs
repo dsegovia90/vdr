@@ -102,9 +102,12 @@ pub struct Selection {
 
 impl Selection {
     /// A click on the line `id`: the first end, then the last, then a new
-    /// range starting there.
+    /// range starting there. A second click on a line marked alone unmarks
+    /// it, so there is a way back to nothing marked without the button.
     pub fn click(self, id: u64) -> Self {
         match (self.first, self.last) {
+            (Some(first), None) if first == id => Self::default(),
+            (Some(first), Some(last)) if first == id && last == id => Self::default(),
             (Some(first), None) => Self { first: Some(first), last: Some(id) },
             _ => Self { first: Some(id), last: None },
         }
@@ -322,6 +325,16 @@ mod tests {
         lines.insert_within(line(9, "y"), 3);
         assert_eq!(range.range(&lines), None);
         assert!(range.kept(&lines).is_empty());
+    }
+
+    #[test]
+    fn a_second_click_on_a_line_marked_alone_unmarks_it() {
+        let once = Selection::default().click(7);
+        assert!(!once.is_empty());
+        assert!(once.click(7).is_empty());
+        // A range is not undone by a click on one of its ends: that starts anew.
+        let range = Selection::default().click(7).click(9);
+        assert!(!range.click(7).is_empty());
     }
 
     #[test]
