@@ -8993,6 +8993,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "iroh",
+ "libc",
  "moq-audio",
  "moq-json",
  "moq-mux",

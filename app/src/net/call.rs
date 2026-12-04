@@ -66,6 +66,7 @@ use super::forwarded::Forwarded;
 use super::metrics::{Ask, Clock, Counts, FpsMeter, Path, PeerStats, Request, classify};
 use super::quality::{self, Link, Seen};
 use crate::audio::Controls;
+use crate::transcribe::file::Transcripts;
 use crate::camera::{FrameFeed, FrameSlot, encode_size, from_decoded};
 
 /// Aborts a task when it goes out of scope.
@@ -654,6 +655,26 @@ pub(super) fn room_label(url: &url::Url) -> String {
     }
 }
 
+/// A join's room as its transcript names it: the path, or the relay when the
+/// path is empty (as the recent rooms list names it), or the hosted room's
+/// name; `None` for a direct call. Never the link, which can carry a token.
+fn transcript_room(peering: &Peering) -> Option<String> {
+    match peering {
+        Peering::Join(url) => {
+            let path = url.path().trim_matches('/');
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+            let host = url.host_str()?;
+            // An iroh relay's host is a 64-character key; its front tells two
+            // apart, as on screen.
+            Some(if url.scheme() == "iroh" && host.len() > 12 { host[..12].to_string() } else { host.to_string() })
+        }
+        Peering::Host(room) => Some(room.clone()),
+        Peering::Dial(_) | Peering::Listen | Peering::Loopback | Peering::Idle => None,
+    }
+}
+
 /// What a participant publishes their own camera and microphone under.
 ///
 /// The `.hang` suffix is load-bearing: catalog-format detection keys off it,
@@ -1122,6 +1143,7 @@ pub(super) fn spawn(
     share: ShareWish,
     doors: Arc<door::Doors>,
     hosts: UnboundedSender<HostNews>,
+    transcripts: Arc<Transcripts>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("call".into())
@@ -1139,7 +1161,11 @@ pub(super) fn spawn(
                 let (relay, statuses) = futures_channel::mpsc::unbounded();
                 tokio::spawn(crate::awake::follow(statuses, status));
                 let status = relay;
-                match run(decisions, feed, &status, participants, controls, metrics, local, share, doors, hosts).await {
+                let outcome =
+                    run(decisions, feed, &status, participants, controls, metrics, local, share, doors, hosts, &transcripts).await;
+                // A join that ended in an error ended all the same.
+                transcripts.end();
+                match outcome {
                     Ok(()) => {
                         tracing::info!("call ended");
                         let _ = status.unbounded_send(RemoteStatus::Ended);
@@ -1174,6 +1200,7 @@ async fn run(
     share: ShareWish,
     doors: Arc<door::Doors>,
     hosts: UnboundedSender<HostNews>,
+    transcripts: &Transcripts,
 ) -> Result<(), String> {
     let report = |next: RemoteStatus| {
         let _ = status.unbounded_send(next);
@@ -1222,6 +1249,9 @@ async fn run(
     let linger = RETRY_BUDGET + std::time::Duration::from_secs(1);
 
     loop {
+        // Here, at the top of each attempt, is where the last one has ended:
+        // what is said after this starts a new transcript.
+        transcripts.end();
         // The decision may already be made (`--listen` / `--dial`) or may be the
         // user's to make, in the app. Either way it is awaited *here*, after binding and
         // before the camera: our key must be visible while we wait, and waiting on
@@ -1256,6 +1286,7 @@ async fn run(
         }
 
         report(RemoteStatus::Preparing);
+        transcripts.begin(transcript_room(&peering));
         // **The call does not wait for the camera.** Its video is added by the
         // encode thread when the first frame arrives, which for someone whose
         // camera is off may be mid-call or never; until then the broadcast
@@ -4696,6 +4727,21 @@ mod presence_tests {
         assert!(super::catalog_cut_off(&moq_mux::Error::Json(moq_json::Error::Net(moq_net::Error::Dropped))));
         assert!(!super::catalog_cut_off(&moq_mux::Error::Json(moq_json::Error::Json("expected value".into()))));
         assert!(!super::catalog_cut_off(&moq_mux::Error::Json(moq_json::Error::MissingSnapshot)));
+    }
+
+    #[test]
+    fn a_transcript_names_the_room_never_the_link() {
+        let room = |link: &str| super::transcript_room(&Peering::Join(link.parse().unwrap()));
+        assert_eq!(room("https://relay.example.com/team?jwt=secret").as_deref(), Some("team"));
+        assert_eq!(room("http://localhost:4443/a/b/?door=secret").as_deref(), Some("a/b"));
+        assert_eq!(room("https://relay.example.com/?jwt=secret").as_deref(), Some("relay.example.com"));
+        let key = "a".repeat(64);
+        assert_eq!(room(&format!("iroh://{key}/")).as_deref(), Some("aaaaaaaaaaaa"));
+        assert_eq!(super::transcript_room(&Peering::Host("team".into())).as_deref(), Some("team"));
+        let peer: iroh::EndpointId = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        for other in [Peering::Dial(peer), Peering::Listen, Peering::Loopback, Peering::Idle] {
+            assert_eq!(super::transcript_room(&other), None, "{other:?}");
+        }
     }
 
     /// The wiring table: whether the origins are shared, and whether a join

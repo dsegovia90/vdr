@@ -173,6 +173,11 @@ pub struct Remote {
     // which are built on this and not here yet.
     #[allow(dead_code)]
     pub transcriber: Arc<crate::transcribe::worker::Transcriber>,
+    /// Each join's transcript file: which one is being written, for the
+    /// transcript panel to point at.
+    // Read by the transcript panel, which is built on this and not here yet.
+    #[allow(dead_code)]
+    pub transcripts: Arc<crate::transcribe::file::Transcripts>,
 }
 
 /// Starts whichever remote path the command line asked for.
@@ -409,6 +414,8 @@ pub fn use_remote() -> Remote {
         if let Some(value) = &Args::get().transcribe {
             transcriber.start_from_flag(value);
         }
+        let transcripts = Arc::new(crate::transcribe::file::Transcripts::in_data_folder());
+        transcripts.follow(&transcriber);
         let share = ShareWish::new();
         let (tap, feed) = frame_tap();
         // The decision, not the feed, is what gets deferred. The call thread
@@ -451,6 +458,7 @@ pub fn use_remote() -> Remote {
                     share.clone(),
                     doors.clone(),
                     heard,
+                    transcripts.clone(),
                 );
                 // `--listen` / `--dial` decide immediately; `Idle` waits for the
                 // UI. The CLI path is deliberately unchanged: it is how two
@@ -504,6 +512,7 @@ pub fn use_remote() -> Remote {
             share,
             recent,
             transcriber,
+            transcripts,
         }
     })
 }
