@@ -27,11 +27,11 @@
 //! the window, so a [`Status`] is sent only when it differs from the last
 //! one, and download progress moves in whole percent.
 
-mod fetch;
+pub mod fetch;
 mod install;
 mod link;
 mod release;
-mod verify;
+pub mod verify;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

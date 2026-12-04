@@ -35,6 +35,12 @@ fn main() {
         install_crypto_provider();
         std::process::exit(who::run(request));
     }
+    // The same for the hidden model commands, for the same reasons.
+    if let Some(command) = transcribe::models::command(&args) {
+        who::init_logging();
+        install_crypto_provider();
+        std::process::exit(transcribe::fetch::run(command));
+    }
     init_logging();
     install_crypto_provider();
     warn_if_unbundled();

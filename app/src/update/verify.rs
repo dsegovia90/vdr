@@ -52,7 +52,7 @@ pub const fn trusted_key() -> [u8; 32] {
 }
 
 /// 64 hex characters as 32 bytes, at compile time: a typo is a build error.
-const fn hex32(hex: &str) -> [u8; 32] {
+pub const fn hex32(hex: &str) -> [u8; 32] {
     const fn nibble(c: u8) -> u8 {
         match c {
             b'0'..=b'9' => c - b'0',
