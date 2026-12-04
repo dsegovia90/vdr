@@ -505,10 +505,9 @@ focus.
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
-| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; the invented-filler drop; `--transcribe` |
+| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line; `--transcribe` |
 | `transcribe/feed.rs` | the taps: `Feed` (on or off as one atomic, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on, never waits, and is a drop guard |
 | `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
-| `transcribe/filler.rs` | dropping a short lone "Yeah."/"Okay." a model invents from a cough or a key, and what that costs, measured (pure) |
 | `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure) and what the tab draws, sent only when it changes |
 | `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line, appended and flushed per line; local time (`Stamp`), the file name and the line format the panel's copy shares (pure) |
 | `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
@@ -547,5 +546,5 @@ Frames never touch the DOM:
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcribe/filler.rs`, `transcript.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.

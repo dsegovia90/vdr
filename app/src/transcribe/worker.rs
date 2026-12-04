@@ -28,6 +28,11 @@
 //! after a shorter reply that started later has been written. Each line
 //! carries when it was said, to sort by.
 //!
+//! **A short lone word is always a line.** The model can write "Yeah." or
+//! "Okay." for a cough or a key, as seen on test recordings, but a real
+//! one-word answer looks the same, and a transcript must not lose it.
+//! Cleaning stray words is left to whoever reads it.
+//!
 //! **Nothing said is ever logged**: counts, lengths and timings only. A
 //! [`Line`]'s `Debug` leaves its text out.
 
@@ -42,7 +47,6 @@ use futures_channel::mpsc::UnboundedSender;
 
 use super::engine::{Engine, EngineError};
 use super::feed::{Feed, Piece, Speaker};
-use super::filler;
 use super::models::Model;
 use super::queue::Queue;
 use crate::net::PeerStats;
@@ -133,8 +137,6 @@ pub enum Event {
 pub struct Counts {
     /// Lines sent.
     pub lines: u64,
-    /// Segments dropped as an invented filler (`filler`).
-    pub fillers: u64,
     /// Segments the model found nothing in.
     pub empty: u64,
     /// Segments the model failed on.
@@ -189,7 +191,7 @@ impl Transcriber {
         match super::fetch::on_disk(model, dir.as_deref()) {
             super::models::State::Ready => {
                 let path = dir.expect("ready means there is a folder").join(model.final_name());
-                self.start_file(path, model.invents_fillers);
+                self.start_file(path);
             }
             _ => {
                 tracing::warn!("[transcribe] {} is not downloaded; transcription stays off", model.id);
@@ -199,11 +201,10 @@ impl Transcriber {
     }
 
     /// Turns transcription on with the model file at `path`.
-    pub fn start_file(&self, path: PathBuf, invents_fillers: bool) {
-        self.start_with(
-            Box::new(move || Engine::load(&path).map(|engine| Box::new(engine) as Box<dyn Recognise>).map_err(|error| error.to_string())),
-            invents_fillers,
-        );
+    pub fn start_file(&self, path: PathBuf) {
+        self.start_with(Box::new(move || {
+            Engine::load(&path).map(|engine| Box::new(engine) as Box<dyn Recognise>).map_err(|error| error.to_string())
+        }));
     }
 
     /// Turns transcription on as `--transcribe <value>` asks: a model id
@@ -212,7 +213,7 @@ impl Transcriber {
     pub fn start_from_flag(&self, value: &str) {
         match choose(value) {
             Ok(Choice::Model(model)) => self.start(model),
-            Ok(Choice::File(path, invents_fillers)) => self.start_file(path, invents_fillers),
+            Ok(Choice::File(path)) => self.start_file(path),
             Err(error) => {
                 tracing::error!("--transcribe {error}");
                 self.fail(error);
@@ -220,7 +221,7 @@ impl Transcriber {
         }
     }
 
-    fn start_with(&self, load: Loader, invents_fillers: bool) {
+    fn start_with(&self, load: Loader) {
         let Ok(mut control) = self.control.lock() else { return };
         control.0 += 1;
         let generation = control.0;
@@ -234,7 +235,7 @@ impl Transcriber {
             if let Some(previous) = previous {
                 let _ = previous.join();
             }
-            work(&shared, generation, load, invents_fillers);
+            work(&shared, generation, load);
             shared.ended.fetch_add(1, Ordering::Relaxed);
         });
         match spawned {
@@ -285,11 +286,8 @@ impl Transcriber {
 #[derive(Debug, PartialEq)]
 enum Choice {
     Model(&'static Model),
-    /// A model file, and whether its model invents fillers: as the table's
-    /// entry whose file name it starts with says, or yes for a file the
-    /// table does not know, since dropping a few short words is the lesser
-    /// harm.
-    File(PathBuf, bool),
+    /// A model file.
+    File(PathBuf),
 }
 
 fn choose(value: &str) -> Result<Choice, String> {
@@ -301,12 +299,7 @@ fn choose(value: &str) -> Result<Choice, String> {
         let ids: Vec<&str> = super::models::MODELS.iter().map(|model| model.id).collect();
         return Err(format!("is neither a model ({}) nor a .gguf file", ids.join(", ")));
     }
-    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let invents = super::models::MODELS
-        .iter()
-        .find(|model| name.starts_with(model.file.trim_end_matches(".gguf")))
-        .is_none_or(|model| model.invents_fillers);
-    Ok(Choice::File(path, invents))
+    Ok(Choice::File(path))
 }
 
 impl Shared {
@@ -359,7 +352,7 @@ pub fn listening(status: &Status) -> bool {
 }
 
 /// One turn-on, start to end, on the worker's thread.
-fn work(shared: &Shared, generation: u64, load: Loader, invents_fillers: bool) {
+fn work(shared: &Shared, generation: u64, load: Loader) {
     let (sender, intake) = sync_channel(INTAKE);
     // Opened before the model loads, so what is said while it loads waits
     // in the intake rather than being lost.
@@ -382,12 +375,11 @@ fn work(shared: &Shared, generation: u64, load: Loader, invents_fillers: bool) {
         return;
     }
     tracing::info!("[transcribe] on");
-    run(shared, generation, &intake, engine, invents_fillers);
+    run(shared, generation, &intake, engine);
     let counts = shared.counts.lock().map(|counts| *counts).unwrap_or_default();
     tracing::info!(
-        "[transcribe] off: {} lines, {} fillers dropped, {} empty, {} failed, {} dropped while behind; model freed",
+        "[transcribe] off: {} lines, {} empty, {} failed, {} dropped while behind; model freed",
         counts.lines,
-        counts.fillers,
         counts.empty,
         counts.failed,
         counts.dropped
@@ -396,7 +388,7 @@ fn work(shared: &Shared, generation: u64, load: Loader, invents_fillers: bool) {
 
 /// Takes segments oldest first and sends a line for each that says
 /// something, until turned off. The engine is dropped on the way out.
-fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: Box<dyn Recognise>, invents_fillers: bool) {
+fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: Box<dyn Recognise>) {
     let mut queue: Queue<Piece> = Queue::new(BACKLOG);
     let mut behind = false;
     let push = |queue: &mut Queue<Piece>, piece: Piece| queue.push(piece.segment.started, piece.segment.length, piece);
@@ -430,7 +422,7 @@ fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: B
             if shared.current(generation, |_| ()).is_none() {
                 return;
             }
-            heard(shared, generation, piece, said, invents_fillers);
+            heard(shared, generation, piece, said);
         }
         if let Some(cost) = queue.caught_up() {
             behind = false;
@@ -446,13 +438,10 @@ fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: B
 }
 
 /// What became of one segment: a line, or a count.
-fn heard(shared: &Shared, generation: u64, piece: Piece, said: Result<String, EngineError>, invents_fillers: bool) {
+fn heard(shared: &Shared, generation: u64, piece: Piece, said: Result<String, EngineError>) {
     let Piece { speaker, segment } = piece;
     let text = match said {
         Ok(text) if text.is_empty() => return shared.count(|counts| counts.empty += 1),
-        Ok(text) if invents_fillers && filler::invented(&text, segment.length) => {
-            return shared.count(|counts| counts.fillers += 1);
-        }
         Ok(text) => text,
         Err(error) => {
             tracing::warn!("[transcribe] {:.1} s of audio not transcribed: {error}", segment.length.as_secs_f32());
@@ -614,7 +603,7 @@ mod tests {
         let mut rig = rig();
         assert_eq!(next(&mut rig.events), Event::Status(Status::Off));
         let (load, _) = fake(&["Shall we start?", "Yes."]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         assert_eq!(next(&mut rig.events), Event::Status(Status::Loading));
         assert_eq!(next(&mut rig.events), Event::Status(Status::On));
         say(&rig.feed, piece(ada(), 0, 1.0, 2.0));
@@ -634,7 +623,7 @@ mod tests {
         let (load, _) = fake(&["Hello there."]);
         rig.feed.set_me("b".repeat(64));
         rig.local.set_name(Some("Bo".to_string()));
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         say(&rig.feed, piece(Speaker::Me, 0, 0.0, 1.5));
         let ours = settled(&mut rig.events).into_iter().find_map(|event| match event {
             Event::Line(line) => Some(line),
@@ -644,16 +633,16 @@ mod tests {
         assert_eq!((ours.id, ours.own, ours.name), ("b".repeat(64), true, Some("Bo".to_string())));
     }
 
+    /// A short lone word is kept, however much it looks like a cough the
+    /// model wrote down; empty text makes no line and is counted.
     #[test]
-    fn invented_fillers_and_empty_text_make_no_line_and_are_counted() {
+    fn a_short_lone_word_is_still_a_line_and_empty_text_is_not() {
         let mut rig = rig();
-        let (load, _) = fake(&["Yeah.", "", "Yeah.", "Yeah, right."]);
-        rig.transcriber.start_with(load, true);
+        let (load, _) = fake(&["Yeah.", "", "Yeah, right."]);
+        rig.transcriber.start_with(load);
         say(&rig.feed, piece(ada(), 0, 0.0, 0.9));
         say(&rig.feed, piece(ada(), 1, 1.0, 0.9));
-        // Long enough to be meant.
-        say(&rig.feed, piece(ada(), 2, 2.0, 1.6));
-        say(&rig.feed, piece(ada(), 3, 4.0, 0.9));
+        say(&rig.feed, piece(ada(), 2, 4.0, 0.9));
         let lines: Vec<String> = settled(&mut rig.events)
             .into_iter()
             .filter_map(|event| match event {
@@ -663,23 +652,13 @@ mod tests {
             .collect();
         assert_eq!(lines, ["Yeah.", "Yeah, right."]);
         let counts = rig.transcriber.counts();
-        assert_eq!((counts.lines, counts.fillers, counts.empty), (2, 1, 1));
-    }
-
-    #[test]
-    fn a_model_that_invents_nothing_keeps_a_short_yeah() {
-        let mut rig = rig();
-        let (load, _) = fake(&["Yeah."]);
-        rig.transcriber.start_with(load, false);
-        say(&rig.feed, piece(ada(), 0, 0.0, 0.9));
-        assert!(settled(&mut rig.events).iter().any(|event| matches!(event, Event::Line(_))));
-        assert_eq!(rig.transcriber.counts().fillers, 0);
+        assert_eq!((counts.lines, counts.empty), (2, 1));
     }
 
     #[test]
     fn a_model_that_will_not_load_says_why_and_leaves_the_taps_off() {
         let mut rig = rig();
-        rig.transcriber.start_with(Box::new(|| Err("the speech model could not be loaded".to_string())), true);
+        rig.transcriber.start_with(Box::new(|| Err("the speech model could not be loaded".to_string())));
         let events = settled(&mut rig.events);
         assert_eq!(
             events,
@@ -699,14 +678,14 @@ mod tests {
         let rig = rig();
         assert!(!rig.local.transcribing());
         let (load, _, go) = gated(&[]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         assert!(rig.local.transcribing(), "loading counts");
         until("on", || rig.transcriber.status() == Status::On);
         assert!(rig.local.transcribing());
         rig.transcriber.stop();
         drop(go);
         assert!(!rig.local.transcribing());
-        rig.transcriber.start_with(Box::new(|| Err("this processor is too old for transcription".to_string())), true);
+        rig.transcriber.start_with(Box::new(|| Err("this processor is too old for transcription".to_string())));
         until("failed", || matches!(rig.transcriber.status(), Status::Failed(_)));
         assert!(!rig.local.transcribing());
     }
@@ -715,7 +694,7 @@ mod tests {
     fn off_frees_the_model_and_closes_the_taps() {
         let mut rig = rig();
         let (load, dropped) = fake(&[]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         until("on", || rig.transcriber.status() == Status::On);
         rig.transcriber.stop();
         assert_eq!(rig.feed.generation(), 0);
@@ -729,7 +708,7 @@ mod tests {
     fn a_line_finished_after_off_is_discarded() {
         let mut rig = rig();
         let (load, dropped, go) = gated(&["Secret."]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         say(&rig.feed, piece(ada(), 0, 0.0, 2.0));
         until("on", || rig.transcriber.status() == Status::On);
         std::thread::sleep(Duration::from_millis(50));
@@ -746,7 +725,7 @@ mod tests {
     fn on_again_frees_the_old_model_before_loading_the_new() {
         let rig = rig();
         let (load, first_dropped, go) = gated(&["One."]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         say(&rig.feed, piece(ada(), 0, 0.0, 2.0));
         until("on", || rig.transcriber.status() == Status::On);
         // The first is busy with a segment while it is turned off and on.
@@ -755,13 +734,10 @@ mod tests {
         let loaded_after_free = Arc::new(AtomicBool::new(false));
         let noted = loaded_after_free.clone();
         let second = Fake { texts: vec!["Two."], gate: None, dropped: Arc::new(AtomicBool::new(false)) };
-        rig.transcriber.start_with(
-            Box::new(move || {
-                noted.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
-                Ok(Box::new(second) as Box<dyn Recognise>)
-            }),
-            true,
-        );
+        rig.transcriber.start_with(Box::new(move || {
+            noted.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(Box::new(second) as Box<dyn Recognise>)
+        }));
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(rig.transcriber.status(), Status::Loading, "waiting on the old worker");
         go.send(()).unwrap();
@@ -775,7 +751,7 @@ mod tests {
     fn behind_drops_the_oldest_and_says_so_until_caught_up() {
         let mut rig = rig();
         let (load, _, go) = gated(&["First.", "Old.", "Older.", "Newer.", "Newest."]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         // The worker takes this one and waits on the gate with it...
         say(&rig.feed, piece(ada(), 0, 0.0, 2.0));
         until("on", || rig.transcriber.status() == Status::On);
@@ -813,7 +789,7 @@ mod tests {
     fn a_status_is_sent_once_per_change() {
         let mut rig = rig();
         let (load, _) = fake(&[]);
-        rig.transcriber.start_with(load, true);
+        rig.transcriber.start_with(load);
         until("on", || rig.transcriber.status() == Status::On);
         rig.transcriber.stop();
         rig.transcriber.stop();
@@ -832,61 +808,11 @@ mod tests {
         assert_eq!(choose("parakeet-tdt-0.6b-v2"), Ok(Choice::Model(&super::super::models::MODELS[0])));
         assert_eq!(
             choose("/m/parakeet-tdt-0.6b-v2-Q8_0.f0d0e99cebb6d3b8.gguf"),
-            Ok(Choice::File("/m/parakeet-tdt-0.6b-v2-Q8_0.f0d0e99cebb6d3b8.gguf".into(), true))
+            Ok(Choice::File("/m/parakeet-tdt-0.6b-v2-Q8_0.f0d0e99cebb6d3b8.gguf".into()))
         );
-        assert_eq!(
-            choose("moonshine-streaming-small-Q8_0.gguf"),
-            Ok(Choice::File("moonshine-streaming-small-Q8_0.gguf".into(), false))
-        );
-        assert_eq!(choose("other.gguf"), Ok(Choice::File("other.gguf".into(), true)));
+        assert_eq!(choose("other.gguf"), Ok(Choice::File("other.gguf".into())));
         for bad in ["whisper", "", "model.bin"] {
             assert!(choose(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    /// What the filler rule drops from real recordings, through the app's
-    /// own cutter and a real model: `VDR_TEST_STT_MODEL=<gguf>
-    /// VDR_TEST_STT_WAVS=<32-bit float wav>,<…> cargo test -- --ignored
-    /// what_the_filler_rule_drops --nocapture`. Each file is cut as one
-    /// person's audio. Prints counts and the dropped words with their
-    /// lengths, never any other text.
-    #[test]
-    #[ignore]
-    fn what_the_filler_rule_drops() {
-        let (Ok(model), Ok(wavs)) = (std::env::var("VDR_TEST_STT_MODEL"), std::env::var("VDR_TEST_STT_WAVS")) else {
-            eprintln!("VDR_TEST_STT_MODEL and VDR_TEST_STT_WAVS are not both set; nothing to measure");
-            return;
-        };
-        let mut engine = Engine::load(std::path::Path::new(&model)).expect("model loads");
-        let (mut segments, mut empty, mut kept) = (0, 0, 0);
-        let mut dropped = Vec::new();
-        for wav in wavs.split(',') {
-            let bytes = std::fs::read(wav).expect("readable");
-            let (samples, rate, channels) = crate::audio::segment::tests::read_float_wav(&bytes);
-            let mut cutter = crate::audio::segment::Cutter::new(rate, channels);
-            let mut cut = Vec::new();
-            let mut fed = 0;
-            // 20 ms at a time, as the decoder hands a peer's voice on.
-            for stretch in samples.chunks(rate as usize / 50 * channels) {
-                fed += stretch.len() / channels;
-                cutter.push(stretch, at(fed as f64 / rate as f64), |segment| cut.push(segment));
-            }
-            cutter.finish(|segment| cut.push(segment));
-            for segment in cut {
-                segments += 1;
-                let text = engine.transcribe(&segment.samples).expect("transcribes");
-                if text.is_empty() {
-                    empty += 1;
-                } else if filler::invented(&text, segment.length) {
-                    dropped.push(format!("{text} ({:.2} s, {})", segment.length.as_secs_f32(), wav.rsplit('/').next().unwrap_or(wav)));
-                } else {
-                    kept += 1;
-                }
-            }
-        }
-        eprintln!("{segments} segments: {kept} kept, {empty} empty, {} dropped as fillers", dropped.len());
-        for line in dropped {
-            eprintln!("  dropped {line}");
         }
     }
 

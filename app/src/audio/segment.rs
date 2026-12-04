@@ -105,7 +105,7 @@ const PAUSE: usize = frames(600);
 /// right when given the clip, and spared it only two of four typing bursts.
 /// Two lost nothing against no minimum at all, so it is a floor against a
 /// single stray frame, not a filter. Words a model invents from a cough or a
-/// key are the transcriber's to catch, by their text.
+/// key are kept as lines (see `transcribe::worker`).
 const MIN_VOICED: usize = 2;
 
 /// Length after which a shorter pause ends a segment: 10 s.
@@ -340,7 +340,7 @@ fn emit(started: SystemTime, samples: &[f32], frames: &[(f32, bool)], mut out: i
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::audio::voice::tests::{vowel, word};
 
@@ -752,7 +752,7 @@ pub(crate) mod tests {
 
     /// Just enough of WAV for [`real_speech`]: 32-bit float, any rate and
     /// channel count.
-    pub(crate) fn read_float_wav(bytes: &[u8]) -> (Vec<f32>, u32, usize) {
+    fn read_float_wav(bytes: &[u8]) -> (Vec<f32>, u32, usize) {
         let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         assert_eq!(&bytes[..4], b"RIFF");
