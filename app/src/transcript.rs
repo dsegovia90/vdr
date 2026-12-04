@@ -298,9 +298,10 @@ mod tests {
     }
 
     #[test]
-    fn the_same_line_twice_is_a_range_of_one() {
+    fn one_click_is_a_range_of_one_and_the_same_line_again_is_none() {
         let (lines, ids) = three();
-        assert_eq!(Selection::default().click(ids[1]).click(ids[1]).range(&lines), Some((1, 1)));
+        assert_eq!(Selection::default().click(ids[1]).range(&lines), Some((1, 1)));
+        assert_eq!(Selection::default().click(ids[1]).click(ids[1]).range(&lines), None);
     }
 
     #[test]
