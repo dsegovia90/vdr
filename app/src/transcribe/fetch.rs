@@ -408,7 +408,6 @@ impl Models {
     }
 
     /// Stops a model's download, if one is running; what it had is removed.
-    #[allow(dead_code)] // its caller arrives with the settings tab
     pub fn cancel(&self, id: &str) {
         if let Some(cancel) = lock(&self.0.jobs).get(id) {
             cancel.cancel();
@@ -416,7 +415,6 @@ impl Models {
     }
 
     /// Stops any download of the model and removes its files.
-    #[allow(dead_code)] // its caller arrives with the settings tab
     pub fn delete(&self, id: &str) {
         let Some(model) = self.model(id) else { return };
         self.cancel(id);

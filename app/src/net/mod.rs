@@ -169,14 +169,9 @@ pub struct Remote {
     pub recent: Signal<RecentRooms>,
     /// Transcribing what is said: on and off, and lines and status for
     /// whoever listens. Off unless `--transcribe` says otherwise.
-    // Read by the interface's switch, the transcript file and the panel,
-    // which are built on this and not here yet.
-    #[allow(dead_code)]
     pub transcriber: Arc<crate::transcribe::worker::Transcriber>,
     /// Each join's transcript file: which one is being written, for the
     /// transcript panel to point at.
-    // Read by the transcript panel, which is built on this and not here yet.
-    #[allow(dead_code)]
     pub transcripts: Arc<crate::transcribe::file::Transcripts>,
     /// The Experimental tab's switch for it, which turns it on and off.
     pub transcription: Arc<crate::transcribe::switch::Transcription>,

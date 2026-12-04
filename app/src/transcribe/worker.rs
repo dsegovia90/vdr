@@ -248,9 +248,6 @@ impl Transcriber {
 
     /// Turns transcription off. The model is freed as the worker ends,
     /// within a quarter of a second or as its current segment finishes.
-    // Driven by the interface's switch, the transcript file and the panel,
-    // which are built on this and not here yet.
-    #[allow(dead_code)]
     pub fn stop(&self) {
         let Ok(_control) = self.control.lock() else { return };
         self.shared.switch(0, Status::Off);
@@ -262,26 +259,17 @@ impl Transcriber {
         self.shared.switch(0, Status::Failed(reason));
     }
 
-    // Driven by the interface's switch, the transcript file and the panel,
-    // which are built on this and not here yet.
-    #[allow(dead_code)]
     pub fn status(&self) -> Status {
         self.shared.state.lock().map(|state| state.1.clone()).unwrap_or(Status::Off)
     }
 
     /// What the current (or last) turn-on has done.
-    // Driven by the interface's switch, the transcript file and the panel,
-    // which are built on this and not here yet.
-    #[allow(dead_code)]
     pub fn counts(&self) -> Counts {
         self.shared.counts.lock().map(|counts| *counts).unwrap_or_default()
     }
 
     /// Sends `listener` the status now, then every change and every line
     /// until it is closed. Lines said before it listened are not sent.
-    // Driven by the interface's switch, the transcript file and the panel,
-    // which are built on this and not here yet.
-    #[allow(dead_code)]
     pub fn listen(&self, listener: UnboundedSender<Event>) {
         let Ok(state) = self.shared.state.lock() else { return };
         if listener.unbounded_send(Event::Status(state.1.clone())).is_err() {

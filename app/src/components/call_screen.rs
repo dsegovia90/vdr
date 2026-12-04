@@ -78,6 +78,7 @@ pub fn CallScreen() -> Element {
     let camera = use_camera_choice(slot.clone(), remote.tap.clone());
     // Listens from here on, so the panel has what was said before it opened.
     let transcript = use_transcript_provider(remote.transcriber.clone(), remote.status);
+    use_context_provider(|| remote.transcripts.clone());
     let panel_open = (transcript.open)();
 
     // The camera button and its shortcut, one path: the room hears of it
@@ -462,9 +463,8 @@ pub fn CallScreen() -> Element {
                 }
             }
             // After the cards, beside them, in the room the padding leaves.
-            // The transcript file supplies `file` once there is one.
             if panel_open {
-                TranscriptPanel { file: None }
+                TranscriptPanel {}
             }
         }
         ControlBar {

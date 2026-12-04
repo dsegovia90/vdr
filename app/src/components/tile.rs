@@ -15,7 +15,7 @@ use dioxus_native::prelude::*;
 
 use super::device_menu::OpenMenu;
 use super::tile_menu::{TileMenu, menu_name, move_item};
-use super::{CaretIcon, Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through, TranscriptIcon};
+use super::{CaretIcon, Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through, TranscribingIcon};
 use crate::audio::{Controls, Crosstalk};
 use crate::camera::{FrameSlot, Mirror};
 use crate::channel::use_channel;
@@ -421,7 +421,7 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                 if now.transcribing {
                     // A plain colour: an `oklch()` shade would leave the icon
                     // invisible (see `icons`).
-                    span { class: "flex shrink-0 items-center text-white", TranscriptIcon {} }
+                    span { class: "flex shrink-0 items-center text-white", TranscribingIcon {} }
                 }
                 if let Some(muted_by) = muted_by {
                     span { class: "whitespace-nowrap text-xs text-red-300", "\u{b7} {muted_by}" }

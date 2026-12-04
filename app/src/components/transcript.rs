@@ -21,7 +21,6 @@
 //! [`Transcript::to_bottom`]; the reason it waits is there.
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +33,7 @@ use super::connect::copy_to_clipboard;
 use super::{Button, CloseIcon, Size};
 use crate::channel::use_channel;
 use crate::net::RemoteStatus;
+use crate::transcribe::file::Transcripts;
 use crate::transcribe::worker::{Event, Status, Transcriber};
 use crate::transcript::{Lines, Selection, at_bottom, clock, copy_text, speaker, status_text};
 
@@ -259,10 +259,11 @@ fn lines_word(count: usize) -> String {
     if count == 1 { "1 line".to_string() } else { format!("{count} lines") }
 }
 
-/// The panel. `file` is where the transcript file of this join is, once
-/// there is one.
+/// The panel. Where this join's transcript file is, is read at each render:
+/// the file is made on the first line, and every line renders the panel.
 #[component]
-pub fn TranscriptPanel(file: Option<PathBuf>) -> Element {
+pub fn TranscriptPanel() -> Element {
+    let file = use_context::<Arc<Transcripts>>().path();
     let transcript = use_context::<Transcript>();
     let Transcript { lines, status, dropped, mut selection, mut following, settled, mut pane, .. } = transcript;
     let mut copied = use_signal(|| None::<usize>);

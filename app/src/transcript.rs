@@ -16,8 +16,9 @@
 //! and a line said between the two ends that arrives late belongs in it.
 
 use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
+use crate::transcribe::file::Stamp;
 use crate::transcribe::worker::{Line, Status};
 
 /// The most lines the panel keeps.
@@ -136,15 +137,10 @@ impl Selection {
     }
 }
 
-/// The time of day a line is shown and copied with.
-///
-/// UTC for now: nothing in the tree turns a time into local time yet.
-/// MERGE: replace with the transcript file's local-time stamp, so the panel,
-/// the copy and the file agree.
+/// The time of day a line is shown with: local, as the transcript file has
+/// it, so the panel, a copy and the file agree.
 pub fn clock(at: SystemTime) -> String {
-    let secs = at.duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
-    let day = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60)
+    Stamp::local(at).time(':')
 }
 
 /// Who said a line, as shown and copied: their name, "You" for our own
@@ -157,12 +153,10 @@ pub fn speaker(line: &Line) -> String {
     }
 }
 
-/// One line as a copy writes it: "time, name: text".
-///
-/// MERGE: the transcript file's line format replaces this, so a copy and
-/// the file read the same.
+/// One line as a copy writes it: exactly as the transcript file does, so a
+/// copy and the file read the same.
 pub fn copy_line(line: &Line) -> String {
-    format!("{}, {}: {}", clock(line.started), speaker(line), line.text)
+    crate::transcribe::file::show_line(line)
 }
 
 /// What a copy puts on the clipboard: one line each, each ending in a
@@ -195,7 +189,7 @@ pub fn status_text(status: &Status, dropped: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
 
@@ -331,30 +325,27 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_is_hours_minutes_seconds() {
-        assert_eq!(clock(UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 3600 * 13 + 60 * 4 + 5)), "13:04:05");
-        assert_eq!(clock(UNIX_EPOCH), "00:00:00");
+    fn the_clock_is_the_files() {
+        let at = UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 3600 * 13 + 60 * 4 + 5);
+        assert_eq!(clock(at), Stamp::local(at).time(':'));
+        assert_eq!(clock(at).len(), 8);
     }
 
     #[test]
-    fn copied_lines_read_time_name_text() {
+    fn copied_lines_are_the_files_lines() {
         let mut ours = line(3600, "right, then the bounce");
         ours.own = true;
         ours.name = None;
-        let mut stranger = line(3601, "and the grace covers it");
-        stranger.name = None;
         let mut lines = Lines::default();
         lines.insert(line(3599, "so the relay restarts"));
         lines.insert(ours);
-        lines.insert(stranger);
-        assert_eq!(
-            copy_text(lines.entries()),
-            format!(
-                "00:59:59, Ana: so the relay restarts\n01:00:00, You: right, then the bounce\n01:00:01, {}: and the grace covers it\n",
-                crate::name::short("abcdef0123456789")
-            )
-        );
-        assert_eq!(copy_text(lines.entries().range(1..2)), "01:00:00, You: right, then the bounce\n");
+        let copied = copy_text(lines.entries());
+        let expected: String =
+            lines.entries().iter().map(|entry| crate::transcribe::file::show_line(&entry.line) + "\n").collect();
+        assert_eq!(copied, expected);
+        assert!(copied.contains("  Ana: so the relay restarts\n"));
+        assert!(copied.ends_with("  you: right, then the bounce\n"));
+        assert_eq!(copy_text(lines.entries().range(1..2)).lines().count(), 1);
     }
 
     #[test]

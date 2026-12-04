@@ -82,7 +82,7 @@ impl Stamp {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
-    fn time(&self, separator: char) -> String {
+    pub fn time(&self, separator: char) -> String {
         format!("{:02}{separator}{:02}{separator}{:02}", self.hour, self.minute, self.second)
     }
 }
@@ -302,8 +302,6 @@ impl Transcripts {
 
     /// The file of the current join, or of the last one; `None` until it has
     /// written a line.
-    // Read by the transcript panel, which is built on this and not here yet.
-    #[allow(dead_code)]
     pub fn path(&self) -> Option<PathBuf> {
         let state = self.state.lock().ok()?;
         state.join.as_ref()?.file.as_ref().map(|(path, _)| path.clone())
