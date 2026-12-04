@@ -10,6 +10,7 @@ mod net;
 mod rates;
 mod recent;
 mod settings;
+mod transcribe;
 mod update;
 mod web_layout;
 mod who;
@@ -28,6 +29,12 @@ fn main() {
         who::init_logging();
         install_crypto_provider();
         std::process::exit(who::run(request));
+    }
+    // The same for the hidden model commands, for the same reasons.
+    if let Some(command) = transcribe::models::command(&args) {
+        who::init_logging();
+        install_crypto_provider();
+        std::process::exit(transcribe::fetch::run(command));
     }
     init_logging();
     install_crypto_provider();
