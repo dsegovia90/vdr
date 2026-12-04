@@ -11,6 +11,7 @@ mod rates;
 mod recent;
 mod settings;
 mod transcribe;
+mod transcript;
 mod update;
 mod web_layout;
 mod who;

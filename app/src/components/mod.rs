@@ -19,6 +19,7 @@ mod stats;
 mod subroom;
 mod tile;
 mod tile_menu;
+mod transcript;
 
 pub use bar::ControlBar;
 pub use button::{Button, Size, Tone};
@@ -37,3 +38,4 @@ pub use stats::StatsRow;
 pub use share::{ShareControl, ShareTile};
 pub use subroom::{CrosstalkLevel, Invites, Names, OwnShare, Rooms, SubroomMenu, Through, use_crosstalk_provider, use_rooms_provider};
 pub use tile::ParticipantTile;
+pub use transcript::{Transcript, TranscriptPanel, use_transcript_provider};
