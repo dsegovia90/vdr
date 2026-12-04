@@ -678,4 +678,49 @@ mod tests {
             assert_eq!(heard, 0, "clicks read as voice in {heard} stretches");
         }
     }
+
+    /// A mixed stretch for [`the_dot_answers_as_it_did`]: a vowel, a pause, a
+    /// short word, loud noise, a softer vowel, a quiet tail. Stereo at 48 kHz,
+    /// the two sides a little different so the averaging is exercised.
+    fn mixed() -> Vec<f32> {
+        let mut mono = vowel(2);
+        mono.extend(std::iter::repeat_n(0.0, 72_000));
+        mono.extend(word(300, 0.1));
+        mono.extend(std::iter::repeat_n(0.0, 48_000));
+        let mut noise = Hiss(3);
+        mono.extend((0..48_000).map(|_| noise.next() * 0.3));
+        mono.extend(vowel(1).into_iter().map(|s| s * 0.3));
+        mono.extend(std::iter::repeat_n(0.0, 48_000));
+        mono.iter().enumerate().flat_map(|(i, &s)| [s, s * if i % 2 == 0 { 0.9 } else { 1.1 }]).collect()
+    }
+
+    /// Runs of equal answers, as (answer, length), so the recording below stays short.
+    fn runs(answers: impl IntoIterator<Item = bool>) -> Vec<(bool, usize)> {
+        let mut out: Vec<(bool, usize)> = Vec::new();
+        for answer in answers {
+            match out.last_mut() {
+                Some((last, n)) if *last == answer => *n += 1,
+                _ => out.push((answer, 1)),
+            }
+        }
+        out
+    }
+
+    /// **The dot's answers, recorded from the implementation before the
+    /// detector's frames were shared with the speech cutter**, so that sharing
+    /// provably changed nothing the dot sees: in 20 ms stretches and in odd
+    /// 7-sample pieces, with and without the loudness floor.
+    #[test]
+    fn the_dot_answers_as_it_did() {
+        let signal = mixed();
+        let mut voice = VoiceActivity::new(48_000, 2);
+        let mut speech = Speech::new(48_000, 2);
+        let stretches = runs(signal.chunks(1_920).map(|s| voice.hear(s)));
+        let floored = runs(signal.chunks(1_920).map(|s| speech.hear(s)));
+        let mut voice = VoiceActivity::new(48_000, 2);
+        let pieces = runs(signal.chunks(14).map(|s| voice.hear(s)));
+        assert_eq!(stretches, [(false, 2), (true, 107), (false, 68), (true, 11), (false, 202)]);
+        assert_eq!(floored, [(false, 2), (true, 102), (false, 73), (true, 11), (false, 202)]);
+        assert_eq!(pieces, [(false, 329), (true, 14701), (false, 9326), (true, 1426), (false, 27704)]);
+    }
 }
