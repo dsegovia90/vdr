@@ -758,6 +758,9 @@ pub struct PeerStats {
     /// Whether they are sharing a screen: a peer's from their presence
     /// document, ours set by the share thread while it publishes.
     sharing: AtomicBool,
+    /// Whether they transcribe the call: a peer's from their presence
+    /// document, ours set by the transcriber as it turns on and off.
+    transcribing: AtomicBool,
     /// Why our last share did not start or ended early, in words for the bar.
     /// Our own entry only; cleared when the next share is attempted.
     share_problem: std::sync::Mutex<Option<String>>,
@@ -960,6 +963,7 @@ impl Default for PeerStats {
             video_late_ms: AtomicU32::new(UNKNOWN),
             audio_sync: std::sync::Mutex::new(None),
             sharing: AtomicBool::new(false),
+            transcribing: AtomicBool::new(false),
             share_problem: std::sync::Mutex::new(None),
             share_turn: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1046,6 +1050,16 @@ impl PeerStats {
     /// Records whether they are sharing a screen.
     pub fn set_sharing(&self, on: bool) {
         self.sharing.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether they transcribe the call. Everyone sees it on their tile.
+    pub fn transcribing(&self) -> bool {
+        self.transcribing.load(Ordering::Relaxed)
+    }
+
+    /// Records whether they transcribe the call.
+    pub fn set_transcribing(&self, on: bool) {
+        self.transcribing.store(on, Ordering::Relaxed);
     }
 
     /// Makes `turn` our current share, clearing the last one's problem. Turns

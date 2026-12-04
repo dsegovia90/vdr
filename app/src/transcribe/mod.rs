@@ -7,4 +7,5 @@ pub mod fetch;
 pub mod filler;
 pub mod models;
 pub mod queue;
+pub mod switch;
 pub mod worker;

@@ -61,6 +61,11 @@ pub fn CallScreen() -> Element {
     // A peer's video, or our own round-tripped through the codec when there is
     // no peer to call. Either way it arrives decoded, in its own slot.
     let remote = use_remote();
+    // The transcription switch, for the Experimental tab.
+    use_context_provider({
+        let transcription = remote.transcription.clone();
+        move || transcription
+    });
     // The out-of-room volume, shared by the subroom menu that sets it and the
     // tiles that dim to it. After `use_remote`, which loads the saved setting.
     use_crosstalk_provider(&remote.audio);

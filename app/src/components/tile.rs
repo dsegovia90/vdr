@@ -15,7 +15,7 @@ use dioxus_native::prelude::*;
 
 use super::device_menu::OpenMenu;
 use super::tile_menu::{TileMenu, menu_name, move_item};
-use super::{CaretIcon, Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through};
+use super::{CaretIcon, Invites, MicIcon, Names, OwnShare, ParticipantVideo, PersonIcon, Rooms, SignalBars, Through, TranscriptIcon};
 use crate::audio::{Controls, Crosstalk};
 use crate::camera::{FrameSlot, Mirror};
 use crate::channel::use_channel;
@@ -47,6 +47,9 @@ struct Reading {
     /// passed on to the page's [`OwnShare`].
     sharing: bool,
     share_problem: Option<String>,
+    /// Whether they transcribe the call, as their presence says; ours as
+    /// our transcriber does. Always shown: nobody can hide it.
+    transcribing: bool,
     /// Their connection's quality as they report it, ours on our own tile.
     /// `None` when they are not reporting or our connection report is off:
     /// no mark at all, rather than an "unknown" one.
@@ -95,6 +98,7 @@ impl Default for Reading {
             invites: BTreeMap::new(),
             sharing: false,
             share_problem: None,
+            transcribing: false,
             mark: None,
             seat: Seat::default(),
             through: Vec::new(),
@@ -277,6 +281,7 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                             invites: stats.invites(),
                             sharing: stats.sharing(),
                             share_problem: stats.share_problem(),
+                            transcribing: stats.transcribing(),
                             seat,
                             through,
                         };
@@ -413,6 +418,11 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                     class: if now.talking { "h-2 w-2 shrink-0 rounded-full bg-emerald-400" } else { "h-2 w-2 shrink-0 rounded-full bg-neutral-500" },
                 }
                 span { class: text, "{shown}{fps}" }
+                if now.transcribing {
+                    // A plain colour: an `oklch()` shade would leave the icon
+                    // invisible (see `icons`).
+                    span { class: "flex shrink-0 items-center text-white", TranscriptIcon {} }
+                }
                 if let Some(muted_by) = muted_by {
                     span { class: "whitespace-nowrap text-xs text-red-300", "\u{b7} {muted_by}" }
                 }
