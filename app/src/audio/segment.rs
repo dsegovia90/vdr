@@ -36,33 +36,30 @@
 //! # Where the cutters go
 //!
 //! A cutter exists only while transcription is on, so nothing here costs
-//! anything otherwise; both places hold an `Option<Cutter>`. Neither is wired
-//! yet: what decides that transcription is on, and where segments are sent,
-//! belong to the transcriber.
+//! anything otherwise. Each is held by a `transcribe::feed::Tap`, which
+//! makes and drops it as the transcriber is turned on and off and sends what
+//! it cuts.
 //!
 //! - **A peer's voice**: in `net::audio`'s `play`, beside the talking dot's
 //!   `speech.hear(&samples)`, with the same `samples` and the time they were
 //!   read. That is before catch-up drops or stretches anything and before
-//!   our volume or boost for them, so the transcript hears what they sent.
-//!   Each listener (each read after a change of route) gets its own cutter,
-//!   as it gets its own detector, so a bounce ends a segment by itself.
-//!   **The flush must be a drop guard** (like `Speaking` there): a peer
-//!   leaving aborts that task, so nothing after its loop runs, and the open
-//!   segment would be lost. The guard calls [`Cutter::finish`] and sends
-//!   what comes out.
-//! - **Our own microphone**: in `audio::control`'s `OwnVoice`, beside its
-//!   `Speech`, under the same `try_lock`, which is after echo cancellation.
-//!   Its `silence` (the input closed) calls [`Cutter::gap`]; a buffer of
-//!   another shape ([`Cutter::fits`]) finishes the cutter and needs a new
-//!   one. **That runs on the capture driver's thread, which must not wait.**
-//!   Sending a finished segment must therefore never block: a bounded channel
-//!   with `try_send`, the segment dropped and counted if the transcriber is
-//!   that far behind. A cutter allocates about a megabyte when made, so it is
-//!   best made off that thread and handed in when transcription is turned
-//!   on; after that it allocates once per finished segment (its copy of the
-//!   samples), never per buffer. If that ever shows in capture timing, the
-//!   tap can instead hand the 16 kHz frames to another thread and run the
-//!   cutter there.
+//!   our volume, the subroom's or a boost for them, so the transcript hears
+//!   what they sent, however loud we play them. Each listener (each read
+//!   after a change of route) gets its own cutter, as it gets its own
+//!   detector, so a bounce ends a segment by itself. The tap is a drop
+//!   guard: a peer leaving aborts that task, and the segment open then is
+//!   still sent.
+//! - **Our own microphone**: in `audio::control`'s `OwnVoice`, after echo
+//!   cancellation. Its `silence` (the input closed, which includes a mute)
+//!   calls [`Cutter::gap`]; a buffer of another shape ([`Cutter::fits`])
+//!   finishes the cutter and starts another. **That runs on the capture
+//!   driver's thread, which must not wait**, so a segment is sent with
+//!   `try_send` and dropped and counted if the transcriber is that far
+//!   behind. The cutter is made there, on the first buffer after
+//!   transcription is turned on: about a megabyte once, never per buffer;
+//!   after that it allocates once per finished segment (its copy of the
+//!   samples). If that ever shows in capture timing, the tap can instead
+//!   hand the 16 kHz frames to another thread and run the cutter there.
 
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
@@ -152,7 +149,6 @@ const QUIET_SPAN: usize = 1;
 const GAP: Duration = Duration::from_secs(1);
 
 /// A stretch of one person's speech.
-#[allow(dead_code)] // Read by the transcriber, which is not here yet.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Segment {
     /// When its first sample was heard, pre-roll included, by the clock
@@ -168,8 +164,6 @@ pub(crate) struct Segment {
 ///
 /// Made when transcription is turned on and dropped when it is turned off;
 /// it holds everything it will ever need from the start.
-// Its caller, the transcriber's taps, arrives with the transcriber.
-#[allow(dead_code)]
 pub(crate) struct Cutter {
     voice: VoiceActivity,
     cut: Cut,
@@ -179,7 +173,6 @@ pub(crate) struct Cutter {
     last: Option<SystemTime>,
 }
 
-#[allow(dead_code)]
 impl Cutter {
     /// For audio at `rate` Hz with `channels` interleaved channels.
     pub(crate) fn new(rate: u32, channels: usize) -> Self {
@@ -347,7 +340,7 @@ fn emit(started: SystemTime, samples: &[f32], frames: &[(f32, bool)], mut out: i
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audio::voice::tests::{vowel, word};
 
@@ -759,7 +752,7 @@ mod tests {
 
     /// Just enough of WAV for [`real_speech`]: 32-bit float, any rate and
     /// channel count.
-    fn read_float_wav(bytes: &[u8]) -> (Vec<f32>, u32, usize) {
+    pub(crate) fn read_float_wav(bytes: &[u8]) -> (Vec<f32>, u32, usize) {
         let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         assert_eq!(&bytes[..4], b"RIFF");

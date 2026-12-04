@@ -1200,6 +1200,8 @@ async fn run(
     // Logged as well as shown, because this is the string the other side needs
     // and a window is a poor place to copy from.
     tracing::info!("our endpoint id: {me}");
+    // Our own transcript lines carry it.
+    controls.transcript_feed().set_me(me.to_string());
 
     // Bound once, reused for every attempt below: cancelling a choice must not
     // cost the endpoint, and our key has to stay the same string the whole time

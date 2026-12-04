@@ -42,6 +42,7 @@
 //! vdr --fake-web 100,50                   # the Topology tab's room map draws a made-up room of 100 people, 50 relays
 //! vdr --who team --json                   # who is in a room, printed, then exit; no window (see `who`)
 //! vdr --transcribe-file a.wav --transcribe-model m.gguf  # a recording's text, printed, then exit; no window (see `transcribe::cli`)
+//! vdr --ephemeral --transcribe m.gguf     # transcribe the call from the start, for testing: a model id (downloaded) or a .gguf file
 //! ```
 //!
 //! `--who` is read by `crate::who`, before this parser and before logging
@@ -304,6 +305,10 @@ pub struct Args {
     /// one (`--fake-web <people>,<relays>`): for looking at a big room
     /// without gathering a hundred people. Changes nothing else.
     pub fake_web: Option<(usize, usize)>,
+    /// Transcribe from the start, for testing (`--transcribe <model id or
+    /// .gguf path>`); a model id must be downloaded already. The setting
+    /// that does this for people is not here yet.
+    pub transcribe: Option<String>,
 }
 
 impl Args {
@@ -348,6 +353,7 @@ impl Args {
         let mut show_routes = false;
         let mut spare_route = None;
         let mut fake_web = None;
+        let mut transcribe = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => peering = Peering::Listen,
@@ -439,6 +445,10 @@ impl Args {
                         tracing::error!("--profile needs a folder; this run uses a throwaway one");
                     }
                 }
+                "--transcribe" => match args.next() {
+                    Some(value) => transcribe = Some(value),
+                    None => tracing::error!("--transcribe needs a model id or a .gguf file"),
+                },
                 "--audio-stall" => match args.next().as_deref().map(str::parse::<u64>) {
                     Some(Ok(ms)) => audio_stall = Some(std::time::Duration::from_millis(ms)),
                     Some(Err(error)) => tracing::error!("--audio-stall is not a number: {error}"),
@@ -468,6 +478,7 @@ impl Args {
             show_routes,
             spare_route,
             fake_web,
+            transcribe,
         }
     }
 }

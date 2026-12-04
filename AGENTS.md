@@ -120,6 +120,14 @@ focus.
   stderr line names the backend (`MTL0` is the Mac's graphics chip) and the
   speed. `VDR_TEST_STT_MODEL=<gguf> cargo test -- --ignored a_real_model` runs
   the engine's test that needs a model.
+- **`--transcribe <model id | path.gguf>`** (testing only) turns the call's
+  transcription on from the start, until the settings switch exists: a model
+  id must already be in the data folder's `models/` (`--model-fetch`), so an
+  `--ephemeral` run takes a path to the file instead. Nothing it hears is
+  logged; `RUST_LOG=vdr=debug` shows `[transcribe] a line from …` per line
+  (who and how long, never the text), and turning off logs the counts.
+  Peers are transcribed only where their audio is decoded, which is only
+  with an output device: an instance with `--no-audio` transcribes nobody.
 - **Rooms (`--relay`) need a relay running.** `just relay` builds and runs the
   stock `moq-relay` from a checkout of [moq-dev/moq](https://github.com/moq-dev/moq)
   (the recipe expects it at `~/projects/demos/moq`; adjust to yours). It
@@ -478,12 +486,17 @@ focus.
   helper that redacts both for a log line. A new secret parameter goes in its
   list. `--host` prints its invite with `println!`, never through `tracing`,
   because the log is a file people attach to bug reports.
+- **Nothing anyone says goes to the log, at any level**: a transcript line,
+  a segment's samples, a model's output. Counts, lengths and timings only.
+  `transcribe::worker::Line` and `feed::Piece` have hand-written `Debug`
+  impls that leave the content out; keep it so for anything that carries
+  speech.
 
 ## Layout of `app/src/`
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--who` is read apart, in `who.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe` for testing; `--who` is read apart, in `who.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
@@ -491,6 +504,10 @@ focus.
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
+| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; the invented-filler drop; `--transcribe` |
+| `transcribe/feed.rs` | the taps: `Feed` (on or off as one atomic, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on, never waits, and is a drop guard |
+| `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
+| `transcribe/filler.rs` | dropping a short lone "Yeah."/"Okay." a model invents from a cough or a key, and what that costs, measured (pure) |
 | `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
 | `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
 | `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
@@ -499,7 +516,7 @@ focus.
 | `transcribe/models.rs` | the speech models on offer: the pinned table (URL by revision, size, SHA-256, licence, attribution line), `BASE` (the one place naming the host), file names, resume-or-restart and the server's range answer, progress throttling, the hidden `--model-list`/`--model-fetch` command line (pure) |
 | `transcribe/fetch.rs` | fetching a model into `models/` in the data folder: into a locked `.part`, resumed after a break, renamed only once size and SHA-256 match; deleting; `Models`, the handle the interface drives over a channel; running the hidden commands (stdout, no window, no app log). Ready is the final name (which carries the hash) at the table's length, so nothing is hashed at launch |
 | `channel.rs` | shared single-slot channel primitive |
-| `audio/` | `Controls` (mute, chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; no caller yet, its module doc says where the two taps go) |
+| `audio/` | `Controls` (mute, chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; its module doc says where the two taps are) |
 | `camera/hooks/` | chosen device, on/off, persistence, the stream and its watchdog |
 | `camera/pattern.rs` | the test pattern (`--test-pattern`): generated frames, and the thread that feeds them in where a camera's go |
 | `camera/frames.rs` | `FrameSlot`: newest-wins handoff, with its own neutral `Frame`/`Pixels` |
@@ -526,5 +543,5 @@ Frames never touch the DOM:
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcribe/filler.rs`) are where
 logic that can be tested without a window belongs.

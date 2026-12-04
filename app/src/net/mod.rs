@@ -167,6 +167,12 @@ pub struct Remote {
     /// Rooms joined before, for the idle screen to offer again. Recorded here,
     /// on arriving in the room, and changed by the list's own buttons.
     pub recent: Signal<RecentRooms>,
+    /// Transcribing what is said: on and off, and lines and status for
+    /// whoever listens. Off unless `--transcribe` says otherwise.
+    // Read by the interface's switch, the transcript file and the panel,
+    // which are built on this and not here yet.
+    #[allow(dead_code)]
+    pub transcriber: Arc<crate::transcribe::worker::Transcriber>,
 }
 
 /// Starts whichever remote path the command line asked for.
@@ -399,6 +405,10 @@ pub fn use_remote() -> Remote {
                 Peering::Join(url)
             }
         };
+        let transcriber = Arc::new(crate::transcribe::worker::Transcriber::new(audio.transcript_feed(), local.clone()));
+        if let Some(value) = &Args::get().transcribe {
+            transcriber.start_from_flag(value);
+        }
         let share = ShareWish::new();
         let (tap, feed) = frame_tap();
         // The decision, not the feed, is what gets deferred. The call thread
@@ -493,6 +503,7 @@ pub fn use_remote() -> Remote {
             local,
             share,
             recent,
+            transcriber,
         }
     })
 }

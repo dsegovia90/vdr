@@ -33,6 +33,7 @@ use moq_audio::{capture, decode, encode, playback};
 use crate::audio::boost::{self, Boost};
 use crate::audio::catchup::{self, Catchup, Outcome};
 use crate::audio::{Controls, Speaking, Speech, Talking, loudness};
+use crate::transcribe::feed::Tap;
 
 /// How far ahead newer audio has to be before a stalled group is abandoned.
 ///
@@ -382,6 +383,13 @@ async fn play(
     // Released when this task ends *or is aborted*, which is how a peer leaving
     // mid-word stops counting as someone talking.
     let mut speaking = Speaking::new(stats.talking_flag());
+    // What they say, for the transcript while it is on: new with each
+    // listener, like the detector, and a drop guard like `speaking`, so what
+    // was open when they left is still sent. None for the loopback, which is
+    // ourselves and has our microphone's own tap.
+    let mut transcript = rooms
+        .as_ref()
+        .map(|rooms| Tap::peer(rooms.controls.transcript_feed(), peer.clone(), stats.clone()));
     // When the last frame came, to spot a gap a listener would hear.
     let mut last_frame: Option<std::time::Instant> = None;
     // The sink's own default. A peer already outside our subroom is turned down
@@ -457,6 +465,11 @@ async fn play(
         // Fed every frame, quiet or not, so the detector's sense of what came
         // before stays continuous.
         speaking.set(talking.hear(speech.hear(&samples)));
+        // Beside the dot and before every volume, subroom or boost below:
+        // the transcript hears what they sent, however loud we play them.
+        if let Some(transcript) = &mut transcript {
+            transcript.hear(&samples, rate, channels, std::time::SystemTime::now());
+        }
         let late = audio_late.observe(frame.timestamp.as_micros() as u64, super::metrics::wall_us());
         decoded += 1;
         if decoded == REPORT_EVERY {

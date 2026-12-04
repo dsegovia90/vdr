@@ -638,6 +638,7 @@ mod tests {
             sha256: sha256(body),
             licence: "MIT",
             attribution: "Test model.",
+            invents_fillers: false,
         }
     }
 

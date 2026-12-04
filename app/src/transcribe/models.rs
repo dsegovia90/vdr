@@ -46,6 +46,9 @@ pub struct Model {
     pub licence: &'static str,
     /// The line the licence requires wherever the model is offered.
     pub attribution: &'static str,
+    /// Whether it was seen to answer a cough or a key with a word, so the
+    /// transcriber drops a short lone filler from it (`filler`).
+    pub invents_fillers: bool,
 }
 
 /// The models on offer, the default first.
@@ -74,6 +77,8 @@ pub const MODELS: &[Model] = &[
                       (https://creativecommons.org/licenses/by/4.0/). Converted to GGUF \
                       and quantised (Q8_0) by handy-computer for transcribe.cpp; \
                       the weights were not retrained.",
+        // "Yeah." for coughs and typing, measured.
+        invents_fillers: true,
     },
     Model {
         id: "moonshine-streaming-small",
@@ -92,6 +97,8 @@ pub const MODELS: &[Model] = &[
                       (dba Moonshine AI). MIT License. Converted to GGUF and quantised \
                       (Q8_0) by handy-computer for transcribe.cpp; the weights were not \
                       retrained.",
+        // Nothing for the same sounds, measured.
+        invents_fillers: false,
     },
 ];
 
