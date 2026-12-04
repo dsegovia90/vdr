@@ -499,7 +499,7 @@ focus.
 | `transcribe/models.rs` | the speech models on offer: the pinned table (URL by revision, size, SHA-256, licence, attribution line), `BASE` (the one place naming the host), file names, resume-or-restart and the server's range answer, progress throttling, the hidden `--model-list`/`--model-fetch` command line (pure) |
 | `transcribe/fetch.rs` | fetching a model into `models/` in the data folder: into a locked `.part`, resumed after a break, renamed only once size and SHA-256 match; deleting; `Models`, the handle the interface drives over a channel; running the hidden commands (stdout, no window, no app log). Ready is the final name (which carries the hash) at the table's length, so nothing is hashed at launch |
 | `channel.rs` | shared single-slot channel primitive |
-| `audio/` | `Controls` (mute, chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector) |
+| `audio/` | `Controls` (mute, chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; no caller yet, its module doc says where the two taps go) |
 | `camera/hooks/` | chosen device, on/off, persistence, the stream and its watchdog |
 | `camera/pattern.rs` | the test pattern (`--test-pattern`): generated frames, and the thread that feeds them in where a camera's go |
 | `camera/frames.rs` | `FrameSlot`: newest-wins handoff, with its own neutral `Frame`/`Pixels` |
@@ -525,6 +525,6 @@ Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
-`camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `components/layout.rs`,
+`camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
 `update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`) are where
 logic that can be tested without a window belongs.

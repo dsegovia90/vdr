@@ -132,18 +132,45 @@ impl VoiceActivity {
     /// stretch too short to complete one answers as the last frame did, so a
     /// short read does not switch the dot off.
     pub(crate) fn hear(&mut self, samples: &[f32]) -> bool {
-        let Self { detector, framer, gate, hiss } = self;
         let mut completed = false;
         let mut heard = false;
+        self.listen(samples, false, |_, voiced| {
+            completed = true;
+            heard |= voiced;
+        });
+        if completed { heard } else { self.gate.voiced() }
+    }
+
+    /// Takes one stretch of interleaved samples and hands `each` every 16 kHz
+    /// mono frame it completes, as heard (without [`HISS`]), with whether the
+    /// detector called that frame a voice. For cutting speech out
+    /// (`audio::segment`), which needs the audio as well as the answer.
+    ///
+    /// **Non-finite samples become silence here**, before the detector and
+    /// before `each`: what is handed on may be kept and passed to a speech
+    /// model. The dot's [`hear`](Self::hear) does not do this, so its answers
+    /// stay exactly what they were.
+    #[allow(dead_code)] // Its caller arrives with the transcriber.
+    pub(crate) fn frames(&mut self, samples: &[f32], each: impl FnMut(&[f32; FRAME_SIZE], bool)) {
+        self.listen(samples, true, each);
+    }
+
+    /// The one path from samples to answers that [`hear`](Self::hear) and
+    /// [`frames`](Self::frames) share; `clean` is what tells them apart.
+    fn listen(&mut self, samples: &[f32], clean: bool, mut each: impl FnMut(&[f32; FRAME_SIZE], bool)) {
+        let Self { detector, framer, gate, hiss } = self;
+        let mut heard = [0.0f32; FRAME_SIZE];
         let mut floored = [0.0f32; FRAME_SIZE];
         framer.push(samples, |frame| {
-            completed = true;
-            for (out, &sample) in floored.iter_mut().zip(frame) {
+            heard.copy_from_slice(frame);
+            if clean {
+                heard.iter_mut().filter(|sample| !sample.is_finite()).for_each(|sample| *sample = 0.0);
+            }
+            for (out, &sample) in floored.iter_mut().zip(&heard) {
                 *out = sample + hiss.next() * HISS;
             }
-            heard |= gate.step(detector.predict(&floored[..]).as_f32());
+            each(&heard, gate.step(detector.predict(&floored[..]).as_f32()));
         });
-        if completed { heard } else { gate.voiced() }
     }
 }
 
@@ -198,7 +225,7 @@ fn rms(samples: &[f32]) -> f32 {
 }
 
 /// How long `count` interleaved samples last.
-fn span(count: usize, rate: u32, channels: usize) -> Duration {
+pub(super) fn span(count: usize, rate: u32, channels: usize) -> Duration {
     if rate == 0 || channels == 0 {
         return Duration::ZERO;
     }
@@ -325,7 +352,7 @@ impl Gate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Everything a framer hands on, as frames.
@@ -452,7 +479,7 @@ mod tests {
     /// by three resonances where an "ah" has them, in syllables four times a
     /// second. No recording, so nothing about a real voice is assumed beyond
     /// those textbook numbers.
-    fn vowel(seconds: usize) -> Vec<f32> {
+    pub(crate) fn vowel(seconds: usize) -> Vec<f32> {
         let mut out = source(48_000 * seconds);
         for (i, sample) in out.iter_mut().enumerate() {
             let t = i as f32 / 48_000.0;
@@ -504,7 +531,7 @@ mod tests {
     /// A short word the way a quick "yeah" goes: up in 20 ms, then dying
     /// away, so it is loudest at its start. `level` is its RMS over its
     /// length.
-    fn word(ms: usize, level: f32) -> Vec<f32> {
+    pub(crate) fn word(ms: usize, level: f32) -> Vec<f32> {
         let mut out = source(48 * ms);
         for (i, sample) in out.iter_mut().enumerate() {
             let at = i as f32 / 48.0;
@@ -677,5 +704,50 @@ mod tests {
             let heard = answers(&signal).iter().filter(|&&v| v).count();
             assert_eq!(heard, 0, "clicks read as voice in {heard} stretches");
         }
+    }
+
+    /// A mixed stretch for [`the_dot_answers_as_it_did`]: a vowel, a pause, a
+    /// short word, loud noise, a softer vowel, a quiet tail. Stereo at 48 kHz,
+    /// the two sides a little different so the averaging is exercised.
+    fn mixed() -> Vec<f32> {
+        let mut mono = vowel(2);
+        mono.extend(std::iter::repeat_n(0.0, 72_000));
+        mono.extend(word(300, 0.1));
+        mono.extend(std::iter::repeat_n(0.0, 48_000));
+        let mut noise = Hiss(3);
+        mono.extend((0..48_000).map(|_| noise.next() * 0.3));
+        mono.extend(vowel(1).into_iter().map(|s| s * 0.3));
+        mono.extend(std::iter::repeat_n(0.0, 48_000));
+        mono.iter().enumerate().flat_map(|(i, &s)| [s, s * if i % 2 == 0 { 0.9 } else { 1.1 }]).collect()
+    }
+
+    /// Runs of equal answers, as (answer, length), so the recording below stays short.
+    fn runs(answers: impl IntoIterator<Item = bool>) -> Vec<(bool, usize)> {
+        let mut out: Vec<(bool, usize)> = Vec::new();
+        for answer in answers {
+            match out.last_mut() {
+                Some((last, n)) if *last == answer => *n += 1,
+                _ => out.push((answer, 1)),
+            }
+        }
+        out
+    }
+
+    /// **The dot's answers, recorded from the implementation before the
+    /// detector's frames were shared with the speech cutter**, so that sharing
+    /// provably changed nothing the dot sees: in 20 ms stretches and in odd
+    /// 7-sample pieces, with and without the loudness floor.
+    #[test]
+    fn the_dot_answers_as_it_did() {
+        let signal = mixed();
+        let mut voice = VoiceActivity::new(48_000, 2);
+        let mut speech = Speech::new(48_000, 2);
+        let stretches = runs(signal.chunks(1_920).map(|s| voice.hear(s)));
+        let floored = runs(signal.chunks(1_920).map(|s| speech.hear(s)));
+        let mut voice = VoiceActivity::new(48_000, 2);
+        let pieces = runs(signal.chunks(14).map(|s| voice.hear(s)));
+        assert_eq!(stretches, [(false, 2), (true, 107), (false, 68), (true, 11), (false, 202)]);
+        assert_eq!(floored, [(false, 2), (true, 102), (false, 73), (true, 11), (false, 202)]);
+        assert_eq!(pieces, [(false, 329), (true, 14701), (false, 9326), (true, 1426), (false, 27704)]);
     }
 }
