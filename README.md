@@ -329,7 +329,9 @@ not parse is ignored and that action keeps its default.
 ## Building and running
 
 The crate is in `app/`; `app/README.md` has the developer notes (styling, the
-video paint path, renderer quirks). You need a Rust toolchain and the Dioxus CLI:
+video paint path, renderer quirks). You need a Rust toolchain, CMake (the
+speech-to-text library is C++ built from source; `brew install cmake` on a
+Mac, `deploy/client/linux-deps.sh` on Linux) and the Dioxus CLI:
 
 ```sh
 cargo install dioxus-cli --version 0.7.10 --locked

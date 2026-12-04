@@ -109,6 +109,17 @@ focus.
   because `asset!` checks the file at compile time, and it is generated and
   gitignored. Any `dx` build creates it; on a fresh clone without one, run
   `just tailwind`.
+- **Every build needs `cmake`** (Homebrew on macOS; the Xcode command-line
+  tools do not have it; `linux-deps.sh` installs it on Linux): the speech
+  runtime, `transcribe-cpp`, compiles transcribe.cpp and ggml from source.
+  A cold build spends a minute or two on it.
+- **`vdr --transcribe-file <wav> --transcribe-model <gguf>`** prints a
+  recording's text and exits: no window, devices, settings or log file. 16 kHz
+  WAV only (16-bit or float, any channels): `ffmpeg -i in -ar 16000 -ac 1
+  out.wav`. It is the way to test the speech runtime without a call. Its
+  stderr line names the backend (`MTL0` is the Mac's graphics chip) and the
+  speed. `VDR_TEST_STT_MODEL=<gguf> cargo test -- --ignored a_real_model` runs
+  the engine's test that needs a model.
 - **Rooms (`--relay`) need a relay running.** `just relay` builds and runs the
   stock `moq-relay` from a checkout of [moq-dev/moq](https://github.com/moq-dev/moq)
   (the recipe expects it at `~/projects/demos/moq`; adjust to yours). It
@@ -215,6 +226,27 @@ focus.
   `http`). Release builds set neither. The installer refuses a copy under a
   `target/` folder, an `--ephemeral` or `--profile` run and a translocated macOS app, so test
   on a copy of the bundle moved elsewhere.
+- **`transcribe-cpp` is pinned exactly (`=0.5.2`)**, the version measured,
+  and only `transcribe/engine.rs` touches it: a 0.x interface that moves every
+  few weeks. `app/.cargo/config.toml` hands its cmake build two settings
+  through `TRANSCRIBE_CMAKE_ARGS`, both load-bearing:
+  - `GGML_NATIVE=OFF`, or a Linux build is tuned to the processor that built
+    it. With it, Linux x86_64 needs **AVX2, FMA, F16C and BMI2** (Intel
+    Haswell, AMD Excavator/Zen, 2013–15 on); ggml turns those on whenever
+    native tuning is off and it is not cross-compiling (read in its
+    `CMakeLists.txt`). `Engine::load` checks for them and refuses with "this
+    processor is too old for transcription" instead of dying on an illegal
+    instruction. An Intel Mac has the sys crate's own lower floor (SSE4.2,
+    AVX, F16C), checked the same way. Under Rosetta the Intel slice reports
+    neither AVX nor F16C and so refuses, though the library ran there in the
+    measurements; the Apple Silicon slice is what a Mac runs by default.
+  - `CMAKE_OSX_DEPLOYMENT_TARGET=11.0`, or the C++ is built for the build
+    machine's SDK version and ggml's Metal code takes a macOS 15 class as a
+    hard import (`nm -m` shows `MTLResidencySetDescriptor` as a plain, not
+    weak, undefined symbol), which would stop the app starting on anything
+    older.
+  Changing either, or the crate version, means checking the cmake line in a
+  `cargo build -vv` and `nm -m` on `libggml-metal.a` again.
 - **The `wayland-share` feature is off by default** so that clippy and tests
   need no PipeWire headers; the Linux package turns it on.
 
@@ -451,13 +483,15 @@ focus.
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--who` is read apart, in `who.rs`) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--who` is read apart, in `who.rs`, and `--transcribe-file` in `transcribe/cli.rs`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
+| `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
+| `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
 | `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
 | `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
@@ -490,5 +524,5 @@ Frames never touch the DOM:
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`) are where
 logic that can be tested without a window belongs.

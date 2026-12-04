@@ -41,6 +41,7 @@
 //! vdr --no-spare-route                    # no spare offer beside the one in use (--spare-route: one)
 //! vdr --fake-web 100,50                   # the Topology tab's room map draws a made-up room of 100 people, 50 relays
 //! vdr --who team --json                   # who is in a room, printed, then exit; no window (see `who`)
+//! vdr --transcribe-file a.wav --transcribe-model m.gguf  # a recording's text, printed, then exit; no window (see `transcribe::cli`)
 //! ```
 //!
 //! `--who` is read by `crate::who`, before this parser and before logging
