@@ -413,7 +413,7 @@ pub fn TranscriptPanel() -> Element {
                             transcript.clear_selection();
                             copied.set(None);
                         },
-                        "Clear"
+                        "Clear selected"
                     }
                 }
                 Button { size: Size::Small, disabled: empty, onclick: copy_all, "Copy all" }
