@@ -33,6 +33,13 @@
 //! it until the first goes, so the relay stopping does not take our tile
 //! away from everyone for a moment. A join reads it as it goes.
 //!
+//! Transcribing calls (**off** by default: it needs a model of hundreds of
+//! megabytes, and the room is shown that we do it): what everyone says is
+//! written down on this computer. The switch, the model and the downloads
+//! live in `transcribe::switch`, which outlives this tab; the tab draws what
+//! it sends and calls in. Switching on never downloads: with no model on
+//! disk, the tab offers the download.
+//!
 //! **Off means neither publish nor show.** The flag lives on our own entry,
 //! where the presence announcer reads it four times a second (a report
 //! already out is withdrawn with the next document), and the tiles and the
@@ -47,9 +54,12 @@ use dioxus_native::prelude::*;
 use super::Row;
 use super::updates::Switch;
 use crate::channel::use_channel;
-use super::super::{Button, Size};
+use super::super::{Button, Size, Tone};
 use crate::net::PeerStats;
 use crate::settings::Settings;
+use crate::transcribe::models::Model;
+use crate::transcribe::switch::{Shown, Transcription, View};
+use crate::transcribe::worker::Status;
 
 /// How often the tab looks at where the call is: a move arrives from the
 /// network, not from a click here.
@@ -227,7 +237,212 @@ pub fn ExperimentalTab(local: Arc<PeerStats>, me: String) -> Element {
                         }
                     }
                 }
+                TranscribeCalls {}
             }
         }
+    }
+}
+
+/// The switch, a status line while it is on, and a row per model.
+#[component]
+fn TranscribeCalls() -> Element {
+    let transcription = use_context::<Arc<Transcription>>();
+    let mut view = use_signal(|| None::<View>);
+    // Sent only when what is drawn changes: progress in whole percent.
+    let tx = use_channel(move |next: View| view.set(Some(next)));
+    use_hook({
+        let transcription = transcription.clone();
+        move || transcription.watch(tx)
+    });
+    let Some(now) = view() else { return rsx! {} };
+    let chosen = now.chosen;
+    let switch = transcription.clone();
+    let offer = transcription.clone();
+    let status = status_line(&now);
+    rsx! {
+        Row {
+            title: "Transcribe calls",
+            first: false,
+            description: "Writes down what everyone in the call says, as text. It runs on this computer and nothing is sent anywhere. While it is on, everyone in the call sees a mark on your video.",
+            Switch {
+                on: now.on,
+                onclick: move |_| {
+                    // Read into a local first: no read guard is held past here.
+                    let on = view.peek().as_ref().is_some_and(|view| view.on);
+                    let next = !on;
+                    switch.set_on(next);
+                    Settings::update(move |settings| settings.transcribe = Some(next));
+                },
+            }
+        }
+        if let Some(line) = status {
+            Row {
+                title: "Status",
+                first: false,
+                description: line.text,
+                notice: line.problem,
+                if line.offer {
+                    Button {
+                        size: Size::Small,
+                        tone: Tone::Primary,
+                        onclick: move |_| offer.fetch(chosen),
+                        "Download"
+                    }
+                }
+            }
+        }
+        for (model, shown) in now.models.iter().cloned() {
+            ModelRow { key: "{model.id}", model, shown, chosen: model.id == chosen.id }
+        }
+    }
+}
+
+/// One model: chosen by a click on it, with its size, where it stands, the
+/// line its licence asks for, and what can be done with it.
+#[component]
+fn ModelRow(model: &'static Model, shown: Shown, chosen: bool) -> Element {
+    let transcription = use_context::<Arc<Transcription>>();
+    let choose = transcription.clone();
+    let act = transcription.clone();
+    let (state, problem) = model_state(&shown);
+    let size = model.megabytes();
+    rsx! {
+        div { class: "flex flex-row items-center gap-4 border-t border-neutral-800 py-3",
+            div {
+                class: "flex min-w-0 flex-1 cursor-pointer flex-row items-start gap-3",
+                onclick: move |_| {
+                    if chosen {
+                        return;
+                    }
+                    choose.set_model(model);
+                    let id = model.id.to_string();
+                    Settings::update(move |settings| settings.transcribe_model = Some(id));
+                },
+                div {
+                    class: if chosen {
+                        "mt-0.5 h-4 w-4 shrink-0 rounded-full border-4 border-blue-500 bg-white"
+                    } else {
+                        "mt-0.5 h-4 w-4 shrink-0 rounded-full border-2 border-neutral-500"
+                    },
+                }
+                div { class: "flex min-w-0 flex-1 flex-col gap-0.5",
+                    span { class: "text-sm text-neutral-100", "{model.name}" }
+                    span { class: "text-xs text-neutral-500", "{size} MB \u{b7} {state}" }
+                    if let Some(problem) = problem {
+                        span { class: "text-xs text-red-400", "{problem}" }
+                    }
+                    span { class: "text-xs text-neutral-600", "{model.attribution}" }
+                }
+            }
+            div { class: "flex shrink-0 flex-row items-center gap-2",
+                match shown {
+                    Shown::Ready => rsx! {
+                        Button { size: Size::Small, onclick: move |_| act.delete(model), "Delete" }
+                    },
+                    Shown::Downloading(_) => rsx! {
+                        Button { size: Size::Small, onclick: move |_| act.cancel(model), "Cancel" }
+                    },
+                    Shown::Absent | Shown::Failed(_) => rsx! {
+                        Button { size: Size::Small, onclick: move |_| act.fetch(model), "Download" }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Where a model stands, in words, and a failure to show in red.
+fn model_state(shown: &Shown) -> (String, Option<String>) {
+    match shown {
+        Shown::Absent => ("not downloaded".to_string(), None),
+        Shown::Downloading(percent) => (format!("downloading, {percent}%"), None),
+        Shown::Ready => ("downloaded".to_string(), None),
+        Shown::Failed(reason) => ("not downloaded".to_string(), Some(reason.clone())),
+    }
+}
+
+/// The status row: what is said, a reason in red, and whether to offer the
+/// chosen model's download.
+#[derive(Debug, PartialEq)]
+struct StatusLine {
+    text: String,
+    problem: Option<String>,
+    offer: bool,
+}
+
+/// Shown only while the switch is on.
+fn status_line(view: &View) -> Option<StatusLine> {
+    if !view.on {
+        return None;
+    }
+    let name = view.chosen.name;
+    let chosen = view.models.iter().find(|(model, _)| model.id == view.chosen.id).map(|(_, shown)| shown);
+    let line = |text: String| StatusLine { text, problem: None, offer: false };
+    Some(match chosen {
+        Some(Shown::Downloading(percent)) => line(format!("Starts when {name} has downloaded ({percent}%).")),
+        Some(Shown::Ready) => match &view.status {
+            // Between the click and the transcriber's first word.
+            Status::Off => line("Starting.".to_string()),
+            Status::Loading => line(format!("Loading {name}.")),
+            Status::On => line("On.".to_string()),
+            Status::Behind => line("On, but this computer is falling behind: some speech is being skipped.".to_string()),
+            Status::Failed(reason) => StatusLine {
+                text: "Transcription could not start.".to_string(),
+                problem: Some(crate::update::capitalised(reason)),
+                offer: false,
+            },
+        },
+        _ => StatusLine {
+            text: format!("{name} needs downloading first: {} MB.", view.chosen.megabytes()),
+            problem: None,
+            offer: true,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcribe::models::{MODELS, default_model};
+
+    fn with(on: bool, shown: Shown, status: Status) -> View {
+        let chosen = default_model();
+        View {
+            on,
+            chosen,
+            models: MODELS
+                .iter()
+                .map(|model| (model, if model.id == chosen.id { shown.clone() } else { Shown::Absent }))
+                .collect(),
+            status,
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_while_off() {
+        assert_eq!(status_line(&with(false, Shown::Ready, Status::Off)), None);
+        assert_eq!(status_line(&with(false, Shown::Absent, Status::Off)), None);
+    }
+
+    #[test]
+    fn on_without_a_model_offers_the_download() {
+        for shown in [Shown::Absent, Shown::Failed("No network".into())] {
+            let line = status_line(&with(true, shown, Status::Off)).expect("said");
+            assert!(line.offer, "{line:?}");
+            assert!(line.text.contains(" MB"), "{line:?}");
+        }
+        let line = status_line(&with(true, Shown::Downloading(42), Status::Off)).expect("said");
+        assert!(!line.offer);
+        assert!(line.text.contains("42%"), "{line:?}");
+    }
+
+    #[test]
+    fn a_failure_says_why_plainly() {
+        let line = status_line(&with(true, Shown::Ready, Status::Failed("this processor is too old for transcription".into())))
+            .expect("said");
+        assert_eq!(line.problem.as_deref(), Some("This processor is too old for transcription"));
+        assert!(!line.offer);
+        let loading = status_line(&with(true, Shown::Ready, Status::Loading)).expect("said");
+        assert!(loading.text.starts_with("Loading"), "{loading:?}");
     }
 }

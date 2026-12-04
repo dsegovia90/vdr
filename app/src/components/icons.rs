@@ -386,3 +386,26 @@ pub fn CaretIcon() -> Element {
         }
     }
 }
+
+/// Lines of text: on a tile, that this person transcribes the call. Smaller
+/// than the bar's icons, to sit in the name label.
+#[component]
+pub fn TranscriptIcon() -> Element {
+    rsx! {
+        svg {
+            // Needed: blitz hands the serialized subtree to usvg, which only
+            // accepts a root in the SVG namespace.
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "14",
+            height: "14",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2.5",
+            stroke_linecap: "round",
+            path { d: "M4 6h16" }
+            path { d: "M4 12h16" }
+            path { d: "M4 18h10" }
+        }
+    }
+}

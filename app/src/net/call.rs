@@ -870,6 +870,21 @@ struct Presence {
     /// leniently as `seen`.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "super::web::lenient_held")]
     held: Vec<String>,
+    /// That they transcribe the call, on their own computer: everyone in it
+    /// sees a mark on their tile, which they cannot hide. Absent is not
+    /// transcribing, so a document from someone not transcribing is
+    /// byte-for-byte what a build without transcription sends, and such a
+    /// build ignores the field. **Read leniently** (`lenient_true`): anything
+    /// but `true` is not transcribing, never a failed document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient_true")]
+    transcribing: bool,
+}
+
+/// `true` only when it says exactly that: one bad flag must not end
+/// listening to a peer.
+fn lenient_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    use serde::Deserialize;
+    Ok(matches!(serde_json::Value::deserialize(deserializer)?, serde_json::Value::Bool(true)))
 }
 
 impl Default for Presence {
@@ -889,6 +904,7 @@ impl Default for Presence {
             moved: None,
             via: None,
             held: Vec::new(),
+            transcribing: false,
         }
     }
 }
@@ -924,6 +940,8 @@ impl Presence {
             // Cleaned on the way out too, as everything here is.
             via: super::web::clean_via(local.sending(), ""),
             held: super::web::clean_held(local.held(), ""),
+            // Ours is set by the transcriber, from loading until off.
+            transcribing: local.transcribing(),
         }
     }
 }
@@ -2979,8 +2997,34 @@ async fn announce(
         // so it must not wait for the clock refresh.
         // Where our media goes and which hosts we hold go at once too: the
         // room's map would otherwise show a move for up to the clock refresh.
-        let changed = (now.camera, now.mic, &now.room, &now.requests, now.sharing, &now.name, now.link.is_some(), &now.host, &now.moved, &now.via, &now.held)
-            != (said.camera, said.mic, &said.room, &said.requests, said.sharing, &said.name, said.link.is_some(), &said.host, &said.moved, &said.via, &said.held);
+        // Transcribing goes at once too: the mark is how the room knows.
+        let changed = (
+            now.camera,
+            now.mic,
+            &now.room,
+            &now.requests,
+            now.sharing,
+            &now.name,
+            now.link.is_some(),
+            &now.host,
+            &now.moved,
+            &now.via,
+            &now.held,
+            now.transcribing,
+        ) != (
+            said.camera,
+            said.mic,
+            &said.room,
+            &said.requests,
+            said.sharing,
+            &said.name,
+            said.link.is_some(),
+            &said.host,
+            &said.moved,
+            &said.via,
+            &said.held,
+            said.transcribing,
+        );
         if changed {
             let asking = match now.requests.len() {
                 0 => String::new(),
@@ -2999,8 +3043,9 @@ async fn announce(
                 None => String::new(),
             };
             let held = held_said(&now.held);
+            let transcribing = if now.transcribing { ", transcribing" } else { "" };
             tracing::info!(
-                "now camera {}, mic {}, room {}{asking}{sharing}{named}{reporting}{hosting}{moved}{held}",
+                "now camera {}, mic {}, room {}{asking}{sharing}{named}{reporting}{hosting}{moved}{held}{transcribing}",
                 on_off(now.camera),
                 on_off(now.mic),
                 room_name(&now.room)
@@ -3348,6 +3393,7 @@ async fn listen(
                     moved,
                     via,
                     held,
+                    transcribing,
                 })) => {
                     let room = subroom(room);
                     if let Some(clock) = clock {
@@ -3364,6 +3410,7 @@ async fn listen(
                     stats.set_camera(camera);
                     stats.set_mic(mic);
                     stats.set_sharing(sharing);
+                    stats.set_transcribing(transcribing);
                     // Never trusted as sent: cleaned here whatever their build
                     // did, and shown only.
                     stats.set_name(name.as_deref().and_then(crate::name::clean));
@@ -4237,6 +4284,62 @@ mod presence_tests {
     }
 
     #[test]
+    fn transcribing_survives_the_round_trip() {
+        let said = Presence {
+            transcribing: true,
+            ..Presence::default()
+        };
+        let json = serde_json::to_string(&said).unwrap();
+        assert!(json.contains(r#""transcribing":true"#), "{json}");
+        let heard: Presence = serde_json::from_str(&json).unwrap();
+        assert_eq!(heard, said);
+    }
+
+    #[test]
+    fn not_transcribing_is_said_without_the_key_and_an_older_document_reads_as_not() {
+        // So an older peer receives exactly the bytes it did before, and a
+        // document from an older peer reads as not transcribing.
+        let json = serde_json::to_string(&Presence::default()).unwrap();
+        assert!(!json.contains("transcribing"), "{json}");
+        let old: Presence = serde_json::from_str(r#"{"state":"here","camera":true,"mic":false}"#).unwrap();
+        assert!(!old.transcribing);
+        assert!(!old.mic);
+    }
+
+    #[test]
+    fn a_bad_transcribing_value_is_not_transcribing_and_costs_nothing_else() {
+        for value in [r#""yes""#, "1", "null", "{}", "false"] {
+            let doc = format!(r#"{{"state":"here","mic":false,"name":"Ada","transcribing":{value}}}"#);
+            let heard: Presence = serde_json::from_str(&doc).unwrap_or_else(|error| panic!("{doc}: {error}"));
+            assert!(!heard.transcribing, "{doc}");
+            assert_eq!((heard.mic, heard.name.as_deref()), (false, Some("Ada")), "{doc}");
+        }
+    }
+
+    /// An older build's reader has no such field and no `deny_unknown_fields`,
+    /// so it reads the rest of a document that carries it: shown here with
+    /// a struct shaped like the presence before the field existed.
+    #[test]
+    fn a_reader_without_the_field_ignores_it() {
+        #[derive(serde::Deserialize)]
+        struct Older {
+            #[serde(default = "super::on")]
+            mic: bool,
+            #[serde(default)]
+            name: Option<String>,
+        }
+        let json = serde_json::to_string(&Presence {
+            mic: false,
+            name: Some("Ada".to_string()),
+            transcribing: true,
+            ..Presence::default()
+        })
+        .unwrap();
+        let older: Older = serde_json::from_str(&json).unwrap();
+        assert_eq!((older.mic, older.name.as_deref()), (false, Some("Ada")));
+    }
+
+    #[test]
     fn not_sharing_is_said_without_a_sharing_key() {
         // So an older peer receives exactly the bytes it did before shares.
         let json = serde_json::to_string(&Presence::default()).unwrap();
@@ -4272,6 +4375,7 @@ mod presence_tests {
             moved: None,
             via: None,
             held: Vec::new(),
+            transcribing: false,
         };
         let heard: Presence = serde_json::from_str(&serde_json::to_string(&said).unwrap()).unwrap();
         assert_eq!(heard, said);

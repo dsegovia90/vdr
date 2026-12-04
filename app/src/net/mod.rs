@@ -178,6 +178,8 @@ pub struct Remote {
     // Read by the transcript panel, which is built on this and not here yet.
     #[allow(dead_code)]
     pub transcripts: Arc<crate::transcribe::file::Transcripts>,
+    /// The Experimental tab's switch for it, which turns it on and off.
+    pub transcription: Arc<crate::transcribe::switch::Transcription>,
 }
 
 /// Starts whichever remote path the command line asked for.
@@ -416,6 +418,13 @@ pub fn use_remote() -> Remote {
         }
         let transcripts = Arc::new(crate::transcribe::file::Transcripts::in_data_folder());
         transcripts.follow(&transcriber);
+        // The switch as saved; the flag, given, holds until it is touched.
+        let transcription = crate::transcribe::switch::Transcription::start(
+            transcriber.clone(),
+            saved.transcribes(),
+            saved.transcribe_model(),
+            Args::get().transcribe.is_some(),
+        );
         let share = ShareWish::new();
         let (tap, feed) = frame_tap();
         // The decision, not the feed, is what gets deferred. The call thread
@@ -513,6 +522,7 @@ pub fn use_remote() -> Remote {
             recent,
             transcriber,
             transcripts,
+            transcription,
         }
     })
 }

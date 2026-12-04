@@ -338,7 +338,12 @@ impl Shared {
     }
 
     /// Sets the status, telling listeners only of a change.
+    ///
+    /// Our own entry says whether we transcribe, for presence and our tile:
+    /// from the moment we start loading, since what is said meanwhile waits
+    /// to be transcribed, and not after a failure, which transcribes nothing.
     fn set(&self, state: &mut (u64, Status), status: Status) {
+        self.local.set_transcribing(listening(&status));
         if state.1 != status {
             state.1 = status.clone();
             self.emit(Event::Status(status));
@@ -357,6 +362,12 @@ impl Shared {
             what(&mut counts);
         }
     }
+}
+
+/// Whether `status` means what is said is being, or about to be, written
+/// down: what the room is told.
+pub fn listening(status: &Status) -> bool {
+    matches!(status, Status::Loading | Status::On | Status::Behind)
 }
 
 /// One turn-on, start to end, on the worker's thread.
@@ -691,6 +702,25 @@ mod tests {
             ]
         );
         assert_eq!(rig.feed.generation(), 0);
+    }
+
+    /// The room is told from the start of loading until off, and not
+    /// after a model that would not load.
+    #[test]
+    fn our_entry_says_we_transcribe_while_loading_and_on_only() {
+        let rig = rig();
+        assert!(!rig.local.transcribing());
+        let (load, _, go) = gated(&[]);
+        rig.transcriber.start_with(load, true);
+        assert!(rig.local.transcribing(), "loading counts");
+        until("on", || rig.transcriber.status() == Status::On);
+        assert!(rig.local.transcribing());
+        rig.transcriber.stop();
+        drop(go);
+        assert!(!rig.local.transcribing());
+        rig.transcriber.start_with(Box::new(|| Err("this processor is too old for transcription".to_string())), true);
+        until("failed", || matches!(rig.transcriber.status(), Status::Failed(_)));
+        assert!(!rig.local.transcribing());
     }
 
     #[test]
