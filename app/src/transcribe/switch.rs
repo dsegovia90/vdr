@@ -19,9 +19,6 @@
 //! **`--transcribe` holds until the switch is touched**, so a test run with
 //! the flag is not stopped at startup by a switch saved off.
 //!
-//! **Words to know are handed on, not restarted for.** A change goes to the
-//! transcriber, which gives it to the next phrase with the model it has.
-//!
 //! **What reaches the page is only what it draws**: progress in whole
 //! percent, sent only when the view changes, because any wake of the page
 //! repaints the whole window.
@@ -96,10 +93,6 @@ pub struct View {
     /// The table's models in its order, each with where it stands.
     pub models: Vec<(&'static Model, Shown)>,
     pub status: Status,
-    /// The words to know, cleaned, in order.
-    pub words: Arc<[String]>,
-    /// Whether the loaded model uses them; `None` while nothing is loaded.
-    pub takes_words: Option<bool>,
 }
 
 fn view(on: bool, chosen: &'static Model, states: &States, status: &Status) -> View {
@@ -110,7 +103,7 @@ fn view(on: bool, chosen: &'static Model, states: &States, status: &Status) -> V
             (model, state.unwrap_or(Shown::Absent))
         })
         .collect();
-    View { on, chosen, models, status: status.clone(), words: Arc::from([]), takes_words: None }
+    View { on, chosen, models, status: status.clone() }
 }
 
 /// What `--transcribe` started, for [`Act`]: never a model id, so the first
@@ -136,16 +129,6 @@ struct Inner {
     held: bool,
     listeners: Vec<UnboundedSender<View>>,
     sent: Option<View>,
-}
-
-impl Inner {
-    fn view(&self, transcriber: &Transcriber) -> View {
-        View {
-            words: transcriber.words(),
-            takes_words: transcriber.takes_words(),
-            ..view(self.on, self.chosen, &self.states, &self.status)
-        }
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -210,7 +193,7 @@ impl Transcription {
     /// Sends `listener` the view now, then each change of it until closed.
     pub fn watch(&self, listener: UnboundedSender<View>) {
         let mut inner = lock(&self.inner);
-        let now = inner.view(&self.transcriber);
+        let now = view(inner.on, inner.chosen, &inner.states, &inner.status);
         if listener.unbounded_send(now.clone()).is_ok() {
             inner.listeners.push(listener);
             inner.sent = Some(now);
@@ -234,15 +217,6 @@ impl Transcription {
         inner.held = false;
         tracing::info!("[transcribe] model {}", model.id);
         self.reconcile(&mut inner);
-        self.publish(&mut inner);
-    }
-
-    /// The words to know, as a person edits them: from the next phrase on,
-    /// with no restart. Saved by the caller.
-    pub fn set_words(&self, words: &[String]) {
-        let mut inner = lock(&self.inner);
-        self.transcriber.set_words(words);
-        tracing::info!("[transcribe] {} words to know", self.transcriber.words().len());
         self.publish(&mut inner);
     }
 
@@ -284,7 +258,7 @@ impl Transcription {
 
     /// Tells listeners of a change in what they draw, and only then.
     fn publish(&self, inner: &mut Inner) {
-        let now = inner.view(&self.transcriber);
+        let now = view(inner.on, inner.chosen, &inner.states, &inner.status);
         if inner.sent.as_ref() == Some(&now) {
             return;
         }

@@ -8,5 +8,4 @@ pub mod file;
 pub mod models;
 pub mod queue;
 pub mod switch;
-pub mod words;
 pub mod worker;

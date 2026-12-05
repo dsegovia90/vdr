@@ -294,12 +294,6 @@ pub struct Settings {
     /// ([`transcribe_model`](Self::transcribe_model)).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_text")]
     pub transcribe_model: Option<String>,
-    /// Words to know: names and terms handed to the speech model so it
-    /// spells them right ([`transcribe_words`](Self::transcribe_words)).
-    /// Read through `transcribe::words::clean`, so a hand edit can neither
-    /// grow the list past its cap nor put a control character in it.
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_words")]
-    pub transcribe_words: Option<Vec<String>>,
 
     /// How loud each person is played, as we set it from their tile's menu,
     /// keyed by endpoint id, never by name. Someone at 100% has no entry.
@@ -386,11 +380,6 @@ impl Settings {
             .and_then(crate::transcribe::models::by_id)
             .unwrap_or_else(crate::transcribe::models::default_model)
     }
-
-    /// The words to know, cleaned; none by default.
-    pub fn transcribe_words(&self) -> Vec<String> {
-        crate::transcribe::words::clean(self.transcribe_words.iter().flatten())
-    }
 }
 
 /// A text field, or none when it is not text: a hand edit costs only it.
@@ -403,31 +392,6 @@ fn lenient_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
             Ok(None)
         }
     }
-}
-
-/// The words to know, cleaned; what is not text is dropped with a log line
-/// that says how many, never which: a hand edit costs only those entries.
-fn lenient_words<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    let serde_json::Value::Array(entries) = value else {
-        if !value.is_null() {
-            tracing::warn!("settings: transcribe_words is not a list; ignoring it");
-        }
-        return Ok(None);
-    };
-    let total = entries.len();
-    let texts: Vec<String> = entries
-        .into_iter()
-        .filter_map(|entry| match entry {
-            serde_json::Value::String(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    if texts.len() < total {
-        tracing::warn!("settings: ignoring {} words to know that are not text", total - texts.len());
-    }
-    let words = crate::transcribe::words::clean(texts);
-    Ok((!words.is_empty()).then_some(words))
 }
 
 /// An on/off field, or the default when it is not a boolean: a hand edit
@@ -1121,37 +1085,6 @@ mod tests {
         assert_eq!(odd.name.as_deref(), Some("Ada"));
         let odd: Settings = serde_json::from_str(r#"{"transcribe_model":5}"#).expect("still valid");
         assert_eq!(odd.transcribe_model, None);
-    }
-
-    #[test]
-    fn words_to_know_are_none_until_set_and_read_leniently() {
-        let older: Settings = serde_json::from_str(r#"{"camera":"abc"}"#).expect("an older file is valid");
-        assert!(older.transcribe_words().is_empty());
-        assert_eq!(older.transcribe_words, None);
-
-        let set = Settings { transcribe_words: Some(vec!["MoQ".into(), "iroh".into()]), ..Settings::default() };
-        let back: Settings = serde_json::from_str(&serde_json::to_string(&set).expect("serialises")).expect("valid");
-        assert_eq!(back.transcribe_words(), ["MoQ", "iroh"]);
-
-        // Junk costs only itself; what is text is cleaned.
-        let odd: Settings =
-            serde_json::from_str(r#"{"transcribe_words":[" MoQ ",5,null,"MoQ","a\u0007b",""],"name":"Ada"}"#).expect("still valid");
-        assert_eq!(odd.transcribe_words(), ["MoQ", "a b"]);
-        assert_eq!(odd.name.as_deref(), Some("Ada"));
-        for junk in [r#""MoQ""#, "7", "{}", "null", "[]", r#"["", "  "]"#] {
-            let odd: Settings =
-                serde_json::from_str(&format!(r#"{{"transcribe_words":{junk},"name":"Ada"}}"#)).expect("still valid");
-            assert_eq!(odd.transcribe_words, None, "{junk}");
-            assert_eq!(odd.name.as_deref(), Some("Ada"));
-        }
-
-        // Too many: the first ones are kept, up to the cap.
-        let many: Vec<String> = (0..crate::transcribe::words::COUNT_MAX + 30).map(|k| format!("w{k}")).collect();
-        let json = serde_json::json!({ "transcribe_words": many }).to_string();
-        let capped: Settings = serde_json::from_str(&json).expect("valid");
-        let words = capped.transcribe_words();
-        assert_eq!(words.len(), crate::transcribe::words::COUNT_MAX);
-        assert_eq!(words[0], "w0");
     }
 
     #[test]
