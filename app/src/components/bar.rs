@@ -12,10 +12,11 @@ use dioxus_native::prelude::*;
 
 use super::{
     CameraIcon, DeviceMenu, DropdownOption, GearIcon, LeaveIcon, MenuSection, MicControl, OwnShare, SettingsPanel,
-    ShareControl, StatsRow, SubroomMenu, Updates,
+    ShareControl, StatsRow, SubroomMenu, Transcript, TranscriptIcon, Updates,
 };
 use crate::audio::Controls;
 use crate::net::{Metrics, PeerStats, RemoteStatus, ShareWish, share_available};
+use crate::transcribe::worker::Status as Transcribing;
 
 #[derive(Clone, PartialEq, Props)]
 pub struct ControlBarProps {
@@ -57,6 +58,10 @@ pub fn ControlBar(props: ControlBarProps) -> Element {
     // A memo, so download progress does not redraw the bar each percent.
     let update_status = use_context::<Updates>().status;
     let update_dot = use_memo(move || update_status.read().has_update());
+    // Only while transcription is not off; a failure is shown in the panel.
+    let transcript = use_context::<Transcript>();
+    let transcribing = *transcript.status.read() != Transcribing::Off;
+    let transcript_open = (transcript.open)();
     let off = !props.camera_on;
     // Only once something is under way: idle, there is nothing to leave, and
     // the connect row at the top is where the next step is.
@@ -109,6 +114,17 @@ pub fn ControlBar(props: ControlBarProps) -> Element {
                 }
                 span { class: status_class, "{status}" }
                 StatsRow { metrics: props.metrics.clone() }
+            }
+            if transcribing {
+                button {
+                    class: if transcript_open {
+                        "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white hover:bg-blue-500"
+                    } else {
+                        "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-neutral-800 text-white hover:bg-neutral-700"
+                    },
+                    onclick: move |_| transcript.toggle(),
+                    TranscriptIcon {}
+                }
             }
             // In every state, idle included: shortcuts can be changed before
             // a call, and the About tab is where the log is.

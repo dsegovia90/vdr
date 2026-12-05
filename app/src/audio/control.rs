@@ -12,12 +12,13 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use moq_audio::{capture, encode, playback};
 
 use super::voice::Speech;
 use crate::net::runtime::runtime;
+use crate::transcribe::feed::{Feed, Tap};
 
 /// Loudness, as RMS on a linear scale, above which a frame counts as speech.
 ///
@@ -185,6 +186,7 @@ impl Controls {
     /// simply stops being fed, and the microphone light goes out, which is the
     /// only honest way to show a mute.
     pub fn set_enabled(&self, enabled: bool) {
+        self.own.muted.store(!enabled, Ordering::Relaxed);
         let Ok(mut mic) = self.mic.lock() else { return };
         mic.enabled = enabled;
         let Some(publication) = mic.publication.as_ref() else {
@@ -239,6 +241,12 @@ impl Controls {
     /// cancellation and noise suppression, the samples the encoder is given.
     pub(crate) fn voice_tap(&self) -> encode::Tap {
         encode::Tap(self.own.clone())
+    }
+
+    /// What the transcriber shares with every tap: our microphone's here,
+    /// and each peer's in `net::audio`.
+    pub(crate) fn transcript_feed(&self) -> Arc<Feed> {
+        self.own.feed.clone()
     }
 
     /// What the microphone is doing.
@@ -408,7 +416,12 @@ async fn switch_output(engine: playback::Engine, device: Option<String>) {
 /// `try_lock`, so it never waits; the interface reads the atomic.
 /// Each detector frame puts about 4 KB on that thread's stack (the crate's
 /// working arrays), which a thread's default stack holds easily (inferred).
-#[derive(Default)]
+///
+/// **The transcript's tap is here too**, for the same samples, under a lock
+/// of its own taken the same way. It hears nothing while we are muted:
+/// muting stops the capture, so no buffer arrives (read in moq-audio's
+/// driver: a stop ends the capture and calls `silence`), and a buffer that
+/// arrives anyway while the switch says muted only ends the open segment.
 struct OwnVoice {
     speech: Mutex<Option<Speech>>,
     /// Talking heard since the interface last asked. Set, never cleared,
@@ -416,6 +429,24 @@ struct OwnVoice {
     heard: AtomicBool,
     /// The input closed since the last buffer, so the next one starts over.
     closed: AtomicBool,
+    /// Whether the microphone is switched off, as last set.
+    muted: AtomicBool,
+    feed: Arc<Feed>,
+    transcript: Mutex<Tap>,
+}
+
+impl Default for OwnVoice {
+    fn default() -> Self {
+        let feed = Arc::new(Feed::default());
+        Self {
+            speech: Mutex::default(),
+            heard: AtomicBool::default(),
+            closed: AtomicBool::default(),
+            muted: AtomicBool::default(),
+            transcript: Mutex::new(Tap::me(feed.clone())),
+            feed,
+        }
+    }
 }
 
 impl encode::SampleTap for OwnVoice {
@@ -441,11 +472,21 @@ impl encode::SampleTap for OwnVoice {
         if speech.hear(samples) {
             self.heard.store(true, Ordering::Relaxed);
         }
+        if let Ok(mut transcript) = self.transcript.try_lock() {
+            if self.muted.load(Ordering::Relaxed) {
+                transcript.gap();
+            } else {
+                transcript.hear(samples, rate, channels, SystemTime::now());
+            }
+        }
     }
 
     fn silence(&self) {
         self.heard.store(false, Ordering::Relaxed);
         self.closed.store(true, Ordering::Relaxed);
+        if let Ok(mut transcript) = self.transcript.try_lock() {
+            transcript.gap();
+        }
     }
 }
 
@@ -703,6 +744,53 @@ mod tests {
         assert!(!controls.talked(), "unmuted into silence: nothing carried over");
         spoken(&controls, &ah());
         assert!(controls.talked(), "and talking again is heard");
+    }
+
+    /// Muted, nothing of ours reaches the transcript, whatever the driver
+    /// delivers; unmuted, it does again.
+    #[test]
+    fn muted_we_are_not_transcribed() {
+        let controls = Controls::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        controls.transcript_feed().open(1, tx);
+        controls.set_enabled(false);
+        spoken(&controls, &ah());
+        spoken(&controls, &[0.0; 48_000]);
+        controls.voice_tap().0.silence();
+        assert!(rx.try_recv().is_err(), "nothing while muted");
+        controls.set_enabled(true);
+        spoken(&controls, &ah());
+        spoken(&controls, &[0.0; 48_000]);
+        let piece = rx.try_recv().expect("heard again once unmuted");
+        assert_eq!(piece.speaker, crate::transcribe::feed::Speaker::Me);
+    }
+
+    /// Unmuted mid-word and muted again: what was said before the mute is
+    /// sent at once, as the input closes.
+    #[test]
+    fn muting_hands_on_what_was_said_before_it() {
+        let controls = Controls::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        controls.transcript_feed().open(1, tx);
+        spoken(&controls, &ah());
+        assert!(rx.try_recv().is_err(), "still open");
+        controls.set_enabled(false);
+        controls.voice_tap().0.silence();
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn transcription_off_sends_nothing_of_ours() {
+        let controls = Controls::default();
+        spoken(&controls, &ah());
+        spoken(&controls, &[0.0; 48_000]);
+        let feed = controls.transcript_feed();
+        assert_eq!(feed.generation(), 0);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        // Turned on after the word: it is not sent.
+        feed.open(1, tx);
+        controls.voice_tap().0.silence();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -1,0 +1,388 @@
+//! Where each person's audio is cut into segments for the transcriber, and
+//! the way those segments travel to it.
+//!
+//! **Off costs one atomic load per buffer.** Every tap asks the shared
+//! [`Feed`] which turn-on it belongs to (its generation; zero is off). While
+//! off, a tap holds no cutter, allocates nothing and sends nothing; the
+//! moment it sees off it drops what it had, unsent, because something said
+//! after the switch went off must not reach the transcript.
+//!
+//! **A tap never waits.** Our own microphone's tap runs on the capture
+//! driver's thread, where the next buffer waits for it, so a segment goes to
+//! the transcriber with `try_send` on a bounded channel: if the worker is so
+//! far behind that the channel is full, the segment is dropped and counted
+//! ([`Feed::take_missed`]), never queued without bound. The sender is
+//! fetched with `try_lock` once per turn-on; the lock is held only to swap
+//! it.
+//!
+//! **A cutter is made on the tap's own thread**, on the first buffer after
+//! transcription is turned on (about a megabyte, once per turn-on and per
+//! change of the audio's shape, never per buffer), as our talking dot's
+//! detector already is on the microphone's thread.
+//!
+//! **Each tap is a drop guard.** A peer leaving aborts the task reading
+//! their audio, so nothing after its loop runs; the tap's `Drop` hands on
+//! the segment open at that moment, so the last thing they said before
+//! leaving is not lost.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use crate::audio::segment::{Cutter, Segment};
+use crate::net::PeerStats;
+
+/// Who said a segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Speaker {
+    /// Us, through our own microphone. Our id and name are filled in when
+    /// the transcriber takes the segment, not when it was cut (see
+    /// `worker`).
+    Me,
+    /// Someone else, by endpoint id, with their name as shown when the
+    /// segment was cut.
+    Peer { id: String, name: Option<String> },
+}
+
+/// A segment on its way to the transcriber.
+pub struct Piece {
+    pub speaker: Speaker,
+    pub segment: Segment,
+}
+
+impl std::fmt::Debug for Piece {
+    /// Never the samples: what someone said stays out of every log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Piece").field("length", &self.segment.length).finish_non_exhaustive()
+    }
+}
+
+/// What the taps share with the transcriber: whether it is on, and where
+/// segments go. One per process, held by the audio controls.
+#[derive(Default)]
+pub struct Feed {
+    /// The current turn-on, or zero while off.
+    generation: AtomicU64,
+    /// Where this turn-on's segments go.
+    sender: Mutex<Option<(u64, SyncSender<Piece>)>>,
+    /// Segments a tap could not send because the channel was full, and
+    /// their audio in milliseconds, since the transcriber last looked.
+    missed: AtomicU64,
+    missed_ms: AtomicU64,
+    /// Our endpoint id once bound, for our own lines.
+    me: Mutex<Option<String>>,
+}
+
+impl Feed {
+    /// The current turn-on, or zero while off.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Starts turn-on `generation` (never zero), whose segments go to
+    /// `sender`.
+    pub(crate) fn open(&self, generation: u64, sender: SyncSender<Piece>) {
+        debug_assert_ne!(generation, 0);
+        if let Ok(mut slot) = self.sender.lock() {
+            *slot = Some((generation, sender));
+        }
+        self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Turns the taps off: each drops its cutter at its next buffer.
+    pub(crate) fn close(&self) {
+        self.generation.store(0, Ordering::Release);
+        if let Ok(mut slot) = self.sender.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Segments lost on the way in since the last look, and their audio.
+    pub(super) fn take_missed(&self) -> (u64, Duration) {
+        let count = self.missed.swap(0, Ordering::Relaxed);
+        let ms = self.missed_ms.swap(0, Ordering::Relaxed);
+        (count, Duration::from_millis(ms))
+    }
+
+    /// Records our endpoint id, once the call has bound it.
+    pub(crate) fn set_me(&self, id: String) {
+        if let Ok(mut me) = self.me.lock() {
+            *me = Some(id);
+        }
+    }
+
+    /// Our endpoint id, or `None` before binding (and in the loopback,
+    /// which binds nothing).
+    pub(super) fn me(&self) -> Option<String> {
+        self.me.lock().ok().and_then(|me| me.clone())
+    }
+
+    /// This turn-on's sender, if the lock is free and it is still current.
+    pub(super) fn sender(&self, generation: u64) -> Option<SyncSender<Piece>> {
+        let slot = self.sender.try_lock().ok()?;
+        match &*slot {
+            Some((current, sender)) if *current == generation => Some(sender.clone()),
+            _ => None,
+        }
+    }
+
+    fn count_missed(&self, length: Duration) {
+        self.missed.fetch_add(1, Ordering::Relaxed);
+        self.missed_ms.fetch_add(length.as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+/// One person's tap: feeds their audio to a cutter while transcription is
+/// on, and sends what it cuts.
+pub(crate) struct Tap {
+    feed: Arc<Feed>,
+    who: Who,
+    live: Option<Live>,
+}
+
+enum Who {
+    Me,
+    /// The id, and their entry, whose name is read as each segment is cut.
+    Peer(String, Arc<PeerStats>),
+}
+
+/// What a tap holds while transcription is on.
+struct Live {
+    generation: u64,
+    sender: SyncSender<Piece>,
+    /// `None` until the first buffer, and after a change of shape.
+    cutter: Option<Cutter>,
+}
+
+impl Tap {
+    /// The tap for our own microphone, after echo cancellation.
+    pub(crate) fn me(feed: Arc<Feed>) -> Self {
+        Self { feed, who: Who::Me, live: None }
+    }
+
+    /// The tap for a peer's decoded voice.
+    pub(crate) fn peer(feed: Arc<Feed>, id: String, stats: Arc<PeerStats>) -> Self {
+        Self { feed, who: Who::Peer(id, stats), live: None }
+    }
+
+    /// Takes one buffer of interleaved samples that finished arriving at
+    /// `at`. Does nothing beyond one atomic load while transcription is off.
+    pub(crate) fn hear(&mut self, samples: &[f32], rate: u32, channels: usize, at: SystemTime) {
+        let generation = self.feed.generation();
+        if generation == 0 {
+            self.live = None;
+            return;
+        }
+        if self.live.as_ref().is_none_or(|live| live.generation != generation) {
+            // A new turn-on: what the old one had open is not sent.
+            self.live = self.feed.sender(generation).map(|sender| Live { generation, sender, cutter: None });
+        }
+        let Self { feed, who, live } = self;
+        let Some(live) = live else { return };
+        let Live { sender, cutter, .. } = live;
+        let mut out = |segment: Segment| send(feed, who, sender, segment);
+        if let Some(old) = cutter.as_mut().filter(|cutter| !cutter.fits(rate, channels.max(1))) {
+            old.finish(&mut out);
+            *cutter = None;
+        }
+        cutter
+            .get_or_insert_with(|| Cutter::new(rate, channels.max(1)))
+            .push(samples, at, &mut out);
+    }
+
+    /// The audio stopped, or what comes next does not follow on: hands on
+    /// the open segment and listens afresh.
+    pub(crate) fn gap(&mut self) {
+        self.flush(|cutter, out| cutter.gap(out));
+    }
+
+    fn flush(&mut self, how: impl FnOnce(&mut Cutter, &mut dyn FnMut(Segment))) {
+        let Self { feed, who, live } = self;
+        let Some(Live { generation, sender, cutter: Some(cutter) }) = live else { return };
+        if feed.generation() != *generation {
+            return;
+        }
+        how(cutter, &mut |segment| send(feed, who, sender, segment));
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        self.flush(|cutter, out| cutter.finish(out));
+    }
+}
+
+/// Sends one segment, never waiting: dropped and counted if the channel is
+/// full, dropped silently if the transcriber has gone.
+fn send(feed: &Feed, who: &Who, sender: &SyncSender<Piece>, segment: Segment) {
+    let speaker = match who {
+        Who::Me => Speaker::Me,
+        Who::Peer(id, stats) => Speaker::Peer { id: id.clone(), name: stats.name() },
+    };
+    let length = segment.length;
+    match sender.try_send(Piece { speaker, segment }) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(_)) => feed.count_missed(length),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::voice_tests::vowel;
+    use std::sync::mpsc::{sync_channel, Receiver};
+
+    fn zero() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    fn quiet(seconds: f32) -> Vec<f32> {
+        vec![0.0; (48_000.0 * seconds) as usize]
+    }
+
+    /// A second of quiet, two of a made-up vowel, a second and a half of
+    /// quiet: one segment, at 48 kHz mono.
+    fn sentence() -> Vec<f32> {
+        let mut signal = quiet(1.0);
+        signal.extend(vowel(2));
+        signal.extend(quiet(1.5));
+        signal
+    }
+
+    /// Feeds `signal` in 20 ms buffers from `from` on, and returns when it
+    /// ended.
+    fn feed(tap: &mut Tap, signal: &[f32], from: SystemTime) -> SystemTime {
+        let mut at = from;
+        for stretch in signal.chunks(960) {
+            at += Duration::from_secs_f64(stretch.len() as f64 / 48_000.0);
+            tap.hear(stretch, 48_000, 1, at);
+        }
+        at
+    }
+
+    fn on(feed: &Feed, generation: u64, capacity: usize) -> Receiver<Piece> {
+        let (tx, rx) = sync_channel(capacity);
+        feed.open(generation, tx);
+        rx
+    }
+
+    fn ada() -> (String, Arc<PeerStats>) {
+        let stats = Arc::new(PeerStats::default());
+        stats.set_name(Some("Ada".to_string()));
+        ("a".repeat(64), stats)
+    }
+
+    #[test]
+    fn off_holds_nothing_and_sends_nothing() {
+        let shared = Arc::new(Feed::default());
+        let (id, stats) = ada();
+        let mut tap = Tap::peer(shared.clone(), id, stats);
+        feed(&mut tap, &sentence(), zero());
+        assert!(tap.live.is_none(), "no cutter while off");
+        drop(tap);
+        assert_eq!(shared.take_missed(), (0, Duration::ZERO));
+    }
+
+    #[test]
+    fn on_sends_what_was_said_with_who_said_it() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let (id, stats) = ada();
+        let mut tap = Tap::peer(shared.clone(), id.clone(), stats.clone());
+        feed(&mut tap, &sentence(), zero());
+        let piece = rx.try_recv().expect("a segment");
+        assert_eq!(piece.speaker, Speaker::Peer { id: id.clone(), name: Some("Ada".to_string()) });
+        let start = piece.segment.started.duration_since(zero()).unwrap().as_secs_f32();
+        assert!((0.6..1.0).contains(&start), "starts at {start} s");
+        // A name changed since is what the next segment carries.
+        stats.set_name(Some("Ada L".to_string()));
+        feed(&mut tap, &sentence(), zero() + Duration::from_secs(10));
+        let piece = rx.try_recv().expect("a second segment");
+        assert_eq!(piece.speaker, Speaker::Peer { id, name: Some("Ada L".to_string()) });
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn turned_off_mid_sentence_sends_nothing_of_it() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let mut tap = Tap::me(shared.clone());
+        let signal = sentence();
+        let half = feed(&mut tap, &signal[..48_000 * 2], zero());
+        shared.close();
+        feed(&mut tap, &signal[48_000 * 2..], half);
+        drop(tap);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_turn_on_starts_afresh_and_sends_to_the_new_transcriber() {
+        let shared = Arc::new(Feed::default());
+        let first = on(&shared, 1, 8);
+        let mut tap = Tap::me(shared.clone());
+        let signal = sentence();
+        let half = feed(&mut tap, &signal[..48_000 * 2], zero());
+        // Off and on again between two buffers: the tap never saw the off.
+        let second = on(&shared, 2, 8);
+        feed(&mut tap, &signal[48_000 * 2..], half);
+        assert!(first.try_recv().is_err(), "nothing to the old one");
+        // The half sentence after the turn-on is speech of its own.
+        assert!(second.try_recv().is_ok());
+    }
+
+    #[test]
+    fn leaving_mid_sentence_hands_on_what_was_said() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let (id, stats) = ada();
+        let mut tap = Tap::peer(shared, id, stats);
+        let mut signal = quiet(1.0);
+        signal.extend(vowel(2));
+        feed(&mut tap, &signal, zero());
+        assert!(rx.try_recv().is_err(), "still open");
+        drop(tap);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_gap_hands_on_the_open_segment() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let mut tap = Tap::me(shared);
+        let mut signal = quiet(1.0);
+        signal.extend(vowel(2));
+        feed(&mut tap, &signal, zero());
+        tap.gap();
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_change_of_shape_finishes_one_cutter_and_starts_another() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let mut tap = Tap::me(shared);
+        let mut signal = quiet(1.0);
+        signal.extend(vowel(2));
+        let at = feed(&mut tap, &signal, zero());
+        let stereo: Vec<f32> = sentence().iter().flat_map(|&s| [s, s]).collect();
+        tap.hear(&stereo[..1_920], 48_000, 2, at);
+        assert!(rx.try_recv().is_ok(), "the mono segment, finished");
+    }
+
+    #[test]
+    fn a_full_channel_drops_and_counts_never_waits() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 1);
+        let mut tap = Tap::me(shared.clone());
+        let mut at = zero();
+        for _ in 0..3 {
+            at = feed(&mut tap, &sentence(), at);
+        }
+        let (count, audio) = shared.take_missed();
+        assert_eq!(count, 2);
+        assert!(audio > Duration::from_secs(4), "{audio:?}");
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(shared.take_missed(), (0, Duration::ZERO), "counted once");
+    }
+}

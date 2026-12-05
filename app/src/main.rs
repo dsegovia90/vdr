@@ -10,6 +10,8 @@ mod net;
 mod rates;
 mod recent;
 mod settings;
+mod transcribe;
+mod transcript;
 mod update;
 mod web_layout;
 mod who;
@@ -21,13 +23,24 @@ use dioxus_native::prelude::*;
 const TAILWIND_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
-    // Before anything else, the log above all: `--who` must not open, rotate
-    // or write the app's log, which a running call is writing.
+    // Before anything else, the log above all: `--who` and
+    // `--transcribe-file` must not open, rotate or write the app's log, which
+    // a running call is writing.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(request) = transcribe::cli::parse(&args) {
+        transcribe::cli::init_logging();
+        std::process::exit(transcribe::cli::run(request));
+    }
     if let Some(request) = who::parse(&args) {
         who::init_logging();
         install_crypto_provider();
         std::process::exit(who::run(request));
+    }
+    // The same for the hidden model commands, for the same reasons.
+    if let Some(command) = transcribe::models::command(&args) {
+        who::init_logging();
+        install_crypto_provider();
+        std::process::exit(transcribe::fetch::run(command));
     }
     init_logging();
     install_crypto_provider();

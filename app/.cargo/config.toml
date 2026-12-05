@@ -1,0 +1,21 @@
+# Read by cargo (and so by dx) when run from `app/` or below.
+
+[env]
+# Handed to cmake by transcribe.cpp's build (`TRANSCRIBE_CMAKE_ARGS`), after
+# its own settings, so these win.
+#
+# `GGML_NATIVE=OFF`: without it, a Linux build tunes ggml to the processor of
+# the machine that built it, and the package made in CI could crash on an
+# older one. With it the floor is fixed at AVX2/FMA/F16C/BMI2 (Intel Haswell,
+# AMD Excavator/Zen and later) whoever builds it, and `transcribe::engine`
+# refuses to load a model below that instead of crashing. macOS already
+# forces this itself, with its own lower Intel floor, which this leaves alone.
+#
+# `CMAKE_OSX_DEPLOYMENT_TARGET=11.0`: otherwise the C++ is compiled for the
+# build machine's SDK version (the `cc` crate's default), and ggml's Metal code
+# then links classes newer than an older macOS has (`MTLResidencySetDescriptor`,
+# macOS 15) as required rather than optional (seen with `nm -m`). A required
+# import an older system lacks stops the whole app from starting,
+# transcription on or off (how macOS binds imports; not tried on one). 11.0
+# is the Apple Silicon slice's own minimum. Ignored off Apple targets.
+TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"

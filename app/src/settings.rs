@@ -283,6 +283,17 @@ pub struct Settings {
     /// the map then redraws the window only when the room changes.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
     pub animate_map: Option<bool>,
+    /// Whether to transcribe calls, on this computer. `None` is the default,
+    /// which is **off** ([`transcribes`](Self::transcribes)): it needs a
+    /// model of hundreds of megabytes, and everyone in the call is shown
+    /// that we do.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
+    pub transcribe: Option<bool>,
+    /// Which model transcribes, by its id in the table. `None`, or an id no
+    /// longer in the table, is the table's default
+    /// ([`transcribe_model`](Self::transcribe_model)).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_text")]
+    pub transcribe_model: Option<String>,
 
     /// How loud each person is played, as we set it from their tile's menu,
     /// keyed by endpoint id, never by name. Someone at 100% has no entry.
@@ -355,6 +366,19 @@ impl Settings {
     /// Whether the room map's dashes drift.
     pub fn animates_map(&self) -> bool {
         self.animate_map.unwrap_or(true)
+    }
+
+    /// Whether calls are transcribed.
+    pub fn transcribes(&self) -> bool {
+        self.transcribe.unwrap_or(false)
+    }
+
+    /// The model chosen to transcribe with.
+    pub fn transcribe_model(&self) -> &'static crate::transcribe::models::Model {
+        self.transcribe_model
+            .as_deref()
+            .and_then(crate::transcribe::models::by_id)
+            .unwrap_or_else(crate::transcribe::models::default_model)
     }
 }
 
@@ -1035,6 +1059,32 @@ mod tests {
         assert_eq!(back, off);
         let json = serde_json::to_string(&Settings::default()).expect("serialises");
         assert!(!json.contains("check_updates"), "left out until changed: {json}");
+    }
+
+    #[test]
+    fn transcription_is_off_with_the_default_model_unless_chosen() {
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc"}"#).expect("an older file is valid");
+        assert!(!older.transcribes());
+        assert_eq!(older.transcribe_model().id, crate::transcribe::models::default_model().id);
+        let json = serde_json::to_string(&Settings::default()).expect("serialises");
+        assert!(!json.contains("transcribe"), "left out until changed: {json}");
+
+        let chosen: Settings =
+            serde_json::from_str(r#"{"transcribe":true,"transcribe_model":"moonshine-streaming-small"}"#).expect("valid");
+        assert!(chosen.transcribes());
+        assert_eq!(chosen.transcribe_model().id, "moonshine-streaming-small");
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&chosen).expect("serialises")).expect("valid");
+        assert_eq!(back, chosen);
+
+        // A hand edit, or a model since taken out of the table, costs only
+        // itself.
+        let odd: Settings =
+            serde_json::from_str(r#"{"transcribe":"yes","transcribe_model":"gone","name":"Ada"}"#).expect("still valid");
+        assert!(!odd.transcribes());
+        assert_eq!(odd.transcribe_model().id, crate::transcribe::models::default_model().id);
+        assert_eq!(odd.name.as_deref(), Some("Ada"));
+        let odd: Settings = serde_json::from_str(r#"{"transcribe_model":5}"#).expect("still valid");
+        assert_eq!(odd.transcribe_model, None);
     }
 
     #[test]

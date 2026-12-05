@@ -17,7 +17,7 @@ use super::tile::{UNDIMMED, dim_class};
 use super::{
     ConnectRow, ControlBar, CrosstalkLevel, DropdownOption, Names, OwnShare, ParticipantTile, RecentRoomList, Rooms,
     SettingsModal,
-    ShareTile, UpdateBanner, use_updates_provider, layout, settings, share, use_crosstalk_provider, use_open_menu_provider, use_rooms_provider,
+    ShareTile, TranscriptPanel, UpdateBanner, use_transcript_provider, use_updates_provider, layout, settings, share, use_crosstalk_provider, use_open_menu_provider, use_rooms_provider,
 };
 use crate::audio::use_shared_microphones;
 use crate::camera::{FrameSlot, Mirror, use_camera_choice};
@@ -61,6 +61,11 @@ pub fn CallScreen() -> Element {
     // A peer's video, or our own round-tripped through the codec when there is
     // no peer to call. Either way it arrives decoded, in its own slot.
     let remote = use_remote();
+    // The transcription switch, for the Experimental tab.
+    use_context_provider({
+        let transcription = remote.transcription.clone();
+        move || transcription
+    });
     // The out-of-room volume, shared by the subroom menu that sets it and the
     // tiles that dim to it. After `use_remote`, which loads the saved setting.
     use_crosstalk_provider(&remote.audio);
@@ -71,6 +76,10 @@ pub fn CallScreen() -> Element {
     let Names(names) = use_context::<Names>();
     let CrosstalkLevel(crosstalk) = use_context::<CrosstalkLevel>();
     let camera = use_camera_choice(slot.clone(), remote.tap.clone());
+    // Listens from here on, so the panel has what was said before it opened.
+    let transcript = use_transcript_provider(remote.transcriber.clone(), remote.status);
+    use_context_provider(|| remote.transcripts.clone());
+    let panel_open = (transcript.open)();
 
     // The camera button and its shortcut, one path: the room hears of it
     // through our presence either way.
@@ -132,6 +141,8 @@ pub fn CallScreen() -> Element {
                     panel.close(focus);
                 } else if menu.peek().is_some() {
                     menu.set(None);
+                } else {
+                    transcript.clear_selection();
                 }
                 return;
             }
@@ -249,7 +260,7 @@ pub fn CallScreen() -> Element {
             peer,
             screen,
             tile: true,
-            class: layout::TILE,
+            class: if panel_open { layout::TILE_PANEL } else { layout::TILE },
             dim: if mine { UNDIMMED } else { dim },
             line_break: None,
         }));
@@ -279,7 +290,7 @@ pub fn CallScreen() -> Element {
                 peer: None,
                 screen: false,
                 tile: false,
-                class: layout::TILE,
+                class: if panel_open { layout::TILE_PANEL } else { layout::TILE },
                 dim: UNDIMMED,
                 line_break: None,
             });
@@ -313,7 +324,7 @@ pub fn CallScreen() -> Element {
             }
             for (position, &index) in group.members.iter().enumerate() {
                 if let Some(mut item) = take(index) {
-                    item.line_break = layout::break_after(cols, group.members.len(), position + 1);
+                    item.line_break = layout::break_after(cols, group.members.len(), position + 1, panel_open);
                     items.push(item);
                 }
             }
@@ -366,7 +377,7 @@ pub fn CallScreen() -> Element {
         // height is left.** `flex-1 min-h-0` inside the app's full-height
         // column is what makes it shrink to fit rather than push the page into
         // scrolling. The rows hug the middle; see `layout`.
-        div { class: layout::CONTAINER, style: sizing,
+        div { class: if panel_open { layout::CONTAINER_PANEL } else { layout::CONTAINER }, style: sizing,
             // **Keyed, and that is the point of the id.** Without a key dioxus
             // may reuse the wrong component instance when the list reorders,
             // and two people's video swaps tiles. Each card's line break shares
@@ -450,6 +461,10 @@ pub fn CallScreen() -> Element {
                         }
                     }
                 }
+            }
+            // After the cards, beside them, in the room the padding leaves.
+            if panel_open {
+                TranscriptPanel {}
             }
         }
         ControlBar {

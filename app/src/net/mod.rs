@@ -167,6 +167,14 @@ pub struct Remote {
     /// Rooms joined before, for the idle screen to offer again. Recorded here,
     /// on arriving in the room, and changed by the list's own buttons.
     pub recent: Signal<RecentRooms>,
+    /// Transcribing what is said: on and off, and lines and status for
+    /// whoever listens. Off unless `--transcribe` says otherwise.
+    pub transcriber: Arc<crate::transcribe::worker::Transcriber>,
+    /// Each join's transcript file: which one is being written, for the
+    /// transcript panel to point at.
+    pub transcripts: Arc<crate::transcribe::file::Transcripts>,
+    /// The Experimental tab's switch for it, which turns it on and off.
+    pub transcription: Arc<crate::transcribe::switch::Transcription>,
 }
 
 /// Starts whichever remote path the command line asked for.
@@ -399,6 +407,19 @@ pub fn use_remote() -> Remote {
                 Peering::Join(url)
             }
         };
+        let transcriber = Arc::new(crate::transcribe::worker::Transcriber::new(audio.transcript_feed(), local.clone()));
+        if let Some(value) = &Args::get().transcribe {
+            transcriber.start_from_flag(value);
+        }
+        let transcripts = Arc::new(crate::transcribe::file::Transcripts::in_data_folder());
+        transcripts.follow(&transcriber);
+        // The switch as saved; the flag, given, holds until it is touched.
+        let transcription = crate::transcribe::switch::Transcription::start(
+            transcriber.clone(),
+            saved.transcribes(),
+            saved.transcribe_model(),
+            Args::get().transcribe.is_some(),
+        );
         let share = ShareWish::new();
         let (tap, feed) = frame_tap();
         // The decision, not the feed, is what gets deferred. The call thread
@@ -441,6 +462,7 @@ pub fn use_remote() -> Remote {
                     share.clone(),
                     doors.clone(),
                     heard,
+                    transcripts.clone(),
                 );
                 // `--listen` / `--dial` decide immediately; `Idle` waits for the
                 // UI. The CLI path is deliberately unchanged: it is how two
@@ -493,6 +515,9 @@ pub fn use_remote() -> Remote {
             local,
             share,
             recent,
+            transcriber,
+            transcripts,
+            transcription,
         }
     })
 }
