@@ -476,7 +476,7 @@ mod tests {
         let at = stamp(14, 3, 31);
         assert_eq!(format_line(at, &line(false, Some("Ada"), "shall we start")), "14:03:31  Ada: shall we start");
         assert_eq!(format_line(at, &line(false, None, "hello")), "14:03:31  a1b2c3d4: hello");
-        assert_eq!(format_line(at, &line(true, Some("Daniel"), "yes")), "14:03:31  Daniel (you): yes");
+        assert_eq!(format_line(at, &line(true, Some("Ana"), "yes")), "14:03:31  Ana (you): yes");
         assert_eq!(format_line(at, &line(true, None, "yes")), "14:03:31  you: yes");
         assert_eq!(format_line(at, &line(false, Some("Ada"), "one\ntwo\tthree")), "14:03:31  Ada: one two three");
     }
