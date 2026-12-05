@@ -80,7 +80,7 @@ impl Tab {
             Tab::Updates => rsx! { updates::UpdatesTab {} },
             Tab::Network => rsx! { network::NetworkTab { metrics, local, participants, me, open } },
             Tab::Topology => rsx! { topology::TopologyTab { local, participants, me, open } },
-            Tab::Experimental => rsx! { experimental::ExperimentalTab { local, me } },
+            Tab::Experimental => rsx! { experimental::ExperimentalTab {} },
             Tab::About => rsx! { about::AboutTab {} },
         }
     }
@@ -96,7 +96,7 @@ struct Call {
 }
 
 /// The window. `local` is our own entry, which the Profile tab names and the
-/// Experimental tab switches; `metrics` the call's numbers and
+/// Network and Topology tabs switch; `metrics` the call's numbers and
 /// `participants` everyone else, which the Network and Topology tabs draw;
 /// `me` our id.
 #[component]

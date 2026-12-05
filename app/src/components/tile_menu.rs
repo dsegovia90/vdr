@@ -1,6 +1,6 @@
 //! The menu under a peer's tile label: how loud they are played, join their
 //! subroom, invite them to ours, mute their microphone, and, with moving the
-//! call switched on in Experimental, move the call to them when they host
+//! call switched on in the Topology tab, move the call to them when they host
 //! the room, or back to the relay from the tile of the host it is on.
 //!
 //! Their volume is ours alone: it changes what we hear of them and nothing

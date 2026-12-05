@@ -277,13 +277,13 @@ pub struct Args {
     /// instances start from empty settings, so their tiles show an id each;
     /// a name says which window is which.
     pub name: Option<String>,
-    /// Host the rooms joined in this run, as the Experimental switch does,
+    /// Host the rooms joined in this run, as the Topology tab's switch does,
     /// without saving it (`--host-rooms`). An `--ephemeral` instance starts
     /// from empty settings and nobody is there to click the switch, so a
     /// scripted test has no other way to be a host.
     pub host_rooms: bool,
-    /// Follow and say where the call is moved, as the Experimental switch
-    /// does, without saving it (`--move-calls`; implied by the two below).
+    /// Follow and say where the call is moved, as the Topology tab's
+    /// switch does, without saving it (`--move-calls`; implied by the two below).
     pub move_calls: bool,
     /// Move the call as a join starts (`--move-call relay|<host id>`):
     /// `Some(None)` is the relay.
@@ -292,7 +292,7 @@ pub struct Args {
     /// (`--bounce <secs>`), so a scripted run can judge moves from logs.
     pub bounce: Option<std::time::Duration>,
     /// Border the videos of people who could host, brighter while they
-    /// carry the call, as the Experimental switch does, without saving it
+    /// carry the call, as the Topology tab's switch does, without saving it
     /// (`--show-routes`). For looking at a scripted
     /// run; the routes are logged whether or not this is on.
     pub show_routes: bool,

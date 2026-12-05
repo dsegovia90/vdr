@@ -1119,6 +1119,8 @@ mod tests {
         assert!(older.connection_report_on(), "a file from before the setting means on");
         let off: Settings = serde_json::from_str(r#"{"connection_report":false}"#).expect("valid");
         assert!(!off.connection_report_on());
+        let on: Settings = serde_json::from_str(r#"{"connection_report":true}"#).expect("valid");
+        assert!(on.connection_report_on());
         let back: Settings = serde_json::from_str(&serde_json::to_string(&off).expect("serialises")).expect("deserialises");
         assert_eq!(back, off);
         let json = serde_json::to_string(&Settings::default()).expect("serialises");

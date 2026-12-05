@@ -215,7 +215,18 @@ the link's whole estimate (video only; audio is not counted). The lines are a
 five-second average. The estimate is divided between the microphone, the
 screen share and the camera, in that order, and each video stream follows its
 slice, so the last chart is where it shows whether everything together fit.
-Under the charts, while the connection report is on and someone else is
+The *Connection report* switch under the charts is on by default: with it on, your
+presence tells the room how your connection is doing and what you get from
+each person, and you see what they say. Each video's name label then carries
+signal bars: three green bars is good, two amber is held by the link (it
+cannot carry everything being sent), one red is poor, three hollow grey ones
+is not known yet. A person not reporting has none, and neither does a shared
+screen; the person's menu says it in a line. Turning the switch off stops
+telling the room about your connection and hides everyone else's. The
+thresholds are first guesses. Whatever the switches, your presence says
+where your media goes (the relay or a host) and which hosts you hold a
+connection to, by their ids, never a hosted room's door.
+Under the switch, while the connection report is on and someone else is
 in the call, *People* lists everyone, you first, with what each says about
 their own connection: the link's estimate, round trip, recent loss, the frame
 rate they send, whether their camera and share are at their caps or held by
@@ -243,17 +254,11 @@ relay; a line that would brush a node it does not end at is drawn curved
 around it. A direct call is one white line between the two of you. The
 *Animate* switch under it stops the dashes; in a very large room only your
 own paths, or the selected person's, move.
-Its *Experimental* tab has a switch per feature still being tried out. *Connection report*, on by default: with it on, your
-presence tells the room how your connection is doing and what you get from
-each person, and you see what they say. Each video's name label then carries
-signal bars: three green bars is good, two amber is held by the link (it
-cannot carry everything being sent), one red is poor, three hollow grey ones
-is not known yet. A person not reporting has none, and neither does a shared
-screen; the person's menu says it in a line. Turning the switch off stops
-telling the room about your connection and hides everyone else's. The
-thresholds are first guesses. Whatever the switches, your presence says
-where your media goes (the relay or a host) and which hosts you hold a
-connection to, by their ids, never a hosted room's door.
+Under the map, *Recovery and rerouting* holds what a room does without its
+relay. *Host rooms I'm in*, off by default: while you are in a room, its
+members can also connect through your computer, and their apps remember how,
+so the room can still meet if its relay is down; their video may then use
+your upload.
 *Mark hosts on their videos*, off by default, is a debugging aid: everyone
 who could host the room has a faint blue border around their video, and a
 host carrying the call for you, because your video goes through them or
@@ -271,9 +276,11 @@ without closing still freezes the call until its connection times out.
 with it on, a host's menu offers "Move the call here", and everyone else who
 has the switch on follows the move, sending their video through that host's
 computer until someone chooses "Move the call back to the relay", in that
-host's menu or in the same tab (a host still carries the call while the relay
+host's menu or under that switch (a host still carries the call while the relay
 is unreachable). People who cannot reach the host stay on the relay, and the
 host carries them across.
+Its *Experimental* tab has a switch per feature still being tried out (today,
+*Transcribe calls*); they may change or go away.
 Its *About* tab shows the version and where the
 log is, which is what to send after a call that went wrong.
 
