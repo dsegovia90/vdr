@@ -331,7 +331,8 @@ focus.
   ignores what it does not know and a newer one fills in what is missing. Keep
   that when adding a field, with a test both ways.
 - **The connection report (`link`, `seen` in presence) is behind the
-  Experimental tab's switch for it, and off means neither publish nor show**: the fields
+  Network tab's switch for it, on unless someone turned it off, and off means
+  neither publish nor show**: the fields
   are absent, so the document is byte-for-byte an older build's, and no bars or
   People section appear. Both fields are read leniently (`quality::lenient_*`),
   because one parse error in a presence document ends listening to that peer.
@@ -401,6 +402,9 @@ focus.
   the unclamped width (read in taffy's source, not seen). It is up to 560 px
   and bounded by the window's height too (`max(160px, min(560px, 80vh -
   136px))`), so the square fits under the tab's heading without scrolling.
+  The tab's switches (hosting, host borders, the spare route, moving the
+  call) are under the map for that reason, reached by scrolling: anything
+  put above the square makes that bound wrong.
 - **The map shows direction by motion**: a carrying line is one light line
   and white dashes drift along it from sender to receiver, two lanes for a
   link carrying both ways (`web_layout::dashes`, `lanes`). Half-white,

@@ -674,13 +674,13 @@ pub struct PeerStats {
     delay_percentiles: std::sync::Mutex<(Option<u32>, Option<u32>)>,
     late_median: AtomicU32,
     /// Whether we tell the room how our connection is doing and show what
-    /// others tell us. Our own entry only; the Experimental tab sets it.
+    /// others tell us. Our own entry only; the Network tab sets it.
     connection_report: AtomicBool,
     /// Whether we host the rooms we join. Our own entry only; the
-    /// Experimental tab sets it, and a join reads it as it starts.
+    /// Topology tab sets it, and a join reads it as it starts.
     host_rooms: AtomicBool,
     /// Whether tiles of people who could host have a border, brighter while
-    /// they carry the call. Our own entry only; the Experimental tab sets it.
+    /// they carry the call. Our own entry only; the Topology tab sets it.
     show_routes: AtomicBool,
     /// Their origin's hop while they say they host, as cleaned on arrival;
     /// zero when they do not. Names them in a route's hop chain.
@@ -722,10 +722,10 @@ pub struct PeerStats {
     /// entry only; the presence announcer reads it. Carries the door.
     offer: std::sync::Mutex<Option<super::door::Offer>>,
     /// Whether we follow and say where the call is moved. Our own entry
-    /// only; the Experimental tab sets it.
+    /// only; the Topology tab sets it.
     move_calls: AtomicBool,
     /// Whether a join over several sessions keeps a spare offer of our media
-    /// on a second one. Our own entry only; the Experimental tab sets it,
+    /// on a second one. Our own entry only; the Topology tab sets it,
     /// and a join reads it as it goes.
     spare_route: AtomicBool,
     /// Where the call is, as the winning choice we heard or made; repeated

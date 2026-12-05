@@ -27,8 +27,9 @@
 //! and it sends only when the minute changed. Any wake of the page repaints
 //! the whole window.
 //!
-//! **Under the charts, the people in the call** (only while the connection
-//! switch is on, and someone else is here): each person's own report on their
+//! **Under the charts, the connection report's switch** (on unless turned
+//! off), **then the people in the call** (only while that switch is on, and
+//! someone else is here): each person's own report on their
 //! connection, in figures and, for others, as a chart of the last couple of
 //! minutes built from their reports; then the grid of who gets what from
 //! whom. The charts above stay outside the switch: they are ours, local, and
@@ -40,12 +41,14 @@ use std::time::Duration;
 
 use dioxus_native::prelude::*;
 
-use super::Heading;
+use super::updates::Switch;
+use super::{Heading, Row};
 use super::super::SignalBars;
 use crate::channel::use_channel;
 use crate::net::quality::{self, Blame, Link, Quality, Seen};
 use crate::net::{Feed, Metrics, Participant, PeerStats};
 use crate::rates::{self, Point, Second, kbps_words as rate};
+use crate::settings::Settings;
 
 /// How often the poller looks. The history moves once a second, so faster
 /// would only find the same minute again.
@@ -80,7 +83,39 @@ pub fn NetworkTab(
             }
             if open {
                 Charts { metrics }
+            }
+            ReportSwitch { local: local.clone() }
+            if open {
                 People { local, participants, me }
+            }
+        }
+    }
+}
+
+/// The connection report's switch, just above what it shows. Sets our own
+/// entry, which presence, the tiles and People read, and saves the setting.
+#[component]
+fn ReportSwitch(local: Arc<PeerStats>) -> Element {
+    let mut report = use_signal({
+        let local = local.clone();
+        move || local.connection_report()
+    });
+    rsx! {
+        div { class: "mt-6 flex flex-col",
+            Row {
+                title: "Connection report",
+                description: "Tells everyone in the call how your connection is doing and shows how theirs is, as bars on each video and under People below. Off, you neither tell nor see.",
+                first: true,
+                Switch {
+                    on: report(),
+                    onclick: move |_| {
+                        let next = !*report.peek();
+                        report.set(next);
+                        local.set_connection_report(next);
+                        tracing::info!("connection report {}", if next { "on" } else { "off" });
+                        Settings::update(move |settings| settings.connection_report = Some(next));
+                    },
+                }
             }
         }
     }

@@ -342,19 +342,19 @@ pub fn use_remote() -> Remote {
         // changes it from here on.
         let name = crate::args::Args::get().name.as_deref().or(saved.name.as_deref());
         local.set_name(name.and_then(crate::name::clean));
-        // Whether we report our connection and show others'; the Experimental
+        // Whether we report our connection and show others'; the Network
         // tab changes it from here on, and the call reads it as it goes.
         local.set_connection_report(saved.connection_report_on());
         // Whether we host the rooms we join: read by each join as it starts,
         // and by a join that started with it on for as long as it lasts.
         local.set_host_rooms(saved.hosts_rooms() || crate::args::Args::get().host_rooms);
-        // Whether we follow moves of the call; the Experimental tab changes it.
+        // Whether we follow moves of the call; the Topology tab changes it.
         local.set_move_calls(saved.moves_calls() || crate::args::Args::get().move_calls);
-        // Whether tiles show the way each video arrives; the Experimental tab
+        // Whether tiles show the way each video arrives; the Topology tab
         // changes it from here on.
         local.set_show_routes(saved.shows_routes() || crate::args::Args::get().show_routes);
         // Whether a join keeps a spare offer of our media; the flag wins
-        // either way for its run, and the Experimental tab changes it.
+        // either way for its run, and the Topology tab changes it.
         local.set_spare_route(crate::args::Args::get().spare_route.unwrap_or(saved.keeps_spare_route()));
         // The camera and microphone as launched. Our entry starts "on" for
         // both, and only a click changes it, so without this a camera started
