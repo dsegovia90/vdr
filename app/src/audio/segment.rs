@@ -48,7 +48,8 @@
 //!   after a change of route) gets its own cutter, as it gets its own
 //!   detector, so a bounce ends a segment by itself. The tap is a drop
 //!   guard: a peer leaving aborts that task, and the segment open then is
-//!   still sent.
+//!   still sent. It hears them only while they are in our room; a move by
+//!   either of us drops the open segment, unsent (see `transcribe::feed`).
 //! - **Our own microphone**: in `audio::control`'s `OwnVoice`, after echo
 //!   cancellation. Its `silence` (the input closed, which includes a mute)
 //!   calls [`Cutter::gap`]; a buffer of another shape ([`Cutter::fits`])

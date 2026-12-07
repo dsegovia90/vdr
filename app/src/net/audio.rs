@@ -33,7 +33,7 @@ use moq_audio::{capture, decode, encode, playback};
 use crate::audio::boost::{self, Boost};
 use crate::audio::catchup::{self, Catchup, Outcome};
 use crate::audio::{Controls, Speaking, Speech, Talking, loudness};
-use crate::transcribe::feed::Tap;
+use crate::transcribe::feed::{in_our_room, Tap};
 
 /// How far ahead newer audio has to be before a stalled group is abandoned.
 ///
@@ -465,10 +465,22 @@ async fn play(
         // Fed every frame, quiet or not, so the detector's sense of what came
         // before stays continuous.
         speaking.set(talking.hear(speech.hear(&samples)));
+        // Read once per frame, like the volume below and for it: whether they
+        // are in the room we are in *now*, so a move by either of us lands on
+        // the next frame with no event to lose.
+        let here = rooms
+            .as_ref()
+            .is_none_or(|rooms| in_our_room(stats.room().as_deref(), rooms.local.room().as_deref()));
         // Beside the dot and before every volume, subroom or boost below:
         // the transcript hears what they sent, however loud we play them.
+        // Only while they are in our room: what they say in another subroom
+        // was not said to us (see `transcribe::feed`).
         if let Some(transcript) = &mut transcript {
-            transcript.hear(&samples, rate, channels, std::time::SystemTime::now());
+            if here {
+                transcript.hear(&samples, rate, channels, std::time::SystemTime::now());
+            } else {
+                transcript.elsewhere();
+            }
         }
         let late = audio_late.observe(frame.timestamp.as_micros() as u64, super::metrics::wall_us());
         decoded += 1;
@@ -495,7 +507,7 @@ async fn play(
         // same way. Its part above 1 is a boost on the samples, below.
         let total = match &rooms {
             Some(rooms) => {
-                let place = if stats.room() != rooms.local.room() { rooms.controls.crosstalk_volume() } else { 1.0 };
+                let place = if here { 1.0 } else { rooms.controls.crosstalk_volume() };
                 boost::total(place, rooms.controls.peer_volume(&peer))
             }
             None => 1.0,

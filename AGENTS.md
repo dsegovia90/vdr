@@ -129,6 +129,9 @@ focus.
   (who and how long, never the text), and turning off logs the counts.
   Peers are transcribed only where their audio is decoded, which is only
   with an output device: an instance with `--no-audio` transcribes nobody.
+  And only while they are in the room we are in (the same subroom, or the
+  main room while we are there): someone in another subroom is not, and a
+  move drops the segment open at that moment, unsent.
 - **Rooms (`--relay`) need a relay running.** `just relay` builds and runs the
   stock `moq-relay` from a checkout of [moq-dev/moq](https://github.com/moq-dev/moq)
   (the recipe expects it at `~/projects/demos/moq`; adjust to yours). It
@@ -510,7 +513,7 @@ focus.
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
 | `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line; `--transcribe` |
-| `transcribe/feed.rs` | the taps: `Feed` (on or off as one atomic, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on, never waits, and is a drop guard |
+| `transcribe/feed.rs` | the taps: `Feed` (on or off as one atomic, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on and the person is in our room (`in_our_room`, pure), never waits, and is a drop guard |
 | `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
 | `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure) and what the tab draws, sent only when it changes |
 | `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line, appended and flushed per line; local time (`Stamp`), the file name and the line format the panel's copy shares (pure) |

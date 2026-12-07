@@ -24,6 +24,15 @@
 //! their audio, so nothing after its loop runs; the tap's `Drop` hands on
 //! the segment open at that moment, so the last thing they said before
 //! leaving is not lost.
+//!
+//! **Only the people in our room are transcribed** ([`in_our_room`]): the
+//! same subroom as ours, or the main room while we are in it. Someone in
+//! another subroom is heard, if at all, as crosstalk, and what they say there
+//! is not said to us. Their tap is told so on every buffer
+//! ([`Tap::elsewhere`]) and behaves as if transcription were off for them:
+//! the open segment is dropped unsent, because a move reaches us by presence,
+//! later than the audio, so the end of it may already be speech from the other
+//! room. Back in our room, the next buffer starts a fresh cutter.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -133,6 +142,16 @@ impl Feed {
     }
 }
 
+/// Whether a peer is transcribed now: only while in the room we are in.
+/// Each side is a subroom's name, or `None` for the main room.
+///
+/// A peer whose presence has not arrived yet has no room recorded, so counts
+/// as in the main room, as their volume does (`net::audio`'s `play` uses this
+/// for both).
+pub(crate) fn in_our_room(theirs: Option<&str>, ours: Option<&str>) -> bool {
+    theirs == ours
+}
+
 /// One person's tap: feeds their audio to a cutter while transcription is
 /// on, and sends what it cuts.
 pub(crate) struct Tap {
@@ -189,6 +208,12 @@ impl Tap {
         cutter
             .get_or_insert_with(|| Cutter::new(rate, channels.max(1)))
             .push(samples, at, &mut out);
+    }
+
+    /// They are not in our room: drops what was open, unsent, as turning
+    /// transcription off would, and holds nothing until they are back.
+    pub(crate) fn elsewhere(&mut self) {
+        self.live = None;
     }
 
     /// The audio stopped, or what comes next does not follow on: hands on
@@ -368,6 +393,47 @@ mod tests {
         let stereo: Vec<f32> = sentence().iter().flat_map(|&s| [s, s]).collect();
         tap.hear(&stereo[..1_920], 48_000, 2, at);
         assert!(rx.try_recv().is_ok(), "the mono segment, finished");
+    }
+
+    #[test]
+    fn only_our_own_room_is_transcribed() {
+        // Both in the main room.
+        assert!(in_our_room(None, None));
+        // Both in the same subroom.
+        assert!(in_our_room(Some("Kitchen"), Some("Kitchen")));
+        // We in a subroom, they in the main room.
+        assert!(!in_our_room(None, Some("Kitchen")));
+        // They in a subroom, we in the main room.
+        assert!(!in_our_room(Some("Kitchen"), None));
+        // Different subrooms.
+        assert!(!in_our_room(Some("Kitchen"), Some("Garden")));
+    }
+
+    #[test]
+    fn a_peer_whose_room_is_not_known_yet_counts_as_in_the_main_room() {
+        // No presence yet: their entry has no room, as for the main room.
+        let unknown = PeerStats::default().room();
+        assert!(in_our_room(unknown.as_deref(), None));
+        assert!(!in_our_room(unknown.as_deref(), Some("Kitchen")));
+    }
+
+    #[test]
+    fn moving_away_mid_sentence_sends_nothing_of_it_and_coming_back_resumes() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let (id, stats) = ada();
+        let mut tap = Tap::peer(shared, id, stats);
+        let signal = sentence();
+        // Half a sentence in our room, then they move.
+        let half = feed(&mut tap, &signal[..48_000 * 2], zero());
+        tap.elsewhere();
+        assert!(tap.live.is_none(), "no cutter while elsewhere");
+        assert!(rx.try_recv().is_err(), "the open segment was dropped, not sent");
+        // Back in our room a while later: a whole sentence is cut afresh.
+        feed(&mut tap, &signal, half + Duration::from_secs(5));
+        assert!(rx.try_recv().is_ok(), "transcribed again once back");
+        drop(tap);
+        assert!(rx.try_recv().is_err(), "and only what was said once back");
     }
 
     #[test]
