@@ -1371,6 +1371,7 @@ async fn run(
             audio::open_playback(&controls).await
         };
         let mut aec_report = None;
+        let mut microphone_hold = None;
         let published = if no_audio {
             Err("--no-audio".to_string())
         } else {
@@ -1384,6 +1385,12 @@ async fn run(
         };
         match published {
             Ok((publication, driver, canceller)) => {
+                // Our own voice is transcribed even with nobody listening.
+                microphone_hold = Some(Abort(tokio::spawn(audio::hold_microphone(
+                    broadcast.consume(),
+                    publication.track_name().to_string(),
+                    controls.transcript_feed().running(),
+                ))));
                 controls.attach(publication);
                 audio::drive(driver);
                 aec_report = canceller
@@ -2072,6 +2079,7 @@ async fn run(
         drop(metering);
         metrics.clear();
         drop(aec_report);
+        drop(microphone_hold);
         controls.detach();
         // Requests went to a room that is gone, and "muted by" was about it.
         // The mic button stays red if the mic is still off, which is honest

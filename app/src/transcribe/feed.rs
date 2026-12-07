@@ -81,6 +81,10 @@ pub struct Feed {
     missed_ms: AtomicU64,
     /// Our endpoint id once bound, for our own lines.
     me: Mutex<Option<String>>,
+    /// Whether a turn-on is current, for what must follow it without
+    /// polling: the call's hold on our own microphone (`net::audio`'s
+    /// `hold_microphone`).
+    running: tokio::sync::watch::Sender<bool>,
 }
 
 impl Feed {
@@ -97,6 +101,7 @@ impl Feed {
             *slot = Some((generation, sender));
         }
         self.generation.store(generation, Ordering::Release);
+        self.running.send_if_modified(|running| !std::mem::replace(running, true));
     }
 
     /// Turns the taps off: each drops its cutter at its next buffer.
@@ -105,6 +110,13 @@ impl Feed {
         if let Ok(mut slot) = self.sender.lock() {
             *slot = None;
         }
+        self.running.send_if_modified(|running| std::mem::replace(running, false));
+    }
+
+    /// Follows whether transcription is running: `true` from a turn-on to
+    /// the next off.
+    pub(crate) fn running(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.running.subscribe()
     }
 
     /// Segments lost on the way in since the last look, and their audio.
@@ -393,6 +405,21 @@ mod tests {
         let stereo: Vec<f32> = sentence().iter().flat_map(|&s| [s, s]).collect();
         tap.hear(&stereo[..1_920], 48_000, 2, at);
         assert!(rx.try_recv().is_ok(), "the mono segment, finished");
+    }
+
+    #[test]
+    fn running_follows_on_and_off() {
+        let shared = Feed::default();
+        let mut running = shared.running();
+        assert!(!*running.borrow_and_update());
+        let _rx = on(&shared, 1, 8);
+        assert!(running.has_changed().unwrap());
+        assert!(*running.borrow_and_update());
+        // A restart is on to on: nothing for a follower to do.
+        let _rx = on(&shared, 2, 8);
+        assert!(!running.has_changed().unwrap());
+        shared.close();
+        assert!(!*running.borrow_and_update());
     }
 
     #[test]

@@ -132,6 +132,11 @@ focus.
   And only while they are in the room we are in (the same subroom, or the
   main room while we are there): someone in another subroom is not, and a
   move drops the segment open at that moment, unsent.
+  Our own microphone is captured while transcription runs even with nobody
+  listening (`net/audio.rs`, `hold_microphone`: an in-process consumer of
+  our own audio track, which moq-audio counts as a listener; nothing more
+  goes on the wire). Alone, that is Opus encoded for nobody. Muted is still
+  closed.
 - **Rooms (`--relay`) need a relay running.** `just relay` builds and runs the
   stock `moq-relay` from a checkout of [moq-dev/moq](https://github.com/moq-dev/moq)
   (the recipe expects it at `~/projects/demos/moq`; adjust to yours). It

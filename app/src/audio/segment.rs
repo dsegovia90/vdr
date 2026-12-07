@@ -61,6 +61,9 @@
 //!   after that it allocates once per finished segment (its copy of the
 //!   samples). If that ever shows in capture timing, the tap can instead
 //!   hand the 16 kHz frames to another thread and run the cutter there.
+//!   Capture runs only while the track has a listener, so the call holds
+//!   one of its own while transcription runs (`net::audio`'s
+//!   `hold_microphone`): alone, we are still heard.
 
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
