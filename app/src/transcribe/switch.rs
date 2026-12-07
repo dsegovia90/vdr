@@ -46,6 +46,25 @@ pub fn want(on: bool, chosen: &'static Model, states: &States) -> Want {
     if on && ready { Want::Run(chosen) } else { Want::Off }
 }
 
+/// Whether the call screen offers a pause: while a model is loading or
+/// loaded, which is while the switch is on with its model ready (or
+/// `--transcribe` started one), and while paused.
+pub fn pausable(status: &Status) -> bool {
+    matches!(status, Status::Loading | Status::On | Status::Behind | Status::Paused)
+}
+
+/// What listeners are told, from the worker's own status and the pause.
+pub fn under_pause(status: &Status, paused: bool) -> Status {
+    if paused && pausable(status) { Status::Paused } else { status.clone() }
+}
+
+/// Whether a pause outlives the worker reaching `status`: not once nothing
+/// runs. So the switch turned off (or a failure) clears it, and the next
+/// turn-on starts unpaused.
+pub fn stays_paused(paused: bool, status: &Status) -> bool {
+    paused && pausable(status)
+}
+
 /// What to do about `want`, given what was last started (`None` once
 /// stopped, or never started).
 #[derive(Debug, PartialEq, Eq)]
@@ -220,6 +239,12 @@ impl Transcription {
         self.publish(&mut inner);
     }
 
+    /// Pauses or resumes transcription, from the call screen. Not saved:
+    /// it lasts until toggled, or until transcription stops.
+    pub fn set_paused(&self, paused: bool) {
+        self.transcriber.set_paused(paused);
+    }
+
     /// Downloads a model; only ever from a click.
     pub fn fetch(&self, model: &'static Model) {
         self.models.fetch(model.id);
@@ -304,6 +329,31 @@ mod tests {
         // What the flag started gives way to the switch either way.
         assert_eq!(act(Some(FLAG), Want::Run(first)), Act::Start(first));
         assert_eq!(act(Some(FLAG), Want::Off), Act::Stop);
+    }
+
+    #[test]
+    fn paused_under_a_running_model_feeds_nothing_and_is_not_transcribing() {
+        use crate::transcribe::worker::listening;
+        for running in [Status::Loading, Status::On, Status::Behind] {
+            assert_eq!(under_pause(&running, true), Status::Paused);
+            assert!(!listening(&under_pause(&running, true)), "paused is not transcribing");
+            // Unpaused, it runs again as it was.
+            assert_eq!(under_pause(&running, false), running);
+            assert!(listening(&under_pause(&running, false)));
+            assert!(pausable(&running));
+            assert!(stays_paused(true, &running));
+        }
+        assert!(pausable(&Status::Paused));
+    }
+
+    #[test]
+    fn nothing_running_hides_the_pause_and_clears_it() {
+        for stopped in [Status::Off, Status::Failed("no model".into())] {
+            assert!(!pausable(&stopped), "no control shown");
+            assert!(!stays_paused(true, &stopped), "the pause is cleared");
+            assert_eq!(under_pause(&stopped, true), stopped);
+        }
+        assert!(!stays_paused(false, &Status::On));
     }
 
     #[test]

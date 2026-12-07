@@ -30,10 +30,11 @@ use dioxus_native::prelude::*;
 use futures_channel::mpsc::UnboundedSender;
 
 use super::connect::copy_to_clipboard;
-use super::{Button, CloseIcon, Size};
+use super::{Button, CloseIcon, Size, Tone};
 use crate::channel::use_channel;
 use crate::net::RemoteStatus;
 use crate::transcribe::file::Transcripts;
+use crate::transcribe::switch::{Transcription, pausable};
 use crate::transcribe::worker::{Event, Status, Transcriber};
 use crate::transcript::{Lines, Selection, at_bottom, clock, copy_text, speaker, status_text};
 
@@ -265,6 +266,7 @@ fn lines_word(count: usize) -> String {
 pub fn TranscriptPanel() -> Element {
     let file = use_context::<Arc<Transcripts>>().path();
     let transcript = use_context::<Transcript>();
+    let transcription = use_context::<Arc<Transcription>>();
     let Transcript { lines, status, dropped, mut selection, mut following, settled, mut pane, .. } = transcript;
     let mut copied = use_signal(|| None::<usize>);
 
@@ -291,9 +293,14 @@ pub fn TranscriptPanel() -> Element {
     let heading = status_text(&status_now, dropped());
     let heading_class = match status_now {
         Status::Failed(_) => "min-w-0 flex-1 truncate text-xs text-red-400",
-        Status::Behind => "min-w-0 flex-1 truncate text-xs text-amber-400",
+        Status::Behind | Status::Paused => "min-w-0 flex-1 truncate text-xs text-amber-400",
         _ => "min-w-0 flex-1 truncate text-xs text-neutral-400",
     };
+    // The pause, under the Experimental tab's switch: offered only while a
+    // model runs, so the switch stays the master. The label says what a
+    // click does, and the heading beside it what is happening.
+    let paused = status_now == Status::Paused;
+    let can_pause = pausable(&status_now);
     let listening = matches!(status_now, Status::On | Status::Behind);
     let marked = range.map(|(first, last)| last - first + 1);
     let hint = match (copied(), marked) {
@@ -330,6 +337,14 @@ pub fn TranscriptPanel() -> Element {
             div { class: "flex shrink-0 flex-row items-center gap-2 border-b border-neutral-800 px-3 py-2",
                 span { class: "shrink-0 text-sm font-medium text-neutral-100", "Transcript" }
                 span { class: heading_class, "{heading}" }
+                if can_pause {
+                    Button {
+                        size: Size::Small,
+                        tone: if paused { Tone::Primary } else { Tone::Secondary },
+                        onclick: move |_| transcription.set_paused(!paused),
+                        if paused { "Resume" } else { "Pause" }
+                    }
+                }
                 button {
                     class: "flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white hover:bg-neutral-800",
                     onclick: move |_| transcript.toggle(),

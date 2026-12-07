@@ -186,6 +186,7 @@ pub fn status_text(status: &Status, dropped: u64) -> String {
         Status::On if dropped == 0 => "Listening".to_string(),
         Status::On => format!("Listening \u{b7} {dropped} dropped while behind"),
         Status::Behind => format!("Behind \u{b7} {dropped} dropped so far"),
+        Status::Paused => "Paused".to_string(),
         Status::Failed(reason) => format!("Failed: {reason}"),
     }
 }
@@ -369,6 +370,7 @@ mod tests {
         assert_eq!(status_text(&Status::Behind, 3), "Behind \u{b7} 3 dropped so far");
         assert_eq!(status_text(&Status::On, 3), "Listening \u{b7} 3 dropped while behind");
         assert_eq!(status_text(&Status::Failed("no model".to_string()), 0), "Failed: no model");
+        assert_eq!(status_text(&Status::Paused, 3), "Paused");
     }
 
     #[test]

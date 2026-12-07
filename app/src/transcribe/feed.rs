@@ -7,6 +7,12 @@
 //! moment it sees off it drops what it had, unsent, because something said
 //! after the switch went off must not reach the transcript.
 //!
+//! **A pause is off to the taps** ([`Feed::set_paused`]), with the
+//! transcriber's channel kept, so its model stays loaded. Every turn-on and
+//! every resume is a generation of the feed's own, so a tap that did not see
+//! a pause (no buffer came during it) still starts afresh after it, never
+//! stitching what was said before the pause to what is said after.
+//!
 //! **A tap never waits.** Our own microphone's tap runs on the capture
 //! driver's thread, where the next buffer waits for it, so a segment goes to
 //! the transcriber with `try_send` on a bounded channel: if the worker is so
@@ -71,10 +77,11 @@ impl std::fmt::Debug for Piece {
 /// segments go. One per process, held by the audio controls.
 #[derive(Default)]
 pub struct Feed {
-    /// The current turn-on, or zero while off.
+    /// What the taps follow: the current generation, or zero while off or
+    /// paused. Written only under `slot`'s lock.
     generation: AtomicU64,
-    /// Where this turn-on's segments go.
-    sender: Mutex<Option<(u64, SyncSender<Piece>)>>,
+    /// Where segments go, and whether we are paused.
+    slot: Mutex<Slot>,
     /// Segments a tap could not send because the channel was full, and
     /// their audio in milliseconds, since the transcriber last looked.
     missed: AtomicU64,
@@ -87,34 +94,66 @@ pub struct Feed {
     running: tokio::sync::watch::Sender<bool>,
 }
 
+/// The feed's state behind its lock.
+#[derive(Default)]
+struct Slot {
+    /// Bumped at every turn-on and every pause or resume.
+    generation: u64,
+    /// The transcriber's channel, while it is on.
+    sender: Option<SyncSender<Piece>>,
+    paused: bool,
+}
+
+impl Slot {
+    /// Whether the taps are fed: on, and not paused.
+    fn live(&self) -> bool {
+        self.sender.is_some() && !self.paused
+    }
+}
+
 impl Feed {
-    /// The current turn-on, or zero while off.
+    /// The current generation, or zero while off or paused.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Starts turn-on `generation` (never zero), whose segments go to
-    /// `sender`.
+    /// Starts a turn-on whose segments go to `sender`. `generation` is the
+    /// transcriber's, never zero; the taps follow one of the feed's own.
     pub(crate) fn open(&self, generation: u64, sender: SyncSender<Piece>) {
         debug_assert_ne!(generation, 0);
-        if let Ok(mut slot) = self.sender.lock() {
-            *slot = Some((generation, sender));
-        }
-        self.generation.store(generation, Ordering::Release);
-        self.running.send_if_modified(|running| !std::mem::replace(running, true));
+        let Ok(mut slot) = self.slot.lock() else { return };
+        slot.sender = Some(sender);
+        slot.generation += 1;
+        self.follow(&slot);
     }
 
     /// Turns the taps off: each drops its cutter at its next buffer.
     pub(crate) fn close(&self) {
-        self.generation.store(0, Ordering::Release);
-        if let Ok(mut slot) = self.sender.lock() {
-            *slot = None;
+        let Ok(mut slot) = self.slot.lock() else { return };
+        slot.sender = None;
+        self.follow(&slot);
+    }
+
+    /// Pauses or resumes the taps. Paused is off to them: each drops its
+    /// cutter, unsent, at its next buffer. The transcriber's channel stays.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let Ok(mut slot) = self.slot.lock() else { return };
+        if slot.paused != paused {
+            slot.paused = paused;
+            slot.generation += 1;
+            self.follow(&slot);
         }
-        self.running.send_if_modified(|running| std::mem::replace(running, false));
+    }
+
+    /// Makes what the taps and `running` see match `slot`.
+    fn follow(&self, slot: &Slot) {
+        let live = slot.live();
+        self.generation.store(if live { slot.generation } else { 0 }, Ordering::Release);
+        self.running.send_if_modified(|running| std::mem::replace(running, live) != live);
     }
 
     /// Follows whether transcription is running: `true` from a turn-on to
-    /// the next off.
+    /// the next off or pause.
     pub(crate) fn running(&self) -> tokio::sync::watch::Receiver<bool> {
         self.running.subscribe()
     }
@@ -139,13 +178,13 @@ impl Feed {
         self.me.lock().ok().and_then(|me| me.clone())
     }
 
-    /// This turn-on's sender, if the lock is free and it is still current.
+    /// This generation's sender, if the lock is free and it is still current.
     pub(super) fn sender(&self, generation: u64) -> Option<SyncSender<Piece>> {
-        let slot = self.sender.try_lock().ok()?;
-        match &*slot {
-            Some((current, sender)) if *current == generation => Some(sender.clone()),
-            _ => None,
+        let slot = self.slot.try_lock().ok()?;
+        if slot.generation != generation || !slot.live() {
+            return None;
         }
+        slot.sender.clone()
     }
 
     fn count_missed(&self, length: Duration) {
@@ -420,6 +459,52 @@ mod tests {
         assert!(!running.has_changed().unwrap());
         shared.close();
         assert!(!*running.borrow_and_update());
+    }
+
+    #[test]
+    fn paused_holds_nothing_and_a_resume_starts_afresh() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let mut running = shared.running();
+        assert!(*running.borrow_and_update());
+        let (id, stats) = ada();
+        let mut tap = Tap::peer(shared.clone(), id, stats);
+        let signal = sentence();
+        let half = feed(&mut tap, &signal[..48_000 * 2], zero());
+        shared.set_paused(true);
+        assert_eq!(shared.generation(), 0, "paused is off to the taps");
+        assert!(!*running.borrow_and_update(), "and lets the microphone go");
+        let later = feed(&mut tap, &signal[48_000 * 2..], half);
+        assert!(tap.live.is_none(), "no cutter while paused");
+        assert!(rx.try_recv().is_err(), "the half sentence was dropped, not sent");
+        // Paused again changes nothing; a turn-on while paused stays paused.
+        shared.set_paused(true);
+        let rx = on(&shared, 2, 8);
+        assert_eq!(shared.generation(), 0);
+        shared.set_paused(false);
+        assert!(*running.borrow_and_update());
+        feed(&mut tap, &signal, later + Duration::from_secs(5));
+        assert!(rx.try_recv().is_ok(), "transcribed again once resumed");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_tap_that_missed_the_pause_still_starts_afresh() {
+        let shared = Arc::new(Feed::default());
+        let rx = on(&shared, 1, 8);
+        let mut tap = Tap::me(shared.clone());
+        let signal = sentence();
+        let half = feed(&mut tap, &signal[..48_000 * 2], zero());
+        // Paused and resumed between two buffers.
+        shared.set_paused(true);
+        shared.set_paused(false);
+        feed(&mut tap, &signal[48_000 * 2..], half);
+        drop(tap);
+        // Only what came after the resume: the tail of the vowel, if
+        // anything, never the first half joined to it.
+        while let Ok(piece) = rx.try_recv() {
+            assert!(piece.segment.started >= half, "a segment from before the pause got out");
+        }
     }
 
     #[test]
