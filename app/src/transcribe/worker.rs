@@ -13,6 +13,11 @@
 //! worker is still finishing waits for it on the new worker's thread, so two
 //! models are never loaded at once and nobody's thread waits.
 //!
+//! **A pause keeps the model** ([`Transcriber::set_paused`]): the taps are
+//! fed nothing and the status says `Paused`, so a resume is immediate. It is
+//! cleared whenever nothing runs, so the switch turned off and on again
+//! starts unpaused.
+//!
 //! **Each turn-on is a generation.** What an older one transcribes after a
 //! stop or a restart is discarded, and every status and line is sent only
 //! while its generation is the current one, checked under the same lock the
@@ -90,6 +95,9 @@ pub enum Status {
     On,
     /// On, but dropping the oldest waiting speech, until it catches up.
     Behind,
+    /// On with the model loaded, fed nothing until resumed. Never the
+    /// worker's own: what a pause makes of `Loading`, `On` or `Behind`.
+    Paused,
     /// Turned on and could not start, with why, fit to show.
     Failed(String),
 }
@@ -145,6 +153,19 @@ pub struct Counts {
     pub dropped: u64,
 }
 
+/// The generation and the status, under one lock.
+#[derive(Debug)]
+struct State {
+    /// The current generation, zero while off.
+    generation: u64,
+    /// The worker's own status.
+    status: Status,
+    /// Paused from the call screen; cleared whenever nothing runs.
+    paused: bool,
+    /// What listeners were last told: `status` under the pause.
+    shown: Status,
+}
+
 /// The handle: turns transcription on and off, and tells whoever listens.
 /// One per process; `Send + Sync`.
 pub struct Transcriber {
@@ -160,7 +181,7 @@ struct Shared {
     local: Arc<PeerStats>,
     /// The current generation (zero while off) and the status. One lock,
     /// so a check of the generation and what is sent on it are one step.
-    state: Mutex<(u64, Status)>,
+    state: Mutex<State>,
     listeners: Mutex<Vec<UnboundedSender<Event>>>,
     counts: Mutex<Counts>,
     /// Bumped once per worker that ends, for tests to wait on.
@@ -175,7 +196,7 @@ impl Transcriber {
             shared: Arc::new(Shared {
                 feed,
                 local,
-                state: Mutex::new((0, Status::Off)),
+                state: Mutex::new(State { generation: 0, status: Status::Off, paused: false, shown: Status::Off }),
                 listeners: Mutex::new(Vec::new()),
                 counts: Mutex::new(Counts::default()),
                 ended: AtomicU64::new(0),
@@ -260,8 +281,22 @@ impl Transcriber {
         self.shared.switch(0, Status::Failed(reason));
     }
 
+    /// Pauses or resumes: paused, the model stays loaded and nothing is fed
+    /// to it (`Feed::set_paused`), and the status says `Paused`. Only while
+    /// something runs; a stop clears it.
+    pub fn set_paused(&self, paused: bool) {
+        let Ok(mut state) = self.shared.state.lock() else { return };
+        if state.paused == paused || (paused && !super::switch::pausable(&state.status)) {
+            return;
+        }
+        tracing::info!("[transcribe] {}", if paused { "paused" } else { "resumed" });
+        state.paused = paused;
+        self.shared.show(&mut state);
+    }
+
+    /// What listeners are told: the worker's status under the pause.
     pub fn status(&self) -> Status {
-        self.shared.state.lock().map(|state| state.1.clone()).unwrap_or(Status::Off)
+        self.shared.state.lock().map(|state| state.shown.clone()).unwrap_or(Status::Off)
     }
 
     /// What the current (or last) turn-on has done.
@@ -273,7 +308,7 @@ impl Transcriber {
     /// until it is closed. Lines said before it listened are not sent.
     pub fn listen(&self, listener: UnboundedSender<Event>) {
         let Ok(state) = self.shared.state.lock() else { return };
-        if listener.unbounded_send(Event::Status(state.1.clone())).is_err() {
+        if listener.unbounded_send(Event::Status(state.shown.clone())).is_err() {
             return;
         }
         if let Ok(mut listeners) = self.shared.listeners.lock() {
@@ -307,27 +342,38 @@ impl Shared {
     /// off; the worker opens them again once its model is loading.
     fn switch(&self, generation: u64, status: Status) {
         let Ok(mut state) = self.state.lock() else { return };
-        state.0 = generation;
+        state.generation = generation;
         self.feed.close();
         self.set(&mut state, status);
     }
 
     /// Runs `then` with the state held if `generation` is still current.
-    fn current<R>(&self, generation: u64, then: impl FnOnce(&mut (u64, Status)) -> R) -> Option<R> {
+    fn current<R>(&self, generation: u64, then: impl FnOnce(&mut State) -> R) -> Option<R> {
         let mut state = self.state.lock().ok()?;
-        (state.0 == generation).then(|| then(&mut state))
+        (state.generation == generation).then(|| then(&mut state))
     }
 
-    /// Sets the status, telling listeners only of a change.
+    /// Sets the worker's status, telling listeners only of a change.
+    fn set(&self, state: &mut State, status: Status) {
+        state.status = status;
+        self.show(state);
+    }
+
+    /// Applies the pause to the taps and to what is shown, and tells
+    /// listeners of a change.
     ///
     /// Our own entry says whether we transcribe, for presence and our tile:
     /// from the moment we start loading, since what is said meanwhile waits
-    /// to be transcribed, and not after a failure, which transcribes nothing.
-    fn set(&self, state: &mut (u64, Status), status: Status) {
-        self.local.set_transcribing(listening(&status));
-        if state.1 != status {
-            state.1 = status.clone();
-            self.emit(Event::Status(status));
+    /// to be transcribed; not after a failure, which transcribes nothing;
+    /// and not while paused, which feeds nothing.
+    fn show(&self, state: &mut State) {
+        state.paused = super::switch::stays_paused(state.paused, &state.status);
+        self.feed.set_paused(state.paused);
+        let shown = super::switch::under_pause(&state.status, state.paused);
+        self.local.set_transcribing(listening(&shown));
+        if state.shown != shown {
+            state.shown = shown.clone();
+            self.emit(Event::Status(shown));
         }
     }
 
@@ -346,7 +392,7 @@ impl Shared {
 }
 
 /// Whether `status` means what is said is being, or about to be, written
-/// down: what the room is told.
+/// down: what the room is told, and our tile shows. Not while paused.
 pub fn listening(status: &Status) -> bool {
     matches!(status, Status::Loading | Status::On | Status::Behind)
 }
@@ -365,7 +411,7 @@ fn work(shared: &Shared, generation: u64, load: Loader) {
             tracing::warn!("[transcribe] could not start: {reason}");
             shared.current(generation, |state| {
                 shared.feed.close();
-                state.0 = 0;
+                state.generation = 0;
                 shared.set(state, Status::Failed(reason));
             });
             return;
@@ -613,6 +659,45 @@ mod tests {
         assert_eq!((first.started, first.length), (at(1.0), Duration::from_secs(2)));
         assert_eq!(rig.transcriber.counts().lines, 1);
         assert_eq!(rig.transcriber.status(), Status::On);
+    }
+
+    /// A pause keeps the model, feeds it nothing, and tells the room and
+    /// our tile we are not transcribing; a resume is on again at once. A
+    /// stop clears it, so the next turn-on starts unpaused.
+    #[test]
+    fn a_pause_keeps_the_model_and_says_we_are_not_transcribing() {
+        let mut rig = rig();
+        let (load, dropped) = fake(&["Back again."]);
+        // Nothing runs: nothing to pause.
+        rig.transcriber.set_paused(true);
+        assert_eq!(rig.transcriber.status(), Status::Off);
+        rig.transcriber.start_with(load);
+        until("on", || rig.transcriber.status() == Status::On);
+        assert!(rig.local.transcribing());
+        rig.transcriber.set_paused(true);
+        assert_eq!(rig.transcriber.status(), Status::Paused);
+        assert_eq!(rig.feed.generation(), 0, "nothing is fed");
+        assert!(!rig.local.transcribing(), "the room and our tile are told");
+        std::thread::sleep(LOOK * 2);
+        assert!(!dropped.load(Ordering::SeqCst), "the model stays loaded");
+        rig.transcriber.set_paused(false);
+        assert_eq!(rig.transcriber.status(), Status::On);
+        assert!(rig.local.transcribing());
+        say(&rig.feed, piece(ada(), 0, 1.0, 1.0));
+        let events = settled(&mut rig.events);
+        let statuses: Vec<&Event> = events.iter().filter(|event| matches!(event, Event::Status(_))).collect();
+        assert_eq!(
+            statuses,
+            [&Event::Status(Status::Off), &Event::Status(Status::Loading), &Event::Status(Status::On), &Event::Status(Status::Paused), &Event::Status(Status::On)]
+        );
+        assert!(events.iter().any(|event| matches!(event, Event::Line(line) if line.text == "Back again.")));
+        rig.transcriber.set_paused(true);
+        rig.transcriber.stop();
+        assert_eq!(rig.transcriber.status(), Status::Off);
+        let (load, _) = fake(&[]);
+        rig.transcriber.start_with(load);
+        until("on again", || rig.transcriber.status() == Status::On);
+        assert_ne!(rig.feed.generation(), 0, "a stop cleared the pause");
     }
 
     /// Ours carry our id and our name as they are when the worker takes

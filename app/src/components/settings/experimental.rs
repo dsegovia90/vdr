@@ -185,6 +185,7 @@ fn status_line(view: &View) -> Option<StatusLine> {
             Status::Loading => line(format!("Loading {name}.")),
             Status::On => line("On.".to_string()),
             Status::Behind => line("On, but this computer is falling behind: some speech is being skipped.".to_string()),
+            Status::Paused => line("On, paused from the transcript panel.".to_string()),
             Status::Failed(reason) => StatusLine {
                 text: "Transcription could not start.".to_string(),
                 problem: Some(crate::update::capitalised(reason)),

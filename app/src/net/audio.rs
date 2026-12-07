@@ -33,7 +33,7 @@ use moq_audio::{capture, decode, encode, playback};
 use crate::audio::boost::{self, Boost};
 use crate::audio::catchup::{self, Catchup, Outcome};
 use crate::audio::{Controls, Speaking, Speech, Talking, loudness};
-use crate::transcribe::feed::Tap;
+use crate::transcribe::feed::{in_our_room, Tap};
 
 /// How far ahead newer audio has to be before a stalled group is abandoned.
 ///
@@ -100,7 +100,8 @@ pub(super) async fn open_playback(controls: &Controls) -> Option<playback::Engin
 /// and capture is on demand: the microphone opens only once a subscriber is
 /// listening, and is released when the last one leaves. A peer therefore sees
 /// audio appear in the catalog some time after video, which is what
-/// [`subscribe`] is built to wait for.
+/// [`subscribe`] is built to wait for. While transcription runs we listen to
+/// ourselves ([`hold_microphone`]), so the microphone stays open alone.
 ///
 /// Returns the driver alongside the control handle. See [`drive`] for why it
 /// cannot simply be spawned.
@@ -240,6 +241,51 @@ pub(super) fn drive(driver: encode::Driver<super::fresh::Ext>) {
         });
     if let Err(error) = spawned {
         tracing::warn!("[audio] could not spawn the microphone thread: {error}");
+    }
+}
+
+/// Keeps our microphone captured while transcription runs, whether or not
+/// anyone is listening to it.
+///
+/// **Why it is needed.** Capture is on demand: moq-audio opens the
+/// microphone only while the track has a consumer and releases it when the
+/// last one goes (`no listeners: released audio capture`). Our transcript
+/// tap sits on what the encoder is given, so alone in a room nothing we said
+/// was transcribed. This holds one in-process consumer of our own audio
+/// track while transcription is running (`Feed::running`), which is demand
+/// to the library exactly as a remote subscriber is, and drops it when
+/// transcription stops, so with transcription off the microphone is
+/// released as before.
+///
+/// **Nothing goes on the wire because of it.** The consumer is local and
+/// never subscribes: moq-net counts a track as used while any consumer
+/// handle exists (read in moq-net 0.3.24 and kio 0.6.4, not measured on
+/// the wire). Alone, the cost is capturing and encoding Opus for nobody,
+/// and our audio's bandwidth reservation counting against a budget no
+/// video is using. Muted is still closed: a stopped publication idles
+/// whatever the demand.
+pub(super) async fn hold_microphone(
+    broadcast: moq_net::broadcast::Consumer,
+    track: String,
+    mut running: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut held: Option<moq_net::track::Consumer> = None;
+    loop {
+        let on = *running.borrow_and_update();
+        if on && held.is_none() {
+            match broadcast.track(&track) {
+                Ok(consumer) => {
+                    tracing::debug!("[audio] holding the microphone for transcription");
+                    held = Some(consumer);
+                }
+                Err(error) => tracing::debug!("[audio] could not hold the microphone for transcription: {error:#}"),
+            }
+        } else if !on && held.take().is_some() {
+            tracing::debug!("[audio] no longer holding the microphone for transcription");
+        }
+        if running.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -465,10 +511,22 @@ async fn play(
         // Fed every frame, quiet or not, so the detector's sense of what came
         // before stays continuous.
         speaking.set(talking.hear(speech.hear(&samples)));
+        // Read once per frame, like the volume below and for it: whether they
+        // are in the room we are in *now*, so a move by either of us lands on
+        // the next frame with no event to lose.
+        let here = rooms
+            .as_ref()
+            .is_none_or(|rooms| in_our_room(stats.room().as_deref(), rooms.local.room().as_deref()));
         // Beside the dot and before every volume, subroom or boost below:
         // the transcript hears what they sent, however loud we play them.
+        // Only while they are in our room: what they say in another subroom
+        // was not said to us (see `transcribe::feed`).
         if let Some(transcript) = &mut transcript {
-            transcript.hear(&samples, rate, channels, std::time::SystemTime::now());
+            if here {
+                transcript.hear(&samples, rate, channels, std::time::SystemTime::now());
+            } else {
+                transcript.elsewhere();
+            }
         }
         let late = audio_late.observe(frame.timestamp.as_micros() as u64, super::metrics::wall_us());
         decoded += 1;
@@ -495,7 +553,7 @@ async fn play(
         // same way. Its part above 1 is a boost on the samples, below.
         let total = match &rooms {
             Some(rooms) => {
-                let place = if stats.room() != rooms.local.room() { rooms.controls.crosstalk_volume() } else { 1.0 };
+                let place = if here { 1.0 } else { rooms.controls.crosstalk_volume() };
                 boost::total(place, rooms.controls.peer_volume(&peer))
             }
             None => 1.0,
@@ -734,5 +792,44 @@ fn describe(source: &capture::Source) -> String {
         capture::Source::Microphone(Some(id)) => id.clone(),
         capture::Source::System => "system audio".to_string(),
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Waits until the track's demand is `want`, or fails.
+    async fn settles(track: &moq_net::track::Producer, want: bool) {
+        let what = if want { "used" } else { "unused" };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            if want { track.used().await } else { track.unused().await }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the track never became {what}"))
+        .unwrap_or_else(|error| panic!("the track ended: {error}"));
+    }
+
+    /// The hold is demand while transcription runs and none otherwise, on a
+    /// track reserved before it is served, as moq-audio's is.
+    #[tokio::test]
+    async fn the_microphone_is_held_only_while_transcription_runs() {
+        let origin = moq_tokio::origin::spawn();
+        let broadcast = origin.create_broadcast("held").unwrap();
+        let reserved = broadcast.reserve_track("audio").unwrap();
+        let (running, follow) = tokio::sync::watch::channel(true);
+        let holding = tokio::spawn(hold_microphone(broadcast.consume(), "audio".to_string(), follow));
+        // Held before the track is served, as before the microphone's first
+        // probe.
+        tokio::task::yield_now().await;
+        let track = reserved.accept(None);
+        settles(&track, true).await;
+        running.send_replace(false);
+        settles(&track, false).await;
+        running.send_replace(true);
+        settles(&track, true).await;
+        holding.abort();
+        let _ = holding.await;
+        settles(&track, false).await;
     }
 }

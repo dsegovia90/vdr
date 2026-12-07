@@ -129,6 +129,20 @@ focus.
   (who and how long, never the text), and turning off logs the counts.
   Peers are transcribed only where their audio is decoded, which is only
   with an output device: an instance with `--no-audio` transcribes nobody.
+  And only while they are in the room we are in (the same subroom, or the
+  main room while we are there): someone in another subroom is not, and a
+  move drops the segment open at that moment, unsent.
+  Our own microphone is captured while transcription runs even with nobody
+  listening (`net/audio.rs`, `hold_microphone`: an in-process consumer of
+  our own audio track, which moq-audio counts as a listener; nothing more
+  goes on the wire). Alone, that is Opus encoded for nobody. Muted is still
+  closed.
+  The transcript panel's header has **Pause / Resume** while a model is
+  loading or loaded: paused keeps the model, feeds it nothing (every tap
+  drops its open segment, the microphone hold lets go) and is not saved.
+  Our `transcribing` in presence, and the mark on our tile, mean "running
+  now", so a pause turns both off and a resume back on; nothing new is said
+  for a pause. Turning the switch off clears it.
 - **Rooms (`--relay`) need a relay running.** `just relay` builds and runs the
   stock `moq-relay` from a checkout of [moq-dev/moq](https://github.com/moq-dev/moq)
   (the recipe expects it at `~/projects/demos/moq`; adjust to yours). It
@@ -510,13 +524,13 @@ focus.
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
 | `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line; `--transcribe` |
-| `transcribe/feed.rs` | the taps: `Feed` (on or off as one atomic, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on, never waits, and is a drop guard |
+| `transcribe/feed.rs` | the taps: `Feed` (on, off or paused as one atomic, a generation of its own per turn-on and per pause or resume, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on and the person is in our room (`in_our_room`, pure), never waits, and is a drop guard |
 | `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
-| `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure) and what the tab draws, sent only when it changes |
+| `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure), the call screen's pause (`pausable`, `under_pause`, `stays_paused`, pure; held by the transcriber, never saved) and what the tab draws, sent only when it changes |
 | `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line, appended and flushed per line; local time (`Stamp`), the file name and the line format the panel's copy shares (pure) |
 | `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
 | `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
-| `transcript.rs` | the transcript panel's lines (by when said, capped), the marked range, the copy text, whether the pane is at its bottom (pure); the panel and its bar button are `components/transcript.rs` |
+| `transcript.rs` | the transcript panel's lines (by when said, capped), the marked range, the copy text, whether the pane is at its bottom (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
 | `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
