@@ -45,6 +45,8 @@ pub enum Action {
     ToggleMic,
     ToggleCamera,
     ShareScreen,
+    /// Only the people in our room, edge to edge, and back.
+    CompactView,
     Leave,
     MainRoom,
     NewSubroom,
@@ -62,10 +64,11 @@ impl Action {
     /// Every action, in the order the settings list them. A lookup that finds
     /// two actions on one chord (only possible in a hand-edited file) takes
     /// the first.
-    pub const ALL: [Action; 10] = [
+    pub const ALL: [Action; 11] = [
         Action::ToggleMic,
         Action::ToggleCamera,
         Action::ShareScreen,
+        Action::CompactView,
         Action::Leave,
         Action::MainRoom,
         Action::NewSubroom,
@@ -82,6 +85,7 @@ impl Action {
             Action::ToggleMic => "toggle_mic",
             Action::ToggleCamera => "toggle_camera",
             Action::ShareScreen => "share_screen",
+            Action::CompactView => "compact_view",
             Action::Leave => "leave",
             Action::MainRoom => "main_room",
             Action::NewSubroom => "new_subroom",
@@ -101,6 +105,7 @@ impl Action {
             Action::ToggleMic => "Toggle microphone",
             Action::ToggleCamera => "Toggle camera",
             Action::ShareScreen => "Share screen",
+            Action::CompactView => "Compact view",
             Action::Leave => "Leave call",
             Action::MainRoom => "Go to the main room",
             Action::NewSubroom => "New subroom, alone",
@@ -116,6 +121,7 @@ impl Action {
             Action::ToggleMic => "Mute or unmute, as the microphone button does",
             Action::ToggleCamera => "Turn the camera off or on",
             Action::ShareScreen => "Stop sharing, or open the list of screens to share",
+            Action::CompactView => "Show only the people in your room, edge to edge; again to go back",
             Action::Leave => "Leave the call, or cancel one still connecting",
             Action::MainRoom => "Leave your subroom for the main room",
             Action::NewSubroom => "Go to a new subroom with nobody else in it",
@@ -151,6 +157,7 @@ impl Action {
             Action::ToggleMic => Chord::plain(Key::Char('m')),
             Action::ToggleCamera => Chord::plain(Key::Char('v')),
             Action::ShareScreen => Chord::plain(Key::Char('s')),
+            Action::CompactView => Chord::plain(Key::Char('c')),
             Action::Leave => Chord::new(action.with(Mods::SHIFT), Key::Char('l')),
             Action::MainRoom => Chord::new(action, Key::Char('0')),
             Action::NewSubroom => Chord::new(action, Key::Char('n')),
@@ -862,6 +869,13 @@ mod tests {
     }
 
     #[test]
+    fn compact_view_is_plain_c_and_stored_as_compact_view() {
+        assert_eq!(Action::CompactView.id(), "compact_view");
+        assert_eq!(Keymap::default().lookup(chord("c")), Some(Action::CompactView));
+        assert_eq!(Action::CompactView.section(), Section::InACall);
+    }
+
+    #[test]
     fn ids_round_trip() {
         for action in Action::ALL {
             assert_eq!(Action::from_id(action.id()), Some(action));
@@ -1058,11 +1072,11 @@ mod tests {
         ]
         .into();
         let mut keymap = Keymap::from_overrides(&saved);
-        keymap.set(Action::ToggleCamera, chord("c")).unwrap();
+        keymap.set(Action::ToggleCamera, chord("x")).unwrap();
         let back = keymap.overrides();
         assert_eq!(back.get("teleport").map(String::as_str), Some("t"));
         assert_eq!(back.get("toggle_mic").map(String::as_str), Some("k"));
-        assert_eq!(back.get("toggle_camera").map(String::as_str), Some("c"));
+        assert_eq!(back.get("toggle_camera").map(String::as_str), Some("x"));
         keymap.reset_all();
         assert_eq!(keymap.overrides().get("teleport").map(String::as_str), Some("t"));
         assert_eq!(keymap.lookup(chord("t")), None, "kept, never acted on");
