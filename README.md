@@ -310,6 +310,7 @@ hand.
 | Toggle microphone | `m` | `m` |
 | Toggle camera | `v` | `v` |
 | Share screen (stops a share, or opens the list) | `s` | `s` |
+| Compact view (only your room, edge to edge; again to go back) | `c` | `c` |
 | Leave or cancel the call | `cmd+shift+l` | `ctrl+shift+l` |
 | Open settings | `cmd+,` | `ctrl+,` |
 
@@ -328,7 +329,7 @@ Changed shortcuts are saved in `settings.json` in the data folder (shown in
 ```
 
 An empty string means no key. The actions are `toggle_mic`, `toggle_camera`,
-`share_screen`, `leave` and `open_settings`; a key is written in lowercase,
+`share_screen`, `compact_view`, `leave` and `open_settings`; a key is written in lowercase,
 modifiers first (`cmd`, `ctrl`, `alt`, `shift`) joined by `+`, with named
 keys such as `space`, `enter`, `left`, `f5` and `plus`. An entry that does
 not parse is ignored and that action keeps its default.

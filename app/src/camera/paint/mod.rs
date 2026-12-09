@@ -7,6 +7,9 @@ mod pipeline;
 mod rate;
 mod upload;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyrender::{PaintRef, PaintScene, RenderContext, ResourceId, Scene};
 use blitz_dom::node::ComputedStyles;
 use dioxus_native::{DeviceHandle, Widget};
@@ -62,6 +65,14 @@ pub struct VideoPaintSource {
     mirror: Mirror,
     /// Fixed likewise: a camera is cropped to its card, a screen never.
     fit: Fit,
+    /// Whether compact view is on, set by the component that owns this
+    /// widget on each render: there the card is square-cornered and a camera
+    /// covers it ([`Fit::compact`]). Off, everything is drawn as it always
+    /// was.
+    compact: Arc<AtomicBool>,
+    /// The `compact` the target was last drawn for: a change redraws it, the
+    /// crop being different, with no new frame needed.
+    drawn_compact: bool,
     /// Shared with every other stream, so they do not each recompile the shader.
     cache: PipelineCache,
     /// Last `slot.cleared()` value acted on. When it moves, the camera was
@@ -80,6 +91,7 @@ impl VideoPaintSource {
         slot: FrameSlot,
         mirror: Mirror,
         fit: Fit,
+        compact: Arc<AtomicBool>,
         cache: PipelineCache,
     ) -> Self {
         let rate = FrameRate::new(slot.published());
@@ -92,6 +104,8 @@ impl VideoPaintSource {
             last_cleared,
             mirror,
             fit,
+            compact,
+            drawn_compact: false,
             cache,
         }
     }
@@ -138,6 +152,8 @@ impl Widget for VideoPaintSource {
         scale: f64,
     ) -> Scene {
         let mut scene = Scene::new();
+        // Square in compact view, where cards touch.
+        let radius = if self.compact.load(Ordering::Relaxed) { 0.0 } else { CORNER_RADIUS };
         if let Some((id, card)) = self.render(render_ctx, width, height, scale) {
             // **The renderer draws the card's shape, not us.** The texture is
             // exactly the card, so filling a rounded rectangle with it gives
@@ -150,7 +166,7 @@ impl Widget for VideoPaintSource {
                 y,
                 x + card.width as f64,
                 y + card.height as f64,
-                CORNER_RADIUS * scale,
+                radius * scale,
             );
             scene.fill(
                 Fill::NonZero,
@@ -209,13 +225,18 @@ impl VideoPaintSource {
             .source
             .as_ref()
             .map_or((16, 9), |source| (source.width, source.height));
-        let card = match self.fit {
+        let compact = self.compact.load(Ordering::Relaxed);
+        let restyled = compact != self.drawn_compact;
+        self.drawn_compact = compact;
+        let fit = if compact { self.fit.compact() } else { self.fit };
+        let card = match fit {
             Fit::Card => fit::card(video_w, video_h, width, height),
             Fit::Contain => fit::contain(video_w, video_h, width, height),
+            Fit::Cover => fit::cover(video_w, video_h, width, height),
         };
         let resized = active.ensure_target(ctx, card.width, card.height, scale);
 
-        if uploaded || resized || blanked {
+        if uploaded || resized || blanked || restyled {
             active.draw(card, self.mirror);
         }
 

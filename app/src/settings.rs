@@ -297,6 +297,17 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_text")]
     pub transcribe_model: Option<String>,
 
+    /// Whether compact view shows our own tile. `None` is the default, which
+    /// is **off** ([`compact_shows_self`](Self::compact_shows_self)): the
+    /// view is for seeing other people's faces in a small window.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
+    pub compact_self: Option<bool>,
+    /// Whether starting to share our screen switches to compact view, and
+    /// stopping switches back. `None` is the default, which is **on**
+    /// ([`compact_while_sharing`](Self::compact_while_sharing)).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
+    pub compact_on_share: Option<bool>,
+
     /// How loud each person is played, as we set it from their tile's menu,
     /// keyed by endpoint id, never by name. Someone at 100% has no entry.
     /// At most [`PEER_VOLUMES_MAX`], the ones set longest ago going first,
@@ -368,6 +379,16 @@ impl Settings {
     /// Whether the room map's dashes drift.
     pub fn animates_map(&self) -> bool {
         self.animate_map.unwrap_or(true)
+    }
+
+    /// Whether compact view shows our own tile.
+    pub fn compact_shows_self(&self) -> bool {
+        self.compact_self.unwrap_or(false)
+    }
+
+    /// Whether sharing our screen switches to compact view.
+    pub fn compact_while_sharing(&self) -> bool {
+        self.compact_on_share.unwrap_or(true)
     }
 
     /// Whether calls are transcribed.
@@ -1208,6 +1229,38 @@ mod tests {
         let bad: Settings = serde_json::from_str(r#"{"camera":"abc","spare_route":"no"}"#).expect("still valid");
         assert_eq!(bad.camera.as_deref(), Some("abc"));
         assert!(bad.keeps_spare_route(), "a malformed flag costs only itself");
+    }
+
+    #[test]
+    fn our_own_tile_is_left_out_of_compact_view_unless_asked_for() {
+        assert!(!Settings::default().compact_shows_self());
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc","animate_map":false}"#).expect("valid");
+        assert!(!older.compact_shows_self(), "a file from before the setting means off");
+        let on: Settings = serde_json::from_str(r#"{"compact_self":true}"#).expect("valid");
+        assert!(on.compact_shows_self());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).expect("serialises")).expect("deserialises");
+        assert_eq!(back, on);
+        let json = serde_json::to_string(&Settings::default()).expect("serialises");
+        assert!(!json.contains("compact_self"), "left out until changed: {json}");
+        let bad: Settings = serde_json::from_str(r#"{"camera":"abc","compact_self":"yes"}"#).expect("still valid");
+        assert_eq!(bad.camera.as_deref(), Some("abc"));
+        assert!(!bad.compact_shows_self(), "a malformed flag costs only itself");
+    }
+
+    #[test]
+    fn sharing_switches_to_compact_view_unless_turned_off() {
+        assert!(Settings::default().compact_while_sharing());
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc","animate_map":false}"#).expect("valid");
+        assert!(older.compact_while_sharing(), "a file from before the setting means on");
+        let off: Settings = serde_json::from_str(r#"{"compact_on_share":false}"#).expect("valid");
+        assert!(!off.compact_while_sharing());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&off).expect("serialises")).expect("deserialises");
+        assert_eq!(back, off);
+        let json = serde_json::to_string(&Settings::default()).expect("serialises");
+        assert!(!json.contains("compact_on_share"), "left out until changed: {json}");
+        let bad: Settings = serde_json::from_str(r#"{"camera":"abc","compact_on_share":"no"}"#).expect("still valid");
+        assert_eq!(bad.camera.as_deref(), Some("abc"));
+        assert!(bad.compact_while_sharing(), "a malformed flag costs only itself");
     }
 
     #[test]

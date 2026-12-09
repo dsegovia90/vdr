@@ -120,6 +120,12 @@ pub struct ParticipantTileProps {
     pub stats: Option<Arc<PeerStats>>,
     /// Size and placement, `layout::TILE`: the box *is* the card.
     pub class: &'static str,
+    /// Placement in compact view (`layout::compact_style`), empty otherwise.
+    #[props(default)]
+    pub style: String,
+    /// Compact view: square, no frame rate on the label.
+    #[props(default)]
+    pub compact: bool,
     /// The dark layer over the picture of someone outside our subroom (their
     /// label stays bright), from [`dim_class`]; [`UNDIMMED`] for everyone in it.
     pub dim: &'static str,
@@ -306,14 +312,17 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
     // **A camera that is off is a choice, not a fault.** No frames arrive
     // either way, so without the sender's word this read as a stall: amber
     // "0 fps" over a frozen last frame.
+    // **No frame rate in compact view**: the label sits on a face in a small
+    // window, and the name is what it is for there.
     let fps = match now.fps {
         _ if !now.camera_on => " \u{b7} camera off".to_string(),
-        Some(fps) => format!(" \u{b7} {fps:.0} fps"),
-        None => String::new(),
+        Some(fps) if !props.compact => format!(" \u{b7} {fps:.0} fps"),
+        _ => String::new(),
     };
     // A stalled stream is the thing this label exists to show, so zero is
-    // coloured rather than merely printed.
-    let stalled = now.camera_on && now.fps.is_some_and(|fps| fps < 1.0);
+    // coloured rather than merely printed. Not in compact view, which shows
+    // no number to explain the colour.
+    let stalled = !props.compact && now.camera_on && now.fps.is_some_and(|fps| fps < 1.0);
     let avatar = avatar_class(&props.who);
     let text = if stalled {
         "whitespace-nowrap text-xs text-amber-400"
@@ -383,17 +392,23 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
         // **The box is the card.** It is sized by the layout to the video's
         // shape, so the label can sit on the picture itself and moves with it,
         // rather than under a cell the card may not fill.
-        div { class: props.class,
+        div { class: props.class, style: "{props.style}",
             ParticipantVideo {
                 label: props.label.clone(),
                 slot: props.slot.clone(),
                 mirror: props.mirror,
                 class: "absolute inset-0",
+                compact: props.compact,
             }
             // Over the video, which keeps its place and shape underneath: the
             // last frame they sent is not who they are now.
             if !now.camera_on {
-                div { class: "absolute inset-0 flex items-center justify-center rounded-[12px] bg-neutral-800",
+                div {
+                    class: if props.compact {
+                        "absolute inset-0 flex items-center justify-center bg-neutral-800"
+                    } else {
+                        "absolute inset-0 flex items-center justify-center rounded-[12px] bg-neutral-800"
+                    },
                     div { class: avatar, PersonIcon {} }
                 }
             }
@@ -409,7 +424,7 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
             // so it never changes the tile's size, which the video's own
             // size would then chase. Mounted always and hidden by class, as
             // the dim layer is. Before the label, which it must not cover.
-            div { class: host.class() }
+            div { class: host.class(props.compact) }
             // Over the video's bottom-left corner. On a peer's tile it opens
             // their menu.
             div {
@@ -498,12 +513,15 @@ impl HostMark {
     /// Quiet is thinner and see-through; carrying is the same
     /// colour at full strength and thicker, so the two read as one thing
     /// turned up. A border, not a ring: rings are box shadows, and borders
-    /// are what this renderer is known to draw on the menus.
-    fn class(self) -> &'static str {
-        match self {
-            HostMark::None => "hidden pointer-events-none absolute inset-0 rounded-[12px]",
-            HostMark::Can => "pointer-events-none absolute inset-0 rounded-[12px] border-2 border-host/40",
-            HostMark::Carrying => "pointer-events-none absolute inset-0 rounded-[12px] border-[3px] border-host",
+    /// are what this renderer is known to draw on the menus. Square in
+    /// `compact` view, as the cards are.
+    fn class(self, compact: bool) -> &'static str {
+        match (self, compact) {
+            (HostMark::None, _) => "hidden pointer-events-none absolute inset-0 rounded-[12px]",
+            (HostMark::Can, false) => "pointer-events-none absolute inset-0 rounded-[12px] border-2 border-host/40",
+            (HostMark::Carrying, false) => "pointer-events-none absolute inset-0 rounded-[12px] border-[3px] border-host",
+            (HostMark::Can, true) => "pointer-events-none absolute inset-0 border-2 border-host/40",
+            (HostMark::Carrying, true) => "pointer-events-none absolute inset-0 border-[3px] border-host",
         }
     }
 }
@@ -753,10 +771,13 @@ mod tests {
 
     #[test]
     fn the_two_strengths_are_one_hue_and_only_none_is_hidden() {
-        assert!(HostMark::None.class().starts_with("hidden"));
-        for mark in [HostMark::Can, HostMark::Carrying] {
-            assert!(!mark.class().contains("hidden"));
-            assert!(mark.class().contains(" border-host"));
+        for compact in [false, true] {
+            assert!(HostMark::None.class(compact).starts_with("hidden"));
+            for mark in [HostMark::Can, HostMark::Carrying] {
+                assert!(!mark.class(compact).contains("hidden"));
+                assert!(mark.class(compact).contains(" border-host"));
+                assert_eq!(mark.class(compact).contains("rounded"), !compact, "square only in compact view");
+            }
         }
     }
 

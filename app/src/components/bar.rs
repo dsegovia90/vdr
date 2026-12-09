@@ -11,7 +11,7 @@ use std::sync::Arc;
 use dioxus_native::prelude::*;
 
 use super::{
-    CameraIcon, DeviceMenu, DropdownOption, GearIcon, LeaveIcon, MenuSection, MicControl, OwnShare, SettingsPanel,
+    CameraIcon, CompactIcon, DeviceMenu, DropdownOption, GearIcon, LeaveIcon, MenuSection, MicControl, OwnShare, SettingsPanel,
     ShareControl, StatsRow, SubroomMenu, Transcript, TranscriptIcon, Updates,
 };
 use crate::audio::Controls;
@@ -47,6 +47,14 @@ pub struct ControlBarProps {
     pub leave: Callback<()>,
     /// What we want to share; the call serves it.
     pub share: ShareWish,
+    /// Whether compact view is on: the bar then lies over the bottom of the
+    /// video, shown only while the pointer is over the window.
+    pub compact: bool,
+    /// In compact view, shown whatever the pointer does: a menu of the bar's
+    /// is open, perhaps from a shortcut, and must not be invisible.
+    pub revealed: bool,
+    /// Turns compact view on or off.
+    pub on_compact: EventHandler<()>,
 }
 
 #[component]
@@ -73,8 +81,20 @@ pub fn ControlBar(props: ControlBarProps) -> Element {
         "truncate text-xs text-neutral-400"
     };
 
+    // **In compact view the bar is out of flow, over the video**, so showing
+    // it never resizes the cards. Hidden until the pointer is over the window:
+    // the page's root is the `group`, and blitz gives every ancestor of the
+    // hovered element `:hover` and takes it from all of them when the pointer
+    // leaves the window (blitz-shell's `PointerLeft`; read in the source).
+    // Hidden, not removed: the menus and the microphone's level live in it.
+    let outer = match (props.compact, props.revealed) {
+        (false, _) => "flex shrink-0 flex-row items-center gap-4 border-t border-neutral-800 pt-3",
+        (true, true) => "absolute inset-x-0 bottom-0 flex flex-row items-center gap-4 bg-black/70 px-3 py-2",
+        (true, false) => "absolute inset-x-0 bottom-0 hidden group-hover:flex flex-row items-center gap-4 bg-black/70 px-3 py-2",
+    };
+
     rsx! {
-        div { class: "flex shrink-0 flex-row items-center gap-4 border-t border-neutral-800 pt-3",
+        div { class: outer,
             div { class: "flex shrink-0 flex-row items-center gap-3",
                 MicControl { audio: props.audio.clone(), local: props.local.clone() }
                 div { class: "flex flex-row items-center gap-0.5",
@@ -124,6 +144,18 @@ pub fn ControlBar(props: ControlBarProps) -> Element {
                     },
                     onclick: move |_| transcript.toggle(),
                     TranscriptIcon {}
+                }
+            }
+            // Only on a call, as the view it switches is only there.
+            if status.is_connected() {
+                button {
+                    class: if props.compact {
+                        "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white hover:bg-blue-500"
+                    } else {
+                        "flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-neutral-800 text-white hover:bg-neutral-700"
+                    },
+                    onclick: move |_| props.on_compact.call(()),
+                    CompactIcon { on: props.compact }
                 }
             }
             // In every state, idle included: shortcuts can be changed before

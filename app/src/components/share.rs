@@ -266,8 +266,15 @@ pub struct ShareTileProps {
     pub shown: Option<String>,
     /// The screen's frames: a peer's decoded, or our own capture's preview.
     pub slot: FrameSlot,
-    /// Size and placement: `layout::TILE`, `SHARE` or `STRIP`.
+    /// Size and placement: `layout::TILE`, `SHARE` or `STRIP`, or in compact
+    /// view `layout::COMPACT` with `style`.
     pub class: &'static str,
+    /// Placement in compact view (`layout::compact_style`), empty otherwise.
+    #[props(default)]
+    pub style: String,
+    /// Compact view: square corners; the screen is still shown whole.
+    #[props(default)]
+    pub compact: bool,
     /// The dim layer, as their camera's tile has it.
     pub dim: &'static str,
     /// Our own share's Stop, which makes the card ours: it says so and
@@ -284,7 +291,7 @@ pub struct ShareTileProps {
 #[component]
 pub fn ShareTile(props: ShareTileProps) -> Element {
     rsx! {
-        div { class: props.class,
+        div { class: props.class, style: "{props.style}",
             ParticipantVideo {
                 label: props.label.clone(),
                 slot: props.slot.clone(),
@@ -293,6 +300,7 @@ pub fn ShareTile(props: ShareTileProps) -> Element {
                 mirror: Mirror::None,
                 fit: Fit::Contain,
                 class: "absolute inset-0",
+                compact: props.compact,
             }
             // Over the picture only, under the label; see `ParticipantTile`.
             // Our own card is always in our room, so never dimmed.

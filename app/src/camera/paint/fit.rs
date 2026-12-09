@@ -29,6 +29,8 @@ pub(super) struct Card {
     /// The fraction of the video's width that shows, at most 1. The shader
     /// reads it as a uv scale below 1, which crops evenly from both sides.
     pub crop_x: f32,
+    /// The same for its height: below 1 only in [`cover`].
+    pub crop_y: f32,
 }
 
 /// Lays out the card for `src` video in a `dst` canvas. See [`Card`].
@@ -39,6 +41,7 @@ pub(super) fn card(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Card {
         width: dst_w,
         height: dst_h,
         crop_x: 1.0,
+        crop_y: 1.0,
     };
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return whole;
@@ -83,6 +86,54 @@ pub enum Fit {
     Card,
     /// A shared screen: all of it, as large as fits.
     Contain,
+    /// A camera in compact view: fills its box whatever its shape, cropping
+    /// either axis ([`cover`]).
+    Cover,
+}
+
+impl Fit {
+    /// How this stream fits in compact view, where cards touch: a camera
+    /// covers its box, a screen is still shown whole.
+    pub fn compact(self) -> Fit {
+        match self {
+            Fit::Card | Fit::Cover => Fit::Cover,
+            Fit::Contain => Fit::Contain,
+        }
+    }
+}
+
+/// Lays out `src` video to fill a `dst` canvas exactly, cropped evenly from
+/// both sides of whichever axis is too long: compact view's cards touch, so
+/// nothing may be left unpainted. Unlike [`card`] it goes on cropping past
+/// square, since a narrow box in compact view is a choice made for a larger
+/// face (`layout::compact`).
+pub(super) fn cover(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Card {
+    let whole = Card {
+        x: 0,
+        y: 0,
+        width: dst_w,
+        height: dst_h,
+        crop_x: 1.0,
+        crop_y: 1.0,
+    };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return whole;
+    }
+    let video = src_w as f64 / src_h as f64;
+    let canvas = dst_w as f64 / dst_h as f64;
+    if canvas >= video {
+        // Wider than the video: the top and bottom go.
+        Card {
+            crop_y: (video / canvas) as f32,
+            ..whole
+        }
+    } else {
+        // Narrower: the sides go.
+        Card {
+            crop_x: (canvas / video) as f32,
+            ..whole
+        }
+    }
 }
 
 /// Lays out `src` video whole inside a `dst` canvas: as large as fits both
@@ -95,6 +146,7 @@ pub(super) fn contain(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Card {
         width: dst_w,
         height: dst_h,
         crop_x: 1.0,
+        crop_y: 1.0,
     };
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return whole;
@@ -252,6 +304,63 @@ mod tests {
         assert_eq!(c.crop_x, 1.0);
         let c = contain(1280, 720, 640, 0);
         assert_eq!(c.crop_x, 1.0);
+    }
+
+    #[test]
+    fn the_normal_fits_never_crop_vertically() {
+        // `crop_y` is new; the normal view must draw exactly as before.
+        for (sw, sh, dw, dh) in [(1280, 720, 1000, 360), (1280, 720, 300, 500), (1920, 1080, 400, 400), (0, 720, 640, 360)] {
+            assert_eq!(card(sw, sh, dw, dh).crop_y, 1.0);
+            assert_eq!(contain(sw, sh, dw, dh).crop_y, 1.0);
+        }
+    }
+
+    #[test]
+    fn cover_in_a_wider_cell_crops_top_and_bottom() {
+        // 16:9 video in a 32:9 cell: half its height shows.
+        let c = cover(1280, 720, 640, 180);
+        assert_eq!((c.x, c.y, c.width, c.height), (0, 0, 640, 180));
+        assert_eq!(c.crop_x, 1.0);
+        assert!((c.crop_y - 0.5).abs() < EPS);
+    }
+
+    #[test]
+    fn cover_in_a_taller_cell_crops_the_sides_past_square() {
+        // 160x270, a third of a 480x270 window: 160/480 of the width shows.
+        let c = cover(1280, 720, 160, 270);
+        assert_eq!((c.x, c.y, c.width, c.height), (0, 0, 160, 270));
+        assert!((c.crop_x - 1.0 / 3.0).abs() < EPS);
+        assert_eq!(c.crop_y, 1.0);
+    }
+
+    #[test]
+    fn cover_at_the_videos_own_shape_crops_nothing() {
+        let c = cover(1280, 720, 640, 360);
+        assert_eq!((c.x, c.y, c.width, c.height, c.crop_x, c.crop_y), (0, 0, 640, 360, 1.0, 1.0));
+    }
+
+    #[test]
+    fn cover_fills_even_a_sliver() {
+        for (dw, dh) in [(1, 1000), (1000, 1), (1, 1), (3, 2000), (5000, 7)] {
+            let c = cover(1280, 720, dw, dh);
+            assert_eq!((c.x, c.y, c.width, c.height), (0, 0, dw, dh), "{dw}x{dh}");
+            assert!(c.crop_x > 0.0 && c.crop_x <= 1.0 && c.crop_y > 0.0 && c.crop_y <= 1.0, "{dw}x{dh}: {c:?}");
+            assert!(c.crop_x == 1.0 || c.crop_y == 1.0, "only one axis is cropped");
+        }
+    }
+
+    #[test]
+    fn cover_survives_zero_dimensions() {
+        let c = cover(0, 720, 640, 360);
+        assert_eq!((c.width, c.height, c.crop_x, c.crop_y), (640, 360, 1.0, 1.0));
+        let c = cover(1280, 720, 0, 360);
+        assert_eq!((c.crop_x, c.crop_y), (1.0, 1.0));
+    }
+
+    #[test]
+    fn compact_turns_a_camera_to_cover_and_leaves_a_screen_whole() {
+        assert_eq!(Fit::Card.compact(), Fit::Cover);
+        assert_eq!(Fit::Contain.compact(), Fit::Contain);
     }
 
     #[test]

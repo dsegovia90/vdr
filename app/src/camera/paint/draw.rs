@@ -66,8 +66,9 @@ impl Active {
     /// black when there is no frame -- the camera has been released.
     ///
     /// The target is the card, not the canvas, so there are no bars to draw:
-    /// the only fitting left is the side crop, which the shader reads as an x
-    /// uv scale below 1.
+    /// the only fitting left is the crop, which the shader reads as a uv
+    /// scale below 1: the sides, or in compact view's cover the top and
+    /// bottom too.
     pub(super) fn draw(&mut self, card: Card, mirror: Mirror) {
         let Some(target) = self.target.as_ref() else {
             return;
@@ -81,7 +82,7 @@ impl Active {
                 // fit.w selects the shader branch: 1.0 = I420, 0.0 = packed.
                 &uniform_bytes([
                     card.crop_x,
-                    1.0,
+                    card.crop_y,
                     mirror.as_uniform(),
                     if source.planar { 1.0 } else { 0.0 },
                 ]),

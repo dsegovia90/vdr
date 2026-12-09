@@ -435,6 +435,24 @@ focus.
 - **Video tiles are flex rows, not a grid** (`components/layout.rs`), with
   zero-height line breaks per breakpoint. The box *is* the card; the paint code
   crops the sides when a box is narrower than the video.
+- **Compact view is the one arrangement computed from a measured size**
+  (`layout::compact`, `C` by default; local only, reset when the call ends).
+  Only our room, edge to edge, our own share never and our own camera behind
+  a Profile tab switch. Blitz has no element resize event and no container
+  queries, so `components/measure.rs` lays an empty widget over the tile area
+  and passes on the size each paint gives it, only when it changes; its
+  `requires_redraw` is `false`. It cannot feed back: it and the compact cards
+  are absolute, so nothing they do sizes the area. Cards are placed in whole
+  CSS pixels from cumulatively rounded edges, so neighbours share an edge
+  exactly. Every card stays mounted: the view re-dresses the same keyed list
+  (`hidden` for whoever it leaves out, whose tile goes on sampling them). A
+  camera *covers* its box there (`Fit::compact`, cropping either axis) and
+  corners are square; outside compact view not a pixel of the paint path
+  changes. The bar lies over the bottom and shows on `group-hover` (blitz
+  clears hover when the pointer leaves the window), forced visible while one
+  of its menus is open; the corner button is the way out that needs no hover.
+  Starting our share switches to it and stopping switches back, unless the
+  person toggled in between (`layout::CompactView`).
 - **Overlays take clicks** on this blitz tag, so menus and the settings window
   are real overlays. Things with a positive z-index stay mounted and are hidden
   rather than removed.
@@ -570,7 +588,7 @@ focus.
 | `net/share.rs` | screen sharing: capture and its own broadcast |
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |
-| `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included), `layout.rs`, `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
+| `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included, compact view's switch), `layout.rs` (rows, share mode and compact view), `measure.rs` (the tile area's size, for compact view), `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
 | `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs`, `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it |
 
 Frames never touch the DOM:

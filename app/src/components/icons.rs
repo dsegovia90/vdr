@@ -342,6 +342,38 @@ pub fn CloseIcon() -> Element {
     }
 }
 
+/// Compact view: two arrows drawing in to the middle to enter it (`on`
+/// false), and pointing out to the corners to leave it (`on` true).
+#[component]
+pub fn CompactIcon(on: bool) -> Element {
+    rsx! {
+        svg {
+            // Needed: blitz hands the serialized subtree to usvg, which only
+            // accepts a root in the SVG namespace.
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "16",
+            height: "16",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            if on {
+                path { d: "M15 3h6v6" }
+                path { d: "M9 21H3v-6" }
+                path { d: "M21 3l-7 7" }
+                path { d: "M3 21l7-7" }
+            } else {
+                path { d: "M4 14h6v6" }
+                path { d: "M20 10h-6V4" }
+                path { d: "M14 10l7-7" }
+                path { d: "M3 21l7-7" }
+            }
+        }
+    }
+}
+
 /// Lines of text in a speech bubble: the transcript.
 #[component]
 pub fn TranscriptIcon() -> Element {
