@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::*;
@@ -34,17 +35,26 @@ pub struct ParticipantVideoProps {
     /// Sizing and placement, which belong to whoever lays the tiles out.
     #[props(default)]
     pub class: String,
+    /// Compact view: square corners, and a camera covers its box
+    /// (`Fit::compact`). Unlike `fit`, it changes while the stream lives.
+    #[props(default)]
+    pub compact: bool,
 }
 
 #[component]
 pub fn ParticipantVideo(props: ParticipantVideoProps) -> Element {
     let cache = use_pipeline_cache();
+    // Shared with the widget, which reads it as it paints: the widget is
+    // made once, and the view changes under it.
+    let compact = use_hook(|| Arc::new(AtomicBool::new(false)));
+    compact.store(props.compact, Ordering::Relaxed);
     let widget = use_hook({
         let label = props.label.clone();
         let slot = props.slot.clone();
         let mirror = props.mirror;
         let fit = props.fit;
-        move || CustomWidgetAttr::new(VideoPaintSource::new(label, slot, mirror, fit, cache))
+        let compact = compact.clone();
+        move || CustomWidgetAttr::new(VideoPaintSource::new(label, slot, mirror, fit, compact, cache))
     });
 
     // **One repaint per frame, asked for here.** Blitz repaints only when the
