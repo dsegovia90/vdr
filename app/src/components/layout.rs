@@ -61,7 +61,7 @@
 
 use std::collections::BTreeMap;
 
-use super::subroom::room_order;
+use crate::subrooms::room_order;
 
 /// The container the cards wrap inside.
 /// `relative` so the transcript panel can sit inside it; nothing else here

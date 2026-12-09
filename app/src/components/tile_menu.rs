@@ -20,8 +20,10 @@ use dioxus_native::prelude::*;
 
 use super::Rooms;
 use super::device_menu::OpenMenu;
-use super::subroom::join;
+use super::keys::Hotkeys;
+use super::subroom::{HINT, join};
 use crate::audio::Controls;
+use crate::hotkeys::Action;
 use crate::net::{Ask, PeerStats};
 use crate::settings::Settings;
 
@@ -123,6 +125,39 @@ pub(super) fn menu_name(who: &str) -> String {
     format!("tile:{who}")
 }
 
+/// Whose tile menu an [`OpenMenu`] name is, if it is one: [`menu_name`]
+/// read back, for the keys that act on the open menu's person.
+pub(super) fn menu_owner(name: &str) -> Option<&str> {
+    name.strip_prefix("tile:").filter(|who| !who.is_empty())
+}
+
+/// Does what a menu item says, for `who`'s menu: shared by a click on the
+/// item and its key. Only Join and Invite have keys.
+pub(super) fn act(
+    item: &Item,
+    local: &PeerStats,
+    rooms: Signal<std::collections::BTreeMap<String, Option<String>>>,
+    me: &str,
+    who: &str,
+) {
+    match item {
+        Item::Join(room) => {
+            join(local, rooms, me, Some(room.clone()));
+            tracing::info!("joined {room}, {who}'s subroom");
+        }
+        Item::Invite => {
+            local.ask(who, Ask::Invite);
+            tracing::info!("asked {who}: {:?}", Ask::Invite);
+        }
+        Item::Mute => {
+            local.ask(who, Ask::Mute);
+            tracing::info!("asked {who}: {:?}", Ask::Mute);
+        }
+        Item::MoveHere => local.move_call(Some(who.to_string()), me),
+        Item::MoveBack => local.move_call(None, me),
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 pub struct TileMenuProps {
     /// Whose tile this is, by endpoint id.
@@ -210,6 +245,10 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
     let (grip_start, grip_end) = grip(percent);
 
     let offered = items(props.their_room.as_deref(), props.our_room.as_deref(), props.their_mic, props.moving.clone());
+    // The keys as bound now; they act only while this menu is open.
+    let Hotkeys(keymap) = use_context::<Hotkeys>();
+    let join_hint = keymap.read().chord(Action::TileJoin).map(|chord| chord.hint());
+    let invite_hint = keymap.read().chord(Action::TileInvite).map(|chord| chord.hint());
     let invite_to = match props.our_room.as_deref() {
         Some(_) => "Invite to my subroom",
         None => "Invite to main room",
@@ -339,35 +378,31 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
             for item in offered {
                 div {
                     key: "{item:?}",
-                    class: "cursor-pointer rounded px-2.5 py-2 text-sm text-neutral-200 hover:bg-neutral-800",
+                    class: "cursor-pointer flex flex-row items-center gap-2 rounded px-2.5 py-2 text-sm text-neutral-200 hover:bg-neutral-800",
                     onclick: {
                         let item = item.clone();
                         let local = props.local.clone();
                         let who = props.who.clone();
                         let me = props.me.clone();
                         move |_| {
-                            match &item {
-                                Item::Join(room) => {
-                                    join(&local, rooms, &me, Some(room.clone()));
-                                    tracing::info!("joined {room}, {who}'s subroom");
-                                }
-                                Item::Invite => {
-                                    local.ask(&who, Ask::Invite);
-                                    tracing::info!("asked {who}: {:?}", Ask::Invite);
-                                }
-                                Item::Mute => {
-                                    local.ask(&who, Ask::Mute);
-                                    tracing::info!("asked {who}: {:?}", Ask::Mute);
-                                }
-                                Item::MoveHere => local.move_call(Some(who.clone()), &me),
-                                Item::MoveBack => local.move_call(None, &me),
-                            }
+                            act(&item, &local, rooms, &me, &who);
                             current.set(None);
                         }
                     },
                     match &item {
-                        Item::Join(room) => rsx! { "Join {room}" },
-                        Item::Invite => rsx! { "{invite_to}" },
+                        // The room's name comes off the wire, so it may be long.
+                        Item::Join(room) => rsx! {
+                            span { class: "min-w-0 truncate", "Join {room}" }
+                            if let Some(hint) = join_hint.clone() {
+                                span { class: HINT, "{hint}" }
+                            }
+                        },
+                        Item::Invite => rsx! {
+                            span { "{invite_to}" }
+                            if let Some(hint) = invite_hint.clone() {
+                                span { class: HINT, "{hint}" }
+                            }
+                        },
                         Item::Mute => rsx! { "Mute their mic" },
                         Item::MoveHere => rsx! { "Move the call here" },
                         Item::MoveBack => rsx! { "Move the call back to the relay" },
@@ -381,6 +416,13 @@ pub fn TileMenu(props: TileMenuProps) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_name_reads_back_as_its_owner() {
+        assert_eq!(menu_owner(&menu_name("3929461daf6e")), Some("3929461daf6e"));
+        assert_eq!(menu_owner("subroom"), None);
+        assert_eq!(menu_owner("tile:"), None);
+    }
 
     #[test]
     fn the_end_of_the_fill_is_the_part_that_slides() {

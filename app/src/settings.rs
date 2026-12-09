@@ -214,10 +214,12 @@ pub struct Settings {
     pub crosstalk_muted: Option<bool>,
 
     /// Keyboard shortcuts the user changed: action id to chord, as
-    /// `"toggle_mic": "ctrl+alt+m"`, with `""` for one removed on purpose.
+    /// `"toggle_mic": "ctrl+alt+m"`, with `""` for one removed on purpose;
+    /// the subroom digits as their modifier, `"join_subroom": "cmd+digit"`.
     /// Changes only, so a better default later reaches everyone who never
     /// touched it. Read through [`crate::hotkeys::Keymap::from_overrides`],
-    /// which skips what it does not understand rather than failing.
+    /// which skips what it does not understand rather than failing, and keeps
+    /// a newer build's ids to write back.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_hotkeys")]
     pub hotkeys: BTreeMap<String, String>,
 

@@ -444,6 +444,19 @@ focus.
   shortcuts and takes it back on blur (`components/keys.rs`). A text field
   must set `KeyFocus::set_typing` on mousedown *and* focus, and clear it on
   blur, or shortcuts fire while someone types.
+- **Menus get their keys from the page's handler, not focus.** A click on a
+  tile's label leaves the root holding the keyboard, so the keys that act on
+  an open tile menu (`J`, `I`) are dispatched in `call_screen.rs` by reading
+  `OpenMenu` for whose menu is open (`tile_menu::menu_owner`), and run the
+  same `tile_menu::act` as a click.
+- **Cmd+0 (Ctrl+0) also resets the page zoom**, as do Cmd+= and Cmd+- zoom:
+  blitz-shell acts on them before passing the key on to us, with no way to
+  stop it (read in its `window.rs`). Cmd+0 is the main room's default anyway;
+  zoom is reset only if someone had zoomed.
+- **Digits with Cmd or Ctrl are read by position** (`hotkeys::read_key`), so
+  the subroom digits work on layouts whose top row is not digits (AZERTY).
+  Not with Shift, which still goes by its character (`!`), so the subroom
+  digits refuse Shift as their modifier.
 - **Move focus only from an event handler or `onmounted`.** From a spawned
   task or an effect, `set_focus` can run while Dioxus holds the document and
   panics ("RefCell already borrowed").
@@ -517,8 +530,9 @@ focus.
 |---|---|
 | `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe` for testing; `--who` is read apart, in `who.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
-| `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap. No UI in it |
+| `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap (an action is bound to a chord, or, for the subroom digits, to a modifier held with 1 to 9: one row, stored as `"join_subroom": "cmd+digit"`), which key a press is, ids a newer build left kept for saving. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
+| `subrooms.rs` | subrooms as names: which are open, the one order the panel, the tile groups and the shortcuts all use (it depends on the set of names alone, so everyone sees the same), the name a new one takes (pure) |
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
@@ -556,13 +570,13 @@ focus.
 | `net/share.rs` | screen sharing: capture and its own broadcast |
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |
-| `components/` | `call_screen.rs` (the page and its key handler), `layout.rs`, `tile.rs`, `tile_menu.rs`, `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs`, `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
+| `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included), `layout.rs`, `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
 | `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs`, `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it |
 
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.
 
-`cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
+`cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
 `update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.

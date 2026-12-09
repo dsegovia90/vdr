@@ -10,6 +10,7 @@ mod net;
 mod rates;
 mod recent;
 mod settings;
+mod subrooms;
 mod transcribe;
 mod transcript;
 mod update;

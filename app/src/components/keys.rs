@@ -26,7 +26,7 @@ use std::rc::Rc;
 use dioxus_native::prelude::*;
 
 use super::settings::Tab;
-use crate::hotkeys::{Action, Chord, Key as HotKey, Keymap, Mods, Named, Refusal};
+use crate::hotkeys::{Action, Chord, Key as HotKey, Keymap, Mods, Named, Refusal, read_key};
 use crate::settings::Settings;
 
 /// The page's root element, and whether a text field has the keyboard.
@@ -145,10 +145,8 @@ pub fn chord_of(event: &KeyboardEvent) -> Option<Chord> {
         shift: modifiers.contains(Modifiers::SHIFT),
     };
     let key = match event.key() {
-        // On macOS Option composes a different character (Option+L is ¬), so
-        // with Alt held a letter or digit is read from the physical key.
-        Key::Character(_) if mods.alt => physical(event.code()).or_else(|| character(&event.key())),
-        Key::Character(_) => character(&event.key()),
+        // Some printable keys are read by position; see `hotkeys::read_key`.
+        Key::Character(_) => read_key(mods, character(&event.key()), physical(event.code())),
         Key::Enter => Some(HotKey::Named(Named::Enter)),
         Key::Tab => Some(HotKey::Named(Named::Tab)),
         Key::Backspace => Some(HotKey::Named(Named::Backspace)),

@@ -4,12 +4,15 @@
 //! gives up, and Backspace or Delete leaves the action without a key. The
 //! press itself arrives through the page's key handler (`call_screen`),
 //! which hands it to [`record`] before anything else sees it.
+//!
+//! The subroom digits are one row: the press is any digit with the modifier
+//! wanted, and the row shows the modifier with `1–9`.
 
 use dioxus_native::prelude::*;
 
 use super::super::keys::{Hotkeys, SettingsPanel};
 use super::{Heading, Row};
-use crate::hotkeys::{Action, Chord, Key, Mods, Named, Refusal, Section};
+use crate::hotkeys::{Action, Binding, Chord, Key, Mods, Named, Refusal, Section};
 
 /// Key caps use the platform's own notation: ⇧⌘L on a Mac, Ctrl+Shift+L
 /// elsewhere.
@@ -48,14 +51,19 @@ fn refused(refusal: Refusal) -> String {
     match refusal {
         Refusal::Taken(other) => format!("Already used by {}", other.title()),
         Refusal::Reserved => "Esc closes things, so it cannot be a shortcut".to_string(),
+        Refusal::NotADigit => format!(
+            "Press a digit from 1 to 9 with the modifier you want, such as {}. Not Shift: it turns a digit into another character",
+            Chord::new(Mods::PLATFORM, Key::Char('1')).label(MAC)
+        ),
+        Refusal::Shifted => "Shift cannot be held with the digits: it turns a digit into another character".to_string(),
     }
 }
 
 /// The action's key as `settings.json` would write it, for the log.
 fn describe(hotkeys: Hotkeys, action: Action) -> String {
     let Hotkeys(keymap) = hotkeys;
-    let chord = keymap.peek().chord(action);
-    chord.map_or_else(|| "unbound".to_string(), |chord| chord.to_string())
+    let binding = keymap.peek().binding(action);
+    binding.map_or_else(|| "unbound".to_string(), |binding| binding.to_string())
 }
 
 #[component]
@@ -96,10 +104,10 @@ pub fn KeyboardTab() -> Element {
                                         recording.set(None);
                                         notice.set(None);
                                         if let Err(refusal) = hotkeys.change(|keymap| keymap.reset(action)) {
-                                            let default = action.default_chord().label(MAC);
+                                            let default = action.default_binding().caps(MAC).join(if MAC { "" } else { "+" });
                                             let why = match refusal {
                                                 Refusal::Taken(other) => format!("{default} is used by {}", other.title()),
-                                                Refusal::Reserved => refused(refusal),
+                                                _ => refused(refusal),
                                             };
                                             notice.set(Some((action, why)));
                                         }
@@ -108,8 +116,9 @@ pub fn KeyboardTab() -> Element {
                                 }
                             }
                             KeyCap {
-                                chord: keymap.chord(action),
+                                caps: keymap.binding(action).map(|binding: Binding| binding.caps(MAC)),
                                 recording: recording_now == Some(action),
+                                prompt: if action.is_digits() { "Press a digit\u{2026}".to_string() } else { "Press a key\u{2026}".to_string() },
                                 onclick: move |_| {
                                     notice.set(None);
                                     let next = if *recording.peek() == Some(action) { None } else { Some(action) };
@@ -149,17 +158,17 @@ pub fn KeyboardTab() -> Element {
 /// One pill per key rather than one string: in a single run of text the
 /// macOS modifier glyphs came out small and jammed against the letter.
 #[component]
-fn KeyCap(chord: Option<Chord>, recording: bool, onclick: EventHandler<MouseEvent>) -> Element {
+fn KeyCap(caps: Option<Vec<String>>, recording: bool, prompt: String, onclick: EventHandler<MouseEvent>) -> Element {
     rsx! {
         div {
             class: "flex cursor-pointer flex-row items-center gap-1",
             onclick: move |event| onclick.call(event),
             if recording {
                 div { class: "flex h-7 items-center whitespace-nowrap rounded-md border border-blue-500 bg-neutral-800 px-2.5 text-xs text-blue-300",
-                    "Press a key\u{2026}"
+                    "{prompt}"
                 }
-            } else if let Some(chord) = chord {
-                for (index, cap) in chord.caps(MAC).into_iter().enumerate() {
+            } else if let Some(caps) = caps {
+                for (index, cap) in caps.into_iter().enumerate() {
                     div {
                         key: "{index}",
                         // The modifier glyphs a size up, to sit level with a
