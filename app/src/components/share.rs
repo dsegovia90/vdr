@@ -294,6 +294,9 @@ pub fn ShareTile(props: ShareTileProps) -> Element {
                 fit: Fit::Contain,
                 class: "absolute inset-0",
             }
+            // Over the picture only, under the label; see `ParticipantTile`.
+            // Our own card is always in our room, so never dimmed.
+            div { class: props.dim }
             if let Some(stop) = props.stop {
                 div { class: "absolute bottom-2 left-2 flex flex-row items-center gap-2 rounded-md bg-black/50 py-1 pl-2 pr-1",
                     span { class: "whitespace-nowrap text-xs text-neutral-200", "You are sharing your screen" }
@@ -308,10 +311,6 @@ pub fn ShareTile(props: ShareTileProps) -> Element {
                     span { class: "whitespace-nowrap text-xs text-neutral-200", {props.shown.clone().unwrap_or_else(|| props.label.clone())} }
                 }
             }
-            // Last, so it covers the rest; see `ParticipantTile`. Our own card
-            // is always in our room, so never dimmed, and its Stop is never
-            // under a layer.
-            div { class: props.dim }
         }
     }
 }

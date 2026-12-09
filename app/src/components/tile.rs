@@ -120,8 +120,8 @@ pub struct ParticipantTileProps {
     pub stats: Option<Arc<PeerStats>>,
     /// Size and placement, `layout::TILE`: the box *is* the card.
     pub class: &'static str,
-    /// The dark layer over someone outside our subroom, from [`dim_class`];
-    /// [`UNDIMMED`] for everyone in it.
+    /// The dark layer over the picture of someone outside our subroom (their
+    /// label stays bright), from [`dim_class`]; [`UNDIMMED`] for everyone in it.
     pub dim: &'static str,
     /// Who this is, by endpoint id: picks their avatar's colour, so everyone
     /// -- them included -- sees the same colour for the same person. Not the
@@ -368,8 +368,9 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
     } else {
         None
     };
-    // **No z-index while closed**, so the dim layer still covers it; lifted
-    // above its own click-away layer while open, so a second click closes it.
+    // **No z-index while closed**, painting in order above the dim layer and
+    // the picture; lifted above its own click-away layer while open, so a
+    // second click closes it.
     let label = if mine {
         "absolute bottom-2 left-2 flex flex-row items-center gap-2 rounded-md bg-black/50 px-2 py-1"
     } else if open {
@@ -396,6 +397,14 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                     div { class: avatar, PersonIcon {} }
                 }
             }
+            // **The dim layer covers the picture only**: the video and the
+            // camera-off avatar above it, not the host border or the label
+            // below it, which stay legible. These are positioned siblings
+            // without a z-index, so they paint in order. Mounted always and
+            // hidden by class, so a change of room never adds or removes a
+            // node. `pointer-events-none` on every dim class lets clicks
+            // through it.
+            div { class: props.dim }
             // The host border: over the picture rather than around the box,
             // so it never changes the tile's size, which the video's own
             // size would then chase. Mounted always and hidden by class, as
@@ -456,13 +465,6 @@ pub fn ParticipantTile(props: ParticipantTileProps) -> Element {
                     audio: props.audio.clone(),
                 }
             }
-            // **Last, so it covers everything above, the talking dot
-            // included**: these are positioned siblings without a z-index, so
-            // they paint in order. Mounted always and hidden by class, so a
-            // change of room never adds or removes a node. `pointer-events-none`
-            // on every dim class lets clicks through it, so the label it covers
-            // still opens the menu.
-            div { class: props.dim }
         }
     }
 }
