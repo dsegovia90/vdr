@@ -1,4 +1,5 @@
-//! The Profile tab: what everyone in a call sees you called.
+//! The Profile tab: what everyone in a call sees you called, and how compact
+//! view behaves.
 //!
 //! One field, applied as you type: each keystroke is cleaned into our own
 //! entry, and the presence announcer carries it to the room within a quarter
@@ -14,8 +15,10 @@ use std::sync::Arc;
 
 use dioxus_native::prelude::*;
 
+use super::super::call_screen::CompactPrefs;
 use super::super::keys::{KeyFocus, SettingsPanel};
 use super::Row;
+use super::updates::Switch;
 use crate::name::clean;
 use crate::net::PeerStats;
 use crate::settings::Settings;
@@ -25,6 +28,7 @@ pub fn ProfileTab(local: Arc<PeerStats>) -> Element {
     let focus = use_context::<KeyFocus>();
     let panel = use_context::<SettingsPanel>();
     let SettingsPanel { mut recording, .. } = panel;
+    let CompactPrefs { mut show_self, mut on_share } = use_context::<CompactPrefs>();
     // **The text as typed**, not as cleaned: cleaning in place would eat the
     // space between two words the moment it was typed.
     let mut draft = use_signal({
@@ -124,6 +128,37 @@ pub fn ProfileTab(local: Arc<PeerStats>) -> Element {
                                     settle();
                                 }
                             }
+                        },
+                    }
+                }
+            }
+            // Read by the call screen from the same signals, so a change
+            // applies at once, mid-call included.
+            div { class: "mt-8 text-base font-semibold text-neutral-100", "Compact view" }
+            div { class: "mt-2 flex flex-col",
+                Row {
+                    title: "Show my own tile in compact view",
+                    description: "Compact view shows only the people in your room, edge to edge",
+                    first: true,
+                    Switch {
+                        on: show_self(),
+                        onclick: move |_| {
+                            let next = !*show_self.peek();
+                            show_self.set(next);
+                            Settings::update(move |settings| settings.compact_self = Some(next));
+                        },
+                    }
+                }
+                Row {
+                    title: "Switch to compact view while sharing",
+                    description: "When you start sharing your screen, and back when you stop, unless you switched yourself in between",
+                    first: false,
+                    Switch {
+                        on: on_share(),
+                        onclick: move |_| {
+                            let next = !*on_share.peek();
+                            on_share.set(next);
+                            Settings::update(move |settings| settings.compact_on_share = Some(next));
                         },
                     }
                 }

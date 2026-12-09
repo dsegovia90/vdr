@@ -7,12 +7,19 @@
 //! **The page's root element is here**, not in `main`, because it is where
 //! keys arrive (see `keys`) and the actions they trigger need the call.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use cameras::DeviceId;
 use dioxus_native::prelude::*;
 
 use super::device_menu::OpenMenu;
 use super::keys::{chord_of, use_keys_provider, use_settings_panel_provider};
+use super::layout::{Area, CompactView};
+use super::measure::Measure;
 use super::microphone::set_mic;
+use super::CompactIcon;
+use crate::settings::Settings;
 use super::tile::{UNDIMMED, dim_class};
 use super::{
     ConnectRow, ControlBar, CrosstalkLevel, DropdownOption, Names, OwnShare, ParticipantTile, RecentRoomList, Rooms,
@@ -41,10 +48,24 @@ struct Item {
     screen: bool,
     tile: bool,
     /// The card's size and placement: `layout::TILE` in rows, `SHARE` or
-    /// `STRIP` in share mode.
+    /// `STRIP` in share mode, `COMPACT` or `COMPACT_HIDDEN` in compact view.
     class: &'static str,
+    /// Compact view's placement (`layout::compact_style`); empty otherwise.
+    style: String,
+    /// Its index among the cards; `None` for a label.
+    index: Option<usize>,
     dim: &'static str,
     line_break: Option<&'static str>,
+}
+
+/// Compact view's two settings, as the Profile tab last set them: read by
+/// the page, written by the tab, saved by the tab.
+#[derive(Clone, Copy)]
+pub(super) struct CompactPrefs {
+    /// Our own tile is shown in compact view.
+    pub show_self: Signal<bool>,
+    /// Sharing our screen switches to compact view.
+    pub on_share: Signal<bool>,
 }
 
 #[component]
@@ -84,6 +105,62 @@ pub fn CallScreen() -> Element {
     use_context_provider(|| remote.transcripts.clone());
     let panel_open = (transcript.open)();
 
+    // **Compact view**: only our room, edge to edge (`layout::compact`).
+    // Local to this window, never saved, never told to anyone.
+    let mut view = use_signal(CompactView::default);
+    // The tile area's size, as the widget over it was last painted at.
+    let area = use_signal(|| None::<Area>);
+    let prefs = use_context_provider(|| {
+        let saved = Settings::load();
+        CompactPrefs {
+            show_self: Signal::new(saved.compact_shows_self()),
+            on_share: Signal::new(saved.compact_while_sharing()),
+        }
+    });
+    let compact = view().on();
+    // The shortcut, the bar's button and the corner's: the person's choice.
+    // Entering closes a person's menu, whose tile may be about to be hidden.
+    let toggle_compact = use_callback(move |()| {
+        let mut next = *view.peek();
+        next.toggle();
+        if next.on() {
+            let open = menu.peek().clone();
+            if open.as_deref().and_then(tile_menu::menu_owner).is_some() {
+                menu.set(None);
+            }
+        }
+        tracing::debug!("compact view {}", if next.on() { "on" } else { "off" });
+        view.set(next);
+    });
+    // **Normal again when the call ends**, and whatever a share had switched
+    // is forgotten with it.
+    use_effect(move || {
+        let over = !remote.status.read().is_cancellable();
+        if over && *view.peek() != CompactView::default() {
+            view.set(CompactView::default());
+        }
+    });
+    // **Our share starting or stopping**, as our own tile reports it, which
+    // is when the capture really opened, not when Share was pressed.
+    let OwnShare(own_share) = use_context::<OwnShare>();
+    let was_sharing = use_hook(|| Rc::new(Cell::new(false)));
+    use_effect(move || {
+        let (now, _) = own_share();
+        if was_sharing.replace(now) == now {
+            return;
+        }
+        let mut next = *view.peek();
+        if now {
+            next.share_started(*prefs.on_share.peek());
+        } else {
+            next.share_stopped();
+        }
+        if next != *view.peek() {
+            tracing::debug!("compact view {} as our share {}", if next.on() { "on" } else { "off" }, if now { "starts" } else { "stops" });
+            view.set(next);
+        }
+    });
+
     // The camera button and its shortcut, one path: the room hears of it
     // through our presence either way.
     let toggle_camera = use_callback({
@@ -112,7 +189,6 @@ pub fn CallScreen() -> Element {
     let all = remote.participants.read().clone();
     let (cameras, screens): (Vec<Participant>, Vec<Participant>) =
         all.into_iter().partition(|participant| participant.feed == Feed::Camera);
-    let OwnShare(own_share) = use_context::<OwnShare>();
     let (sharing, _) = own_share();
 
     // **One key press, one action, by the bar's own code paths.** Esc and
@@ -172,6 +248,12 @@ pub fn CallScreen() -> Element {
                     // allowed.
                     if on || (status.peek().is_connected() && share_available()) {
                         share::press(&share, on, menu);
+                    }
+                }
+                // Where its button is: on a call. Leaving it always works.
+                Action::CompactView => {
+                    if view.peek().on() || status.peek().is_connected() {
+                        toggle_compact.call(());
                     }
                 }
                 Action::Leave => {
@@ -309,6 +391,8 @@ pub fn CallScreen() -> Element {
             screen,
             tile: true,
             class: if panel_open { layout::TILE_PANEL } else { layout::TILE },
+            style: String::new(),
+            index: Some(index),
             dim: if mine { UNDIMMED } else { dim },
             line_break: None,
         }));
@@ -339,6 +423,8 @@ pub fn CallScreen() -> Element {
                 screen: false,
                 tile: false,
                 class: if panel_open { layout::TILE_PANEL } else { layout::TILE },
+                style: String::new(),
+                index: None,
                 dim: UNDIMMED,
                 line_break: None,
             });
@@ -378,6 +464,57 @@ pub fn CallScreen() -> Element {
             }
         }
     }
+    // **Compact view re-dresses the same list**: same keys, same order, every
+    // card still mounted, so turning it on or off moves nothing between
+    // parents and no tile loses what it has sampled. What it does not show is
+    // hidden; what it shows is placed absolutely.
+    if compact {
+        let info: Vec<layout::Card> = cards
+            .iter()
+            .enumerate()
+            .map(|(index, (peer, screen))| layout::Card {
+                here: room_of(index) == ours.as_deref(),
+                ours: peer.is_none(),
+                screen: *screen,
+            })
+            .collect();
+        let (shown_shares, shown_faces) = layout::compact_cards(&info, (prefs.show_self)());
+        let area = area();
+        let laid = layout::compact(shown_faces.len(), shown_shares.len(), layout::bounds(area));
+        let placed: std::collections::HashMap<usize, layout::Rect> = shown_shares
+            .iter()
+            .zip(&laid.shares)
+            .chain(shown_faces.iter().zip(&laid.faces))
+            .map(|(&index, &rect)| (index, rect))
+            .collect();
+        for item in &mut items {
+            item.line_break = None;
+            item.dim = UNDIMMED;
+            match item.index {
+                None => item.label = item.label.take().map(|(text, _)| (text, layout::LABEL_HIDDEN)),
+                Some(index) => match placed.get(&index) {
+                    Some(&rect) => {
+                        item.class = layout::COMPACT;
+                        item.style = layout::compact_style(rect, area);
+                    }
+                    None => item.class = layout::COMPACT_HIDDEN,
+                },
+            }
+        }
+    }
+    let container = if compact {
+        layout::COMPACT_CONTAINER
+    } else if panel_open {
+        layout::CONTAINER_PANEL
+    } else {
+        layout::CONTAINER
+    };
+    let root = if compact {
+        // `group`: the bar shows while the pointer is anywhere over it.
+        "group relative flex h-screen flex-col overflow-hidden outline-none"
+    } else {
+        "flex h-screen flex-col gap-4 overflow-hidden p-6 outline-none"
+    };
 
     rsx! {
         // `h-screen`, not `h-full`: a percentage height on the root never
@@ -390,7 +527,7 @@ pub fn CallScreen() -> Element {
         // keyboard for the shortcuts; see `keys`. `outline-none`, or holding
         // it would draw a ring round the whole window.
         div {
-            class: "flex h-screen flex-col gap-4 overflow-hidden p-6 outline-none",
+            class: root,
             tabindex: "-1",
             onmounted: move |event| focus.mounted(event.data()),
             onkeydown: on_key,
@@ -425,7 +562,10 @@ pub fn CallScreen() -> Element {
         // height is left.** `flex-1 min-h-0` inside the app's full-height
         // column is what makes it shrink to fit rather than push the page into
         // scrolling. The rows hug the middle; see `layout`.
-        div { class: if panel_open { layout::CONTAINER_PANEL } else { layout::CONTAINER }, style: sizing,
+        div { class: container, style: sizing,
+            // Its size, for compact view's arrangement. First, under the
+            // cards; it paints nothing.
+            Measure { area }
             // **Keyed, and that is the point of the id.** Without a key dioxus
             // may reuse the wrong component instance when the list reorders,
             // and two people's video swaps tiles. Each card's line break shares
@@ -448,6 +588,8 @@ pub fn CallScreen() -> Element {
                                     .map(|name| format!("{name} \u{b7} screen")),
                                 slot: participant.slot.clone(),
                                 class: item.class,
+                                style: item.style.clone(),
+                                compact,
                                 dim: item.dim,
                             }
                         } else {
@@ -455,6 +597,8 @@ pub fn CallScreen() -> Element {
                                 label: "You \u{b7} screen",
                                 slot: remote.share.preview(),
                                 class: item.class,
+                                style: item.style.clone(),
+                                compact,
                                 dim: item.dim,
                                 stop: {
                                     let share = remote.share.clone();
@@ -477,6 +621,8 @@ pub fn CallScreen() -> Element {
                                 stats: Some(participant.stats.clone()),
                                 who: participant.id.clone(),
                                 class: item.class,
+                                style: item.style.clone(),
+                                compact,
                                 dim: item.dim,
                                 local: remote.local.clone(),
                                 me: me.clone(),
@@ -497,6 +643,8 @@ pub fn CallScreen() -> Element {
                                 // and any constant will do.
                                 who: me.clone(),
                                 class: item.class,
+                                style: item.style.clone(),
+                                compact,
                                 dim: item.dim,
                                 local: remote.local.clone(),
                                 me: me.clone(),
@@ -511,8 +659,20 @@ pub fn CallScreen() -> Element {
                 }
             }
             // After the cards, beside them, in the room the padding leaves.
-            if panel_open {
+            // Not in compact view, where it would take the faces' width; it
+            // comes back with the normal view, and transcription itself goes
+            // on either way (the panel only shows it).
+            if panel_open && !compact {
                 TranscriptPanel {}
+            }
+            // **The way out that needs no hover**: always there in compact
+            // view, over the top-right card's corner, quiet until pointed at.
+            if compact {
+                button {
+                    class: "absolute right-1.5 top-1.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-black/50 text-white opacity-60 hover:opacity-100",
+                    onclick: move |_| toggle_compact.call(()),
+                    CompactIcon { on: true }
+                }
             }
         }
         ControlBar {
@@ -530,6 +690,9 @@ pub fn CallScreen() -> Element {
             metrics: remote.metrics.clone(),
             leave: remote.cancel,
             share: remote.share.clone(),
+            compact,
+            revealed: menu().as_deref().is_some_and(|open| tile_menu::menu_owner(open).is_none()),
+            on_compact: move |_| toggle_compact.call(()),
         }
         // Last, so it paints over everything, the video included.
         SettingsModal {

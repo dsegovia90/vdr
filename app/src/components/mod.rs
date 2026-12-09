@@ -25,7 +25,7 @@ mod transcript;
 pub use bar::ControlBar;
 pub use button::{Button, Size, Tone};
 pub use device_menu::{DeviceMenu, DropdownOption, MenuSection, use_open_menu_provider};
-pub use icons::{CameraIcon, CaretIcon, ChartIcon, CloseIcon, FlaskIcon, GearIcon, InfoIcon, KeyboardIcon, LeaveIcon, MicIcon, PersonIcon, PinIcon, ScreenIcon, SpeakerIcon, TopologyIcon, TranscribingIcon, TranscriptIcon, UpdateIcon};
+pub use icons::{CameraIcon, CaretIcon, ChartIcon, CloseIcon, CompactIcon, FlaskIcon, GearIcon, InfoIcon, KeyboardIcon, LeaveIcon, MicIcon, PersonIcon, PinIcon, ScreenIcon, SpeakerIcon, TopologyIcon, TranscribingIcon, TranscriptIcon, UpdateIcon};
 pub use keys::{KeyFocus, SettingsPanel};
 pub use call_screen::CallScreen;
 pub use connect::ConnectRow;
