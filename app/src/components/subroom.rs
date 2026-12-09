@@ -18,10 +18,12 @@ use dioxus_native::prelude::*;
 
 use super::{CaretIcon, SpeakerIcon};
 use super::device_menu::OpenMenu;
+use super::keys::Hotkeys;
 use crate::audio::{Controls, Crosstalk};
 use crate::net::PeerStats;
 use crate::settings::Settings;
-use crate::subrooms::{next_free_name, open_subrooms};
+use crate::hotkeys::Action;
+use crate::subrooms::{next_free_name, number_at, open_subrooms};
 
 /// This menu's name in the page's [`OpenMenu`].
 const NAME: &str = "subroom";
@@ -32,6 +34,11 @@ const NAME: &str = "subroom";
 /// slider row, which holds this, the percentage (`w-10`), the mute button
 /// (`w-8`) and two `gap-3`s.
 const TRACK: f64 = 160.0;
+
+/// A shortcut's hint at the end of a menu row: small and quiet, and see-through
+/// rather than a shade, so it reads on the selected row's blue as on the
+/// panel's black. Shared with the tile menu.
+pub(super) const HINT: &str = "ml-auto shrink-0 whitespace-nowrap pl-2 text-xs opacity-60";
 
 /// Everyone's subroom, keyed by endpoint id: `None` is the main room. One map
 /// for the page, written by each tile as it samples its person, and read here.
@@ -164,6 +171,13 @@ pub fn SubroomMenu(props: SubroomMenuProps) -> Element {
             current.set(None);
         }
     };
+    // The keys as bound now, not their defaults; none where unbound. The
+    // numbers come from the same order as the rows below, which is the one
+    // the keys use (`crate::subrooms`).
+    let Hotkeys(keymap) = use_context::<Hotkeys>();
+    let keymap = keymap();
+    let main_hint = keymap.chord(Action::MainRoom).map(|chord| chord.hint());
+    let new_hint = keymap.chord(Action::NewSubroom).map(|chord| chord.hint());
     let new_name = next_free_name(&subrooms.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
 
     let set_volume = {
@@ -242,7 +256,7 @@ pub fn SubroomMenu(props: SubroomMenuProps) -> Element {
                     if subrooms.is_empty() {
                         div { class: "px-2.5 py-2 text-sm text-neutral-500", "None open" }
                     }
-                    for (name, members) in subrooms.iter() {
+                    for (position, (name, members)) in subrooms.iter().enumerate() {
                         div {
                             key: "{name}",
                             class: if mine.as_ref() == Some(name) {
@@ -258,27 +272,36 @@ pub fn SubroomMenu(props: SubroomMenuProps) -> Element {
                             // Both come off the wire, so both may be long.
                             span { class: "max-w-28 shrink-0 truncate", "{name}" }
                             span { class: "min-w-0 truncate text-xs opacity-70", {who(members, &props.me, &names)} }
+                            if let Some(hint) = number_at(position).and_then(|n| keymap.digit(n)) {
+                                span { class: HINT, {hint.hint()} }
+                            }
                         }
                     }
                     div {
                         class: if mine.is_none() {
-                            "cursor-pointer rounded px-2.5 py-2 text-sm bg-blue-600 text-white"
+                            "cursor-pointer flex flex-row items-center gap-2 rounded px-2.5 py-2 text-sm bg-blue-600 text-white"
                         } else {
-                            "cursor-pointer rounded px-2.5 py-2 text-sm text-neutral-200 hover:bg-neutral-800"
+                            "cursor-pointer flex flex-row items-center gap-2 rounded px-2.5 py-2 text-sm text-neutral-200 hover:bg-neutral-800"
                         },
                         onclick: {
                             let mut join = join.clone();
                             move |_| join(None)
                         },
-                        "Main room"
+                        span { "Main room" }
+                        if let Some(hint) = main_hint {
+                            span { class: HINT, "{hint}" }
+                        }
                     }
                     div {
-                        class: "cursor-pointer rounded px-2.5 py-2 text-sm text-neutral-400 hover:bg-neutral-800",
+                        class: "cursor-pointer flex flex-row items-center gap-2 rounded px-2.5 py-2 text-sm text-neutral-400 hover:bg-neutral-800",
                         onclick: {
                             let mut join = join.clone();
                             move |_| join(Some(new_name.clone()))
                         },
-                        "New subroom"
+                        span { "New subroom" }
+                        if let Some(hint) = new_hint {
+                            span { class: HINT, "{hint}" }
+                        }
                     }
                     div { class: "my-1 h-px bg-neutral-800" }
                     div { class: "px-2.5 pb-1 pt-1.5 text-xs text-neutral-500", "Everyone outside my subroom" }

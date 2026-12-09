@@ -21,7 +21,10 @@ use super::{
 };
 use crate::audio::use_shared_microphones;
 use crate::camera::{FrameSlot, Mirror, use_camera_choice};
-use crate::hotkeys::Action;
+use super::subroom::join;
+use super::tile_menu::{self, Item as MenuItem};
+use crate::hotkeys::{Action, digit_of};
+use crate::subrooms::{join_by_number, next_free_name, open_subrooms};
 use crate::net::{Feed, Participant, share_available, use_remote};
 
 /// One child of the tile area, in order: a group's label, or a card with the
@@ -123,6 +126,7 @@ pub fn CallScreen() -> Element {
         let share = remote.share.clone();
         let status = remote.status;
         let cancel = remote.cancel;
+        let me_signal = remote.me;
         move |event: KeyboardEvent| {
             if event.is_auto_repeating() {
                 return;
@@ -176,6 +180,50 @@ pub fn CallScreen() -> Element {
                     }
                 }
                 Action::OpenSettings => panel.show(),
+                // **The room keys act where the subroom button is shown**:
+                // on a call. Each does what its row in that menu does.
+                Action::MainRoom | Action::NewSubroom | Action::JoinSubroom => {
+                    if !status.peek().is_connected() {
+                        return;
+                    }
+                    let me = me_signal.peek().clone().unwrap_or_default();
+                    // Read into locals: `join` writes this signal.
+                    let map = rooms.peek().clone();
+                    let ours = map.get(&me).cloned().flatten();
+                    let open = open_subrooms(&map);
+                    let to = match action {
+                        Action::MainRoom => ours.is_some().then_some(None),
+                        Action::NewSubroom => {
+                            let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+                            Some(Some(next_free_name(&names)))
+                        }
+                        // Nothing for the room we are in or a number with none.
+                        _ => digit_of(chord.key).and_then(|n| join_by_number(&open, ours.as_deref(), n)).map(Some),
+                    };
+                    if let Some(room) = to {
+                        tracing::info!("shortcut: to {}", room.as_deref().unwrap_or("the main room"));
+                        join(&local, rooms, &me, room);
+                    }
+                }
+                // **Only while a person's menu is open, on that person**, and
+                // only when the menu offers the item.
+                Action::TileJoin | Action::TileInvite => {
+                    let open_menu = menu.peek().clone();
+                    let Some(who) = open_menu.as_deref().and_then(tile_menu::menu_owner) else { return };
+                    let me = me_signal.peek().clone().unwrap_or_default();
+                    let map = rooms.peek().clone();
+                    let theirs = map.get(who).cloned().flatten();
+                    let ours = map.get(&me).cloned().flatten();
+                    let offered = tile_menu::items(theirs.as_deref(), ours.as_deref(), false, None);
+                    let item = offered.into_iter().find(|item| match action {
+                        Action::TileJoin => matches!(item, MenuItem::Join(_)),
+                        _ => *item == MenuItem::Invite,
+                    });
+                    if let Some(item) = item {
+                        tile_menu::act(&item, &local, rooms, &me, who);
+                        menu.set(None);
+                    }
+                }
             }
         }
     };

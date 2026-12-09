@@ -27,6 +27,9 @@ const HOUSE: [&str; 20] = [
     "Lounge", "Nursery", "Pantry", "Porch", "Shed", "Study", "Sunroom", "Treehouse", "Veranda", "Workshop",
 ];
 
+/// How many subrooms have a number: the digits 1 to 9.
+pub const NUMBERED: u8 = 9;
+
 /// The number in a fallback name, "Room 3" -> 3.
 fn number(name: &str) -> Option<u32> {
     name.strip_prefix("Room ")?.parse().ok()
@@ -87,6 +90,26 @@ pub fn open_subrooms(rooms: &BTreeMap<String, Option<String>>) -> Vec<(String, V
     let mut open: Vec<_> = by_name.into_iter().collect();
     open.sort_by(|(a, _), (b, _)| room_order(a).cmp(&room_order(b)));
     open
+}
+
+/// The shortcut number of the subroom at `position` (from 0) in
+/// [`open_subrooms`]' order: 1 to [`NUMBERED`], and none past it.
+pub fn number_at(position: usize) -> Option<u8> {
+    u8::try_from(position + 1).ok().filter(|n| *n <= NUMBERED)
+}
+
+/// The subroom whose number is `n`, if one has it.
+pub fn by_number(open: &[(String, Vec<String>)], n: u8) -> Option<&str> {
+    open.iter()
+        .enumerate()
+        .find(|(position, _)| number_at(*position) == Some(n))
+        .map(|(_, (name, _))| name.as_str())
+}
+
+/// Where the key for subroom `n` takes us, given where we are: nowhere when no
+/// subroom has that number or we are in it already.
+pub fn join_by_number(open: &[(String, Vec<String>)], ours: Option<&str>, n: u8) -> Option<String> {
+    by_number(open, n).filter(|name| Some(*name) != ours).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -165,5 +188,46 @@ mod tests {
         let mut taken: Vec<&str> = HOUSE.iter().copied().filter(|name| *name != "Loft").collect();
         taken.extend(open.iter().map(|(n, _)| n.as_str()));
         assert_eq!(next_free_name(&taken), "Loft", "and its name is free again");
+    }
+
+    #[test]
+    fn numbers_follow_the_listed_order() {
+        let open = open_subrooms(&map(&[("a", Some("Room 2")), ("b", Some("Loft")), ("c", Some("Attic"))]));
+        assert_eq!(by_number(&open, 1), Some("Attic"));
+        assert_eq!(by_number(&open, 2), Some("Loft"));
+        assert_eq!(by_number(&open, 3), Some("Room 2"));
+        assert_eq!(by_number(&open, 4), None, "a number with no room");
+        assert_eq!(by_number(&open, 0), None);
+    }
+
+    #[test]
+    fn everyone_numbers_the_same_set_of_names_alike() {
+        // Who is in which room, and who we are, change nothing: only the names.
+        let one = open_subrooms(&map(&[("a", Some("Shed")), ("b", Some("Attic")), ("c", None)]));
+        let two = open_subrooms(&map(&[("z", Some("Attic")), ("y", Some("Attic")), ("x", Some("Shed"))]));
+        for n in 1..=NUMBERED {
+            assert_eq!(by_number(&one, n), by_number(&two, n));
+        }
+    }
+
+    #[test]
+    fn only_the_first_nine_have_numbers() {
+        assert_eq!(number_at(0), Some(1));
+        assert_eq!(number_at(8), Some(9));
+        assert_eq!(number_at(9), None);
+        let rooms: Vec<(String, Option<String>)> =
+            (1..=12).map(|n| (format!("p{n}"), Some(format!("Room {n}")))).collect();
+        let open = open_subrooms(&rooms.into_iter().collect());
+        assert_eq!(by_number(&open, 9), Some("Room 9"));
+        assert!((1..=NUMBERED).all(|n| by_number(&open, n) != Some("Room 10")));
+    }
+
+    #[test]
+    fn the_room_we_are_in_and_a_missing_number_do_nothing() {
+        let open = open_subrooms(&map(&[("a", Some("Attic")), ("b", Some("Loft"))]));
+        assert_eq!(join_by_number(&open, None, 2).as_deref(), Some("Loft"));
+        assert_eq!(join_by_number(&open, Some("Attic"), 2).as_deref(), Some("Loft"));
+        assert_eq!(join_by_number(&open, Some("Loft"), 2), None, "already there");
+        assert_eq!(join_by_number(&open, None, 3), None, "no third room");
     }
 }
