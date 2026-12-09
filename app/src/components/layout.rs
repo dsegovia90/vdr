@@ -58,6 +58,15 @@
 //! So [`TILE_PANEL`] and the panel's line breaks are [`TILE`] and the plain
 //! ones with `md:` and `xl:` moved up by [`PANEL_PX`], as whole literals; a
 //! test holds the two tables to each other.
+//!
+//! **Compact view** is not a table of breakpoints. It shows only my room,
+//! edge to edge, in a window that is often small and oddly shaped, and the
+//! best rows and columns depend on that shape. So the area is measured (a
+//! widget is told its size on every paint, `measure.rs`), the boxes are
+//! worked out here in device pixels ([`compact`]), and each card is placed
+//! absolutely with an inline `style` ([`compact_style`]). The cards and
+//! labels of the rows mode are all still there, hidden by class, so the
+//! switch never mounts or unmounts one ([`CompactView`] is the switch).
 
 use std::collections::BTreeMap;
 
@@ -281,6 +290,301 @@ pub(super) fn break_after(cols: [usize; 3], count: usize, position: usize, panel
         (false, true, false) => Some("hidden md:block xl:hidden basis-full h-0"),
         (false, false, true) => Some("hidden xl:block basis-full h-0"),
         (false, false, false) => None,
+    }
+}
+
+/// The area in compact view: no gaps, nothing in flow. Every card in it is
+/// [`COMPACT`] or [`COMPACT_HIDDEN`], and the labels and line breaks are
+/// hidden.
+pub(super) const COMPACT_CONTAINER: &str = "relative w-full min-h-0 flex-1 overflow-hidden";
+
+/// A card compact view shows: out of flow, placed by its inline `style`
+/// ([`compact_style`]). Square, touching its neighbours.
+pub(super) const COMPACT: &str = "absolute";
+
+/// A card compact view does not show: someone outside my room, our own share,
+/// our own camera unless asked for. Hidden, never removed: a tile samples its
+/// person for the whole page (their room, their name), and our own tile is
+/// where the page learns that we share.
+pub(super) const COMPACT_HIDDEN: &str = "hidden";
+
+/// The tile area as a widget is painted at it (`measure.rs`): device pixels,
+/// and the scale back to CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Area {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+/// A box in whole CSS pixels from the area's top-left corner.
+///
+/// **Whole CSS pixels, so neighbours share one edge exactly.** Edges are
+/// rounded once each, cumulatively ([`edge`]), and a box's width is the
+/// difference of two of them, so one card's `left + width` is the next card's
+/// `left` to the bit. Layout runs in CSS pixels (blitz multiplies by the scale
+/// only to paint), and whole numbers survive its `f32` arithmetic at any
+/// scale, where `x / 1.5` would not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What compact view lays out against before the area is first measured, or
+/// while it measures nothing (a minimised window): a 16:9 stand-in, whose
+/// boxes go out as percentages ([`compact_style`]), so the cards fill whatever
+/// the area really is and none waits at 0x0 for a paint that never comes.
+const STAND_IN: Rect = Rect { x: 0, y: 0, width: 1600, height: 900 };
+
+/// The area to lay out in: measured, in CSS pixels, or [`STAND_IN`].
+pub(super) fn bounds(area: Option<Area>) -> Rect {
+    match measured(area) {
+        Some((width, height)) => Rect { x: 0, y: 0, width, height },
+        None => STAND_IN,
+    }
+}
+
+/// The measured area in whole CSS pixels, when it is something.
+fn measured(area: Option<Area>) -> Option<(u32, u32)> {
+    let area = area?;
+    if !area.scale.is_finite() || area.scale <= 0.0 {
+        return None;
+    }
+    let css = |device: u32| (f64::from(device) / area.scale).floor() as u32;
+    let (width, height) = (css(area.width), css(area.height));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// A card's inline `style` in compact view: pixels once the area is measured,
+/// percentages of [`STAND_IN`] until then.
+pub(super) fn compact_style(rect: Rect, area: Option<Area>) -> String {
+    if measured(area).is_some() {
+        return format!(
+            "left:{}px;top:{}px;width:{}px;height:{}px",
+            rect.x, rect.y, rect.width, rect.height
+        );
+    }
+    let across = |v: u32| f64::from(v) * 100.0 / f64::from(STAND_IN.width);
+    let down = |v: u32| f64::from(v) * 100.0 / f64::from(STAND_IN.height);
+    format!(
+        "left:{}%;top:{}%;width:{}%;height:{}%",
+        across(rect.x),
+        down(rect.y),
+        across(rect.width),
+        down(rect.height)
+    )
+}
+
+/// The `i`th of `n` edges across `length`, rounded to the nearest pixel.
+/// Every box between two edges is built from these, never from a width, so
+/// the rounding never adds up to a gap or an overlap: edge `n` is `length`.
+fn edge(length: u32, i: usize, n: usize) -> u32 {
+    let n = n.max(1) as u64;
+    ((u64::from(length) * i as u64 + n / 2) / n) as u32
+}
+
+/// `n` cards in `rows` rows as evenly as possible, fuller rows first: five in
+/// three rows is 2, 2, 1.
+fn spread(n: usize, rows: usize) -> Vec<usize> {
+    let rows = rows.max(1);
+    let (base, extra) = (n / rows, n % rows);
+    (0..rows).map(|row| base + usize::from(row < extra)).collect()
+}
+
+/// How far a box's shape is from 16:9, the camera's: zero at 16:9, the same
+/// either side for a box twice as wide or twice as tall.
+fn off_video(width: f64, height: f64) -> f64 {
+    ((width / height) / (16.0 / 9.0)).ln().abs()
+}
+
+/// How many cards go in each row, for `n` faces in a `width` x `height` box,
+/// and how large the faces come out.
+///
+/// **The largest face wins**: of every column count, the one whose smallest
+/// card has the largest shorter side, which is the largest square of face
+/// shown uncropped (a camera is cropped to fill its card, and a face is in
+/// the middle of the picture). A tie goes to the cards nearest the camera's
+/// shape. Rows are filled evenly and a short row's cards widen to fill it, so
+/// nothing is left empty.
+fn arrangement(n: usize, width: u32, height: u32) -> (Vec<usize>, f64) {
+    let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let mut best: Option<(Vec<usize>, f64, f64)> = None;
+    for columns in 1..=n.max(1) {
+        let rows = spread(n, n.div_ceil(columns));
+        let tall = h / rows.len() as f64;
+        let face = rows
+            .iter()
+            .map(|&k| (w / k.max(1) as f64).min(tall))
+            .fold(f64::INFINITY, f64::min);
+        let shape = off_video(w / rows[0].max(1) as f64, tall);
+        let better = match &best {
+            None => true,
+            Some((_, score, off)) => face > score + 1e-9 || ((face - score).abs() <= 1e-9 && shape < off - 1e-9),
+        };
+        if better {
+            best = Some((rows, face, shape));
+        }
+    }
+    best.map_or((Vec::new(), 0.0), |(rows, face, _)| (rows, face))
+}
+
+/// `rows` of cards edge to edge inside `within`.
+fn place(rows: &[usize], within: Rect) -> Vec<Rect> {
+    let mut boxes = Vec::new();
+    for (row, &count) in rows.iter().enumerate() {
+        let top = within.y + edge(within.height, row, rows.len());
+        let bottom = within.y + edge(within.height, row + 1, rows.len());
+        for column in 0..count {
+            let left = within.x + edge(within.width, column, count);
+            let right = within.x + edge(within.width, column + 1, count);
+            boxes.push(Rect { x: left, y: top, width: right - left, height: bottom - top });
+        }
+    }
+    boxes
+}
+
+/// `n` faces packed edge to edge inside `within` ([`arrangement`]).
+fn pack(n: usize, within: Rect) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    place(&arrangement(n, within.width, within.height).0, within)
+}
+
+/// The shares' boxes: split equally, as in share mode ([`share_grid`]), a
+/// short last row widened to fill.
+fn share_boxes(n: usize, within: Rect) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let (columns, rows) = share_grid(n);
+    let mut counts = vec![columns; rows.saturating_sub(1)];
+    counts.push(n - columns * rows.saturating_sub(1));
+    place(&counts, within)
+}
+
+/// The share strip's share of the side it is taken from, at least and at
+/// most: thinner and the faces are stamps, thicker and the screen is.
+const STRIP_MIN: f64 = 0.2;
+const STRIP_MAX: f64 = 0.4;
+
+/// `whole` split into the share's part and the faces' strip, the strip along
+/// the right (`right`) or the bottom. The strip is what a 16:9 screen shown
+/// whole would leave, within [`STRIP_MIN`] and [`STRIP_MAX`].
+fn split(whole: Rect, right: bool) -> (Rect, Rect) {
+    let (w, h) = (f64::from(whole.width), f64::from(whole.height));
+    if right {
+        let strip = (w - h * 16.0 / 9.0).clamp(w * STRIP_MIN, w * STRIP_MAX).round() as u32;
+        let main = Rect { width: whole.width - strip, ..whole };
+        (main, Rect { x: whole.x + main.width, width: strip, ..whole })
+    } else {
+        let strip = (h - w * 9.0 / 16.0).clamp(h * STRIP_MIN, h * STRIP_MAX).round() as u32;
+        let main = Rect { height: whole.height - strip, ..whole };
+        (main, Rect { y: whole.y + main.height, height: strip, ..whole })
+    }
+}
+
+/// Compact view's boxes, for `shares` shared screens and `faces` cameras.
+#[derive(Debug, PartialEq)]
+pub(super) struct Compact {
+    pub shares: Vec<Rect>,
+    pub faces: Vec<Rect>,
+}
+
+/// Lays out compact view in `whole`.
+///
+/// Faces alone are packed edge to edge ([`arrangement`]). **With a share**,
+/// the share takes the main part, shown whole, and the faces are packed into
+/// a strip along whichever edge gives them the larger faces, the right on a
+/// tie ([`split`]): a wide window puts them beside the screen, a tall one
+/// under it. A share and no faces takes everything.
+pub(super) fn compact(faces: usize, shares: usize, whole: Rect) -> Compact {
+    if shares == 0 || faces == 0 {
+        return Compact { shares: share_boxes(shares, whole), faces: pack(faces, whole) };
+    }
+    let beside = split(whole, true);
+    let under = split(whole, false);
+    let face = |strip: Rect| arrangement(faces, strip.width, strip.height).1;
+    let (main, strip) = if face(beside.1) >= face(under.1) { beside } else { under };
+    Compact { shares: share_boxes(shares, main), faces: pack(faces, strip) }
+}
+
+/// A card, for deciding what compact view shows.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Card {
+    /// Its person is in my room.
+    pub here: bool,
+    /// It is ours: our camera or our share.
+    pub ours: bool,
+    /// A shared screen rather than a camera.
+    pub screen: bool,
+}
+
+/// Which cards compact view shows, by index: the shares, then the faces,
+/// each in card order.
+///
+/// Only my room. Our own share never (we can see our screen); our own camera
+/// only with `show_self`. **Never nothing**: alone with our own camera
+/// hidden, it is shown after all, rather than an empty window.
+pub(super) fn compact_cards(cards: &[Card], show_self: bool) -> (Vec<usize>, Vec<usize>) {
+    let shown = |card: &Card| card.here && !(card.ours && (card.screen || !show_self));
+    let pick = |screen: bool| -> Vec<usize> {
+        cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| card.screen == screen && shown(card))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let (shares, mut faces) = (pick(true), pick(false));
+    if shares.is_empty() && faces.is_empty() {
+        faces.extend(cards.iter().position(|card| card.ours && !card.screen));
+    }
+    (shares, faces)
+}
+
+/// Whether compact view is on, and whether starting a share turned it on.
+///
+/// **A share started switches to compact; stopping it switches back, unless
+/// the person had a say in between.** A toggle by hand during the share
+/// forgets the switch, so stopping changes nothing; so does a share that
+/// starts while compact is already on. Local only, never saved: the page
+/// resets it (to [`Default`], off) when the call ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CompactView {
+    on: bool,
+    /// Turned on by a share starting, and not touched since.
+    switched: bool,
+}
+
+impl CompactView {
+    pub(super) fn on(self) -> bool {
+        self.on
+    }
+
+    /// The shortcut or a button: the person's choice, which stands.
+    pub(super) fn toggle(&mut self) {
+        self.on = !self.on;
+        self.switched = false;
+    }
+
+    /// We started sharing; `auto` is the setting that switches.
+    pub(super) fn share_started(&mut self, auto: bool) {
+        if auto && !self.on {
+            self.on = true;
+            self.switched = true;
+        }
+    }
+
+    /// We stopped sharing.
+    pub(super) fn share_stopped(&mut self) {
+        if self.switched {
+            self.on = false;
+            self.switched = false;
+        }
     }
 }
 
@@ -530,5 +834,239 @@ mod tests {
     #[test]
     fn the_container_leaves_the_panel_its_width() {
         assert_eq!(CONTAINER_PANEL, format!("{CONTAINER} pr-[{PANEL_PX}px]"));
+    }
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    fn area(width: u32, height: u32) -> Rect {
+        rect(0, 0, width, height)
+    }
+
+    /// Cards in each row, top to bottom.
+    fn rows_of(boxes: &[Rect]) -> Vec<usize> {
+        let mut rows: Vec<(u32, usize)> = Vec::new();
+        for b in boxes {
+            match rows.last_mut() {
+                Some((top, count)) if *top == b.y => *count += 1,
+                _ => rows.push((b.y, 1)),
+            }
+        }
+        rows.into_iter().map(|(_, count)| count).collect()
+    }
+
+    /// Every pixel of `within` is in exactly one box.
+    fn tiles_exactly(boxes: &[Rect], within: Rect) {
+        let covered: u64 = boxes.iter().map(|b| u64::from(b.width) * u64::from(b.height)).sum();
+        assert_eq!(covered, u64::from(within.width) * u64::from(within.height), "{boxes:?}");
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(a.x >= within.x && a.y >= within.y, "{a:?} starts outside {within:?}");
+            assert!(a.x + a.width <= within.x + within.width && a.y + a.height <= within.y + within.height, "{a:?} leaves {within:?}");
+            for b in &boxes[i + 1..] {
+                let apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+                assert!(apart, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn three_in_a_wide_short_window_are_one_row() {
+        // 480x270: a column scores 90, two columns 135, a row of three 160.
+        let laid = compact(3, 0, area(480, 270));
+        assert_eq!(laid.faces, [rect(0, 0, 160, 270), rect(160, 0, 160, 270), rect(320, 0, 160, 270)]);
+    }
+
+    #[test]
+    fn five_in_a_tall_narrow_window_are_two_columns() {
+        // 300x700: a column scores 140, two columns 150 (rows 2, 2, 1).
+        let laid = compact(5, 0, area(300, 700));
+        assert_eq!(rows_of(&laid.faces), [2, 2, 1]);
+        assert_eq!(laid.faces[0], rect(0, 0, 150, 233));
+        assert_eq!(laid.faces[4], rect(0, 467, 300, 233), "the short row widens");
+        tiles_exactly(&laid.faces, area(300, 700));
+    }
+
+    #[test]
+    fn one_face_fills_the_area() {
+        for (w, h) in [(480, 270), (300, 700), (1, 1)] {
+            assert_eq!(compact(1, 0, area(w, h)).faces, [area(w, h)]);
+        }
+    }
+
+    #[test]
+    fn two_faces_sit_side_by_side_when_wide_and_stacked_when_tall() {
+        assert_eq!(compact(2, 0, area(800, 300)).faces, [rect(0, 0, 400, 300), rect(400, 0, 400, 300)]);
+        assert_eq!(compact(2, 0, area(300, 800)).faces, [rect(0, 0, 300, 400), rect(0, 400, 300, 400)]);
+    }
+
+    #[test]
+    fn a_very_wide_window_is_one_row_and_a_very_tall_one_one_column() {
+        assert_eq!(rows_of(&compact(4, 0, area(1600, 200)).faces), [4]);
+        assert_eq!(rows_of(&compact(4, 0, area(200, 1600)).faces), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_shape_nearest_the_camera() {
+        // 4 in a square: 2x2 (cards 200x200) or 4 in a row (100x400) or a
+        // column (400x100); 2x2 has the largest face and wins outright.
+        assert_eq!(rows_of(&compact(4, 0, area(400, 400)).faces), [2, 2]);
+        // 2 in 200x200: side by side (100x200) and stacked (200x100) both
+        // show a face 100 across; stacked is the nearer 16:9.
+        assert_eq!(rows_of(&compact(2, 0, area(200, 200)).faces), [1, 1]);
+    }
+
+    #[test]
+    fn edges_are_shared_and_nothing_is_left_over() {
+        for n in 1..=13 {
+            for (w, h) in [(480, 270), (300, 700), (1001, 333), (97, 1013), (1920, 1080), (7, 5)] {
+                let laid = compact(n, 0, area(w, h));
+                assert_eq!(laid.faces.len(), n);
+                tiles_exactly(&laid.faces, area(w, h));
+            }
+        }
+    }
+
+    #[test]
+    fn no_faces_lay_out_nothing() {
+        assert_eq!(compact(0, 0, area(480, 270)), Compact { shares: vec![], faces: vec![] });
+    }
+
+    #[test]
+    fn a_share_in_a_wide_window_puts_the_faces_beside_it() {
+        // 480x270 is 16:9: the screen would leave nothing spare, so the strip
+        // is its least, a fifth of the width; beside scores 96, under 54.
+        let laid = compact(2, 1, area(480, 270));
+        assert_eq!(laid.shares, [rect(0, 0, 384, 270)]);
+        assert_eq!(laid.faces, [rect(384, 0, 96, 135), rect(384, 135, 96, 135)]);
+    }
+
+    #[test]
+    fn a_share_in_a_tall_window_puts_the_faces_under_it() {
+        // 400x600: a 16:9 screen leaves 375 below, capped at 40%, 240.
+        let laid = compact(2, 1, area(400, 600));
+        assert_eq!(laid.shares, [rect(0, 0, 400, 360)]);
+        assert_eq!(laid.faces, [rect(0, 360, 200, 240), rect(200, 360, 200, 240)]);
+    }
+
+    #[test]
+    fn a_share_and_faces_cover_the_area_between_them() {
+        for (w, h) in [(480, 270), (400, 600), (1280, 400), (333, 999)] {
+            for shares in 1..=4 {
+                for faces in 0..=5 {
+                    let laid = compact(faces, shares, area(w, h));
+                    assert_eq!((laid.shares.len(), laid.faces.len()), (shares, faces));
+                    let all: Vec<Rect> = laid.shares.iter().chain(&laid.faces).copied().collect();
+                    tiles_exactly(&all, area(w, h));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_alone_takes_everything() {
+        assert_eq!(compact(0, 1, area(480, 270)).shares, [area(480, 270)]);
+    }
+
+    #[test]
+    fn an_unmeasured_area_is_a_sixteen_by_nine_stand_in_in_percent() {
+        assert_eq!(bounds(None), STAND_IN);
+        let zero = Some(Area { width: 0, height: 0, scale: 2.0 });
+        assert_eq!(bounds(zero), STAND_IN, "a minimised window measures nothing");
+        let broken = Some(Area { width: 800, height: 600, scale: 0.0 });
+        assert_eq!(bounds(broken), STAND_IN);
+        let laid = compact(2, 0, bounds(None));
+        assert_eq!(compact_style(laid.faces[1], None), "left:50%;top:0%;width:50%;height:100%");
+        assert!(laid.faces.iter().all(|b| b.width > 0 && b.height > 0));
+    }
+
+    #[test]
+    fn a_measured_area_is_whole_css_pixels() {
+        let retina = Some(Area { width: 961, height: 540, scale: 2.0 });
+        assert_eq!(bounds(retina), area(480, 270));
+        assert_eq!(compact_style(rect(160, 0, 160, 270), retina), "left:160px;top:0px;width:160px;height:270px");
+        let odd = Some(Area { width: 1500, height: 900, scale: 1.5 });
+        assert_eq!(bounds(odd), area(1000, 600));
+    }
+
+    #[test]
+    fn compact_shows_only_my_room() {
+        let card = |here, ours, screen| Card { here, ours, screen };
+        // Me, my share, a (here), a's share, b (elsewhere), b's share.
+        let cards = [
+            card(true, true, false),
+            card(true, true, true),
+            card(true, false, false),
+            card(true, false, true),
+            card(false, false, false),
+            card(false, false, true),
+        ];
+        assert_eq!(compact_cards(&cards, false), (vec![3], vec![2]));
+        assert_eq!(compact_cards(&cards, true), (vec![3], vec![0, 2]), "our own camera when asked for");
+    }
+
+    #[test]
+    fn compact_is_never_empty() {
+        let alone = [Card { here: true, ours: true, screen: false }, Card { here: true, ours: true, screen: true }];
+        assert_eq!(compact_cards(&alone, false), (vec![], vec![0]), "our own camera after all, never our share");
+        // Everyone else in another room.
+        let apart = [Card { here: true, ours: true, screen: false }, Card { here: false, ours: false, screen: false }];
+        assert_eq!(compact_cards(&apart, false), (vec![], vec![0]));
+    }
+
+    #[test]
+    fn starting_a_share_switches_and_stopping_switches_back() {
+        let mut view = CompactView::default();
+        view.share_started(true);
+        assert!(view.on());
+        view.share_stopped();
+        assert!(!view.on());
+    }
+
+    #[test]
+    fn with_the_setting_off_a_share_changes_nothing() {
+        let mut view = CompactView::default();
+        view.share_started(false);
+        assert!(!view.on());
+        view.share_stopped();
+        assert!(!view.on());
+    }
+
+    #[test]
+    fn a_toggle_during_a_share_stands_when_it_stops() {
+        // Off by hand during the share: stays off.
+        let mut view = CompactView::default();
+        view.share_started(true);
+        view.toggle();
+        assert!(!view.on());
+        view.share_stopped();
+        assert!(!view.on());
+        // Off and on again by hand: stays on.
+        let mut view = CompactView::default();
+        view.share_started(true);
+        view.toggle();
+        view.toggle();
+        view.share_stopped();
+        assert!(view.on(), "their choice, not the share's");
+        // Switched by hand while the setting kept it off: stays on.
+        let mut view = CompactView::default();
+        view.share_started(false);
+        view.toggle();
+        view.share_stopped();
+        assert!(view.on());
+    }
+
+    #[test]
+    fn a_share_started_while_compact_leaves_it_compact() {
+        let mut view = CompactView::default();
+        view.toggle();
+        view.share_started(true);
+        view.share_stopped();
+        assert!(view.on());
+    }
+
+    #[test]
+    fn the_default_view_is_normal() {
+        assert!(!CompactView::default().on());
     }
 }
