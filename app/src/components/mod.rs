@@ -9,6 +9,7 @@ mod device_menu;
 mod icons;
 mod keys;
 mod layout;
+mod measure;
 mod microphone;
 mod participant;
 mod recent;
