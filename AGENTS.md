@@ -519,6 +519,7 @@ focus.
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
+| `subrooms.rs` | subrooms as names: which are open, the one order the panel, the tile groups and the shortcuts all use (it depends on the set of names alone, so everyone sees the same), the name a new one takes (pure) |
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
@@ -562,7 +563,7 @@ focus.
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.
 
-`cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
+`cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
 `update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.
