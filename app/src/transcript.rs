@@ -12,6 +12,13 @@
 //! late line older than everything kept goes the same way. The file is the
 //! whole record; this is a view of its end.
 //!
+//! **Each speaker's name has a colour, given in the order people first
+//! speak**: the first peer heard takes the first of [`COLOURS`], the next
+//! the second, round again past the last. Nothing is drawn by chance, so two
+//! people share a colour only once more than [`COLOURS`] have spoken. It is
+//! per join and per machine, and our own lines keep their own colour, which
+//! is not one of these.
+//!
 //! **A range is held by line, not by position**: an insert moves positions,
 //! and a line said between the two ends that arrives late belongs in it.
 
@@ -23,6 +30,10 @@ use crate::transcribe::worker::{Line, Status};
 
 /// The most lines the panel keeps.
 pub const CAP: usize = 2000;
+
+/// How many colours speakers' names are told apart by; the panel holds the
+/// classes.
+pub const COLOURS: usize = 8;
 
 /// How near its bottom, in pixels, the pane still counts as following: a
 /// scroll that stops a few pixels short is not a decision to read back.
@@ -42,6 +53,9 @@ pub struct Lines {
     next: u64,
     /// Lines let go to stay within the cap.
     trimmed: u64,
+    /// The peers who have spoken, in the order they first did. Kept past
+    /// the cap, so nobody changes colour when their first line goes.
+    speakers: Vec<String>,
 }
 
 impl Lines {
@@ -57,6 +71,9 @@ impl Lines {
             // first to go.
             self.trimmed += 1;
             return;
+        }
+        if !line.own && !self.speakers.contains(&line.id) {
+            self.speakers.push(line.id.clone());
         }
         let id = self.next;
         self.next += 1;
@@ -80,16 +97,26 @@ impl Lines {
         self.trimmed
     }
 
+    /// Which of the [`COLOURS`] a line's speaker has; `None` for our own
+    /// lines.
+    pub fn colour(&self, line: &Line) -> Option<usize> {
+        if line.own {
+            return None;
+        }
+        self.speakers.iter().position(|id| *id == line.id).map(|at| at % COLOURS)
+    }
+
     /// Where the line with `id` is now.
     pub fn position(&self, id: u64) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id == id)
     }
 
-    /// Everything gone, as at a new join. Ids keep counting, so a range
+    /// Everything gone, as at a new join, colours included. Ids keep counting, so a range
     /// held from before can never match a new line.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.trimmed = 0;
+        self.speakers.clear();
     }
 }
 
@@ -206,6 +233,57 @@ mod tests {
             name: Some("Ana".to_string()),
             text: text.to_string(),
         }
+    }
+
+    fn said_by(id: &str, at: u64) -> Line {
+        Line { id: id.to_string(), ..line(at, "x") }
+    }
+
+    #[test]
+    fn speakers_take_colours_in_the_order_they_first_speak() {
+        let mut lines = Lines::default();
+        // The second to speak is heard first: order is by arrival here,
+        // not by when it was said.
+        lines.insert(said_by("b", 20));
+        lines.insert(said_by("a", 10));
+        lines.insert(said_by("b", 30));
+        assert_eq!(lines.colour(&said_by("b", 0)), Some(0));
+        assert_eq!(lines.colour(&said_by("a", 0)), Some(1));
+        assert_eq!(lines.colour(&said_by("nobody yet", 0)), None);
+    }
+
+    #[test]
+    fn our_own_lines_take_no_colour_and_use_none_up() {
+        let mut lines = Lines::default();
+        let ours = Line { own: true, ..said_by("us", 10) };
+        lines.insert(ours.clone());
+        lines.insert(said_by("a", 20));
+        assert_eq!(lines.colour(&ours), None);
+        assert_eq!(lines.colour(&said_by("a", 0)), Some(0));
+    }
+
+    #[test]
+    fn a_colour_outlives_the_cap_and_comes_round_again() {
+        let mut lines = Lines::default();
+        for (at, id) in (0..COLOURS as u64 + 1).zip('a'..) {
+            lines.insert_within(said_by(&id.to_string(), at), 2);
+        }
+        assert_eq!(lines.entries().len(), 2);
+        assert_eq!(lines.colour(&said_by("a", 0)), Some(0));
+        assert_eq!(lines.colour(&said_by("b", 0)), Some(1));
+        // One more speaker than there are colours shares the first.
+        assert_eq!(lines.colour(&said_by("i", 0)), Some(0));
+    }
+
+    #[test]
+    fn a_new_join_starts_the_colours_again() {
+        let mut lines = Lines::default();
+        lines.insert(said_by("a", 10));
+        lines.insert(said_by("b", 20));
+        lines.clear();
+        lines.insert(said_by("b", 30));
+        assert_eq!(lines.colour(&said_by("b", 0)), Some(0));
+        assert_eq!(lines.colour(&said_by("a", 0)), None);
     }
 
     fn texts(lines: &Lines) -> Vec<&str> {

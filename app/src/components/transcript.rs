@@ -241,7 +241,32 @@ struct Row {
     speaker: String,
     text: String,
     own: bool,
+    /// The class of the speaker's name.
+    name_class: &'static str,
     marked: bool,
+}
+
+/// Our own name's class: the blue of our rows' left border, and not one of
+/// [`NAME_COLOURS`].
+const OWN_NAME: &str = "font-medium text-blue-300";
+
+/// A peer's name's class, by the colour the lines gave them: all light
+/// enough to read on the panel, none blue. Whole literals, or Tailwind
+/// generates no rule for them.
+const NAME_COLOURS: [&str; crate::transcript::COLOURS] = [
+    "font-medium text-emerald-300",
+    "font-medium text-amber-300",
+    "font-medium text-pink-300",
+    "font-medium text-violet-300",
+    "font-medium text-cyan-300",
+    "font-medium text-orange-400",
+    "font-medium text-lime-300",
+    "font-medium text-rose-400",
+];
+
+/// The class a line's speaker's name is drawn with.
+fn name_class(colour: Option<usize>) -> &'static str {
+    colour.and_then(|at| NAME_COLOURS.get(at)).copied().unwrap_or(OWN_NAME)
 }
 
 /// A row's classes. Every row has the left border, so ours line up with
@@ -284,6 +309,7 @@ pub fn TranscriptPanel() -> Element {
                 speaker: speaker(&entry.line),
                 text: entry.line.text.clone(),
                 own: entry.line.own,
+                name_class: name_class(lines.colour(&entry.line)),
                 marked: range.is_some_and(|(first, last)| (first..=last).contains(&position)),
             })
             .collect();
@@ -403,7 +429,7 @@ pub fn TranscriptPanel() -> Element {
                         // on an inline span does nothing in blitz (seen:
                         // time, name and text ran together).
                         span { class: "text-xs text-neutral-500", "{row.clock}\u{a0}\u{a0}" }
-                        span { class: if row.own { "font-medium text-blue-300" } else { "font-medium text-neutral-100" }, "{row.speaker}\u{a0}\u{a0}" }
+                        span { class: row.name_class, "{row.speaker}\u{a0}\u{a0}" }
                         span { class: "text-neutral-200", "{row.text}" }
                     }
                 }
