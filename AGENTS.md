@@ -562,7 +562,7 @@ focus.
 | `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line, appended and flushed per line; local time (`Stamp`), the file name and the line format the panel's copy shares (pure) |
 | `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
 | `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
-| `transcript.rs` | the transcript panel's lines (by when said, capped), the marked range, the copy text, whether the pane is at its bottom (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
+| `transcript.rs` | the transcript panel's lines (by when said, capped), the marked range, the copy text, whether the pane is at its bottom, each speaker's name colour (one of eight, in the order peers first speak, per join; ours stays blue) (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
 | `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
