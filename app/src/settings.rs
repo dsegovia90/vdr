@@ -296,6 +296,12 @@ pub struct Settings {
     /// ([`transcribe_model`](Self::transcribe_model)).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_text")]
     pub transcribe_model: Option<String>,
+    /// Whether programs on this computer may read the transcript and post
+    /// text back to us, over a socket in the data folder. `None` is the
+    /// default, which is **off** ([`serves_tools`](Self::serves_tools)):
+    /// it hands what everyone says to whatever runs as us.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
+    pub tool_socket: Option<bool>,
 
     /// Whether compact view shows our own tile. `None` is the default, which
     /// is **off** ([`compact_shows_self`](Self::compact_shows_self)): the
@@ -394,6 +400,11 @@ impl Settings {
     /// Whether calls are transcribed.
     pub fn transcribes(&self) -> bool {
         self.transcribe.unwrap_or(false)
+    }
+
+    /// Whether programs may read the transcript over the socket.
+    pub fn serves_tools(&self) -> bool {
+        self.tool_socket.unwrap_or(false)
     }
 
     /// The model chosen to transcribe with.
@@ -1261,6 +1272,22 @@ mod tests {
         let bad: Settings = serde_json::from_str(r#"{"camera":"abc","compact_on_share":"no"}"#).expect("still valid");
         assert_eq!(bad.camera.as_deref(), Some("abc"));
         assert!(bad.compact_while_sharing(), "a malformed flag costs only itself");
+    }
+
+    #[test]
+    fn the_tool_socket_is_off_unless_turned_on() {
+        assert!(!Settings::default().serves_tools());
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc","transcribe":true}"#).expect("valid");
+        assert!(!older.serves_tools(), "a file from before the setting means off");
+        let on: Settings = serde_json::from_str(r#"{"tool_socket":true}"#).expect("valid");
+        assert!(on.serves_tools());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).expect("serialises")).expect("deserialises");
+        assert_eq!(back, on);
+        let json = serde_json::to_string(&Settings::default()).expect("serialises");
+        assert!(!json.contains("tool_socket"), "left out until changed: {json}");
+        let bad: Settings = serde_json::from_str(r#"{"camera":"abc","tool_socket":"yes"}"#).expect("still valid");
+        assert_eq!(bad.camera.as_deref(), Some("abc"));
+        assert!(!bad.serves_tools(), "a malformed flag costs only itself");
     }
 
     #[test]

@@ -19,6 +19,11 @@
 //! per join and per machine, and our own lines keep their own colour, which
 //! is not one of these.
 //!
+//! **A program's post is an entry too** ([`Item::Post`]), placed by when it
+//! arrived among lines placed by when they were said, so it sits where it
+//! came in the conversation. It is copied as the file writes it, marked so
+//! it cannot be read as anyone's speech.
+//!
 //! **A range is held by line, not by position**: an insert moves positions,
 //! and a line said between the two ends that arrives late belongs in it.
 
@@ -26,7 +31,7 @@ use std::collections::VecDeque;
 use std::time::SystemTime;
 
 use crate::transcribe::file::Stamp;
-use crate::transcribe::worker::{Line, Status};
+use crate::transcribe::worker::{Line, Post, Status};
 
 /// The most lines the panel keeps.
 pub const CAP: usize = 2000;
@@ -39,11 +44,28 @@ pub const COLOURS: usize = 8;
 /// scroll that stops a few pixels short is not a decision to read back.
 const SLACK: f64 = 24.0;
 
-/// One line, with an id that stays with it while others come and go.
+/// What an entry holds: something said, or a program's post.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Line(Line),
+    Post(Post),
+}
+
+impl Item {
+    /// When it was said, or when the post arrived: what it is placed by.
+    pub fn at(&self) -> SystemTime {
+        match self {
+            Item::Line(line) => line.started,
+            Item::Post(post) => post.at,
+        }
+    }
+}
+
+/// One entry, with an id that stays with it while others come and go.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub id: u64,
-    pub line: Line,
+    pub item: Item,
 }
 
 /// The lines kept, oldest first.
@@ -61,23 +83,30 @@ pub struct Lines {
 impl Lines {
     /// Puts `line` where its start time says, keeping at most [`CAP`].
     pub fn insert(&mut self, line: Line) {
-        self.insert_within(line, CAP);
+        self.insert_within(Item::Line(line), CAP);
     }
 
-    fn insert_within(&mut self, line: Line, cap: usize) {
-        let at = self.entries.partition_point(|entry| entry.line.started <= line.started);
+    /// Puts a program's post where its arrival says, as [`insert`](Self::insert).
+    pub fn post(&mut self, post: Post) {
+        self.insert_within(Item::Post(post), CAP);
+    }
+
+    fn insert_within(&mut self, item: Item, cap: usize) {
+        let at = self.entries.partition_point(|entry| entry.item.at() <= item.at());
         if at == 0 && self.entries.len() >= cap {
             // Older than everything kept, with no room: it would be the
             // first to go.
             self.trimmed += 1;
             return;
         }
-        if !line.own && !self.speakers.contains(&line.id) {
-            self.speakers.push(line.id.clone());
+        // A post is nobody's speech, and takes no colour.
+        match &item {
+            Item::Line(line) if !line.own && !self.speakers.contains(&line.id) => self.speakers.push(line.id.clone()),
+            _ => {}
         }
         let id = self.next;
         self.next += 1;
-        self.entries.insert(at, Entry { id, line });
+        self.entries.insert(at, Entry { id, item });
         while self.entries.len() > cap {
             self.entries.pop_front();
             self.trimmed += 1;
@@ -183,16 +212,24 @@ pub fn speaker(line: &Line) -> String {
     }
 }
 
-/// One line as a copy writes it: exactly as the transcript file does, so a
-/// copy and the file read the same.
-pub fn copy_line(line: &Line) -> String {
-    crate::transcribe::file::show_line(line)
+/// What a post's tool is called on screen: its name, or "Tool".
+pub fn tool(post: &Post) -> String {
+    post.tool.clone().unwrap_or_else(|| "Tool".to_string())
 }
 
-/// What a copy puts on the clipboard: one line each, each ending in a
-/// newline.
+/// One entry as a copy writes it: exactly as the transcript file does, so a
+/// copy and the file read the same. A post can be several lines.
+pub fn copy_line(item: &Item) -> String {
+    match item {
+        Item::Line(line) => crate::transcribe::file::show_line(line),
+        Item::Post(post) => crate::transcribe::file::show_post(post),
+    }
+}
+
+/// What a copy puts on the clipboard: one entry after another, each ending
+/// in a newline.
 pub fn copy_text<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> String {
-    entries.into_iter().map(|entry| copy_line(&entry.line) + "\n").collect()
+    entries.into_iter().map(|entry| copy_line(&entry.item) + "\n").collect()
 }
 
 /// Whether the pane is at its bottom, from its `scroll` event.
@@ -266,7 +303,7 @@ mod tests {
     fn a_colour_outlives_the_cap_and_comes_round_again() {
         let mut lines = Lines::default();
         for (at, id) in (0..COLOURS as u64 + 1).zip('a'..) {
-            lines.insert_within(said_by(&id.to_string(), at), 2);
+            lines.insert_within(Item::Line(said_by(&id.to_string(), at)), 2);
         }
         assert_eq!(lines.entries().len(), 2);
         assert_eq!(lines.colour(&said_by("a", 0)), Some(0));
@@ -287,7 +324,44 @@ mod tests {
     }
 
     fn texts(lines: &Lines) -> Vec<&str> {
-        lines.entries().iter().map(|entry| entry.line.text.as_str()).collect()
+        lines
+            .entries()
+            .iter()
+            .map(|entry| match &entry.item {
+                Item::Line(line) => line.text.as_str(),
+                Item::Post(post) => post.text.as_str(),
+            })
+            .collect()
+    }
+
+    fn post(at: u64, text: &str) -> Post {
+        Post { at: UNIX_EPOCH + Duration::from_secs(at), tool: Some("kepler".to_string()), text: text.to_string() }
+    }
+
+    #[test]
+    fn a_post_goes_where_it_arrived_among_lines_said() {
+        let mut lines = Lines::default();
+        lines.insert(line(10, "a"));
+        lines.insert(line(30, "c"));
+        lines.post(post(20, "answer"));
+        // Said before the post arrived, transcribed after: above it.
+        lines.insert(line(15, "late"));
+        assert_eq!(texts(&lines), ["a", "late", "answer", "c"]);
+    }
+
+    #[test]
+    fn a_post_is_copied_as_the_file_writes_it() {
+        let mut lines = Lines::default();
+        lines.insert(line(10, "question"));
+        lines.post(post(20, "one\ntwo"));
+        let copied = copy_text(lines.entries());
+        assert!(copied.contains("  Ana: question\n>> "), "{copied}");
+        assert!(copied.ends_with("  kepler (tool): one\n>> two\n"), "{copied}");
+        let ids: Vec<u64> = lines.entries().iter().map(|entry| entry.id).collect();
+        let range = Selection::default().click(ids[0]).click(ids[1]);
+        assert_eq!(range.range(&lines), Some((0, 1)));
+        assert_eq!(tool(&post(1, "x")), "kepler");
+        assert_eq!(tool(&Post { tool: None, ..post(1, "x") }), "Tool");
     }
 
     #[test]
@@ -313,7 +387,7 @@ mod tests {
     fn past_the_cap_the_oldest_go_and_are_counted() {
         let mut lines = Lines::default();
         for at in 0..5 {
-            lines.insert_within(line(at, &at.to_string()), 3);
+            lines.insert_within(Item::Line(line(at, &at.to_string())), 3);
         }
         assert_eq!(texts(&lines), ["2", "3", "4"]);
         assert_eq!(lines.trimmed(), 2);
@@ -323,13 +397,13 @@ mod tests {
     fn a_late_line_older_than_all_kept_is_dropped_when_full() {
         let mut lines = Lines::default();
         for at in 10..13 {
-            lines.insert_within(line(at, &at.to_string()), 3);
+            lines.insert_within(Item::Line(line(at, &at.to_string())), 3);
         }
-        lines.insert_within(line(1, "late"), 3);
+        lines.insert_within(Item::Line(line(1, "late")), 3);
         assert_eq!(texts(&lines), ["10", "11", "12"]);
         assert_eq!(lines.trimmed(), 1);
         // With room, it goes in at the front.
-        lines.insert_within(line(1, "late"), 4);
+        lines.insert_within(Item::Line(line(1, "late")), 4);
         assert_eq!(texts(&lines), ["late", "10", "11", "12"]);
     }
 
@@ -337,7 +411,7 @@ mod tests {
     fn clearing_forgets_lines_and_the_count() {
         let mut lines = Lines::default();
         for at in 0..5 {
-            lines.insert_within(line(at, "x"), 3);
+            lines.insert_within(Item::Line(line(at, "x")), 3);
         }
         let old = lines.entries()[0].id;
         lines.clear();
@@ -396,13 +470,13 @@ mod tests {
     fn a_range_whose_end_has_gone_is_cleared() {
         let mut lines = Lines::default();
         for at in 0..3 {
-            lines.insert_within(line(at, "x"), 3);
+            lines.insert_within(Item::Line(line(at, "x")), 3);
         }
         let first = lines.entries()[0].id;
         let last = lines.entries()[2].id;
         let range = Selection::default().click(first).click(last);
         assert_eq!(range.kept(&lines), range);
-        lines.insert_within(line(9, "y"), 3);
+        lines.insert_within(Item::Line(line(9, "y")), 3);
         assert_eq!(range.range(&lines), None);
         assert!(range.kept(&lines).is_empty());
     }
@@ -434,7 +508,10 @@ mod tests {
         lines.insert(ours);
         let copied = copy_text(lines.entries());
         let expected: String =
-            lines.entries().iter().map(|entry| crate::transcribe::file::show_line(&entry.line) + "\n").collect();
+            lines.entries().iter().map(|entry| match &entry.item {
+                Item::Line(line) => crate::transcribe::file::show_line(line) + "\n",
+                Item::Post(_) => unreachable!("lines only"),
+            }).collect();
         assert_eq!(copied, expected);
         assert!(copied.contains("  Ana: so the relay restarts\n"));
         assert!(copied.ends_with("  you: right, then the bounce\n"));

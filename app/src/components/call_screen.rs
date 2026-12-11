@@ -90,6 +90,11 @@ pub fn CallScreen() -> Element {
         let transcription = remote.transcription.clone();
         move || transcription
     });
+    // The tool socket's switch, for the same tab.
+    use_context_provider({
+        let tools = remote.tools.clone();
+        move || tools
+    });
     // The out-of-room volume, shared by the subroom menu that sets it and the
     // tiles that dim to it. After `use_remote`, which loads the saved setting.
     use_crosstalk_provider(&remote.audio);

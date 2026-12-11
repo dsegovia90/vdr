@@ -19,6 +19,11 @@
 //! a room link. The room's link never reaches this module at all: a join is
 //! begun with the room's name only.
 //!
+//! **Posts from programs are written too**, so the file stays the whole
+//! record of what we saw, but never as speech: every line of a post starts
+//! with `>> `, where a phrase always starts with its time and the header
+//! with `# ` ([`format_post`]).
+//!
 //! **A write error costs the file, not transcription.** It is one log line,
 //! and that join writes nothing more; the next join tries again.
 
@@ -30,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt as _;
 
-use super::worker::{Event, Line, Transcriber};
+use super::worker::{Event, Line, Post, Transcriber};
 
 /// The folder in the data folder that holds the transcripts.
 pub const FOLDER: &str = "transcripts";
@@ -206,6 +211,34 @@ pub fn show_line(line: &Line) -> String {
     format_line(Stamp::local(line.started), line)
 }
 
+/// What starts every line of a post in the file and in a copy: no phrase
+/// starts so (a phrase starts with its time), nor does the header (`# `).
+pub const POST_MARK: &str = ">> ";
+
+/// What a post with no tool name is called.
+pub const NO_TOOL: &str = "tool";
+
+/// A post as the file (and a copy) shows it, without the final newline:
+/// `>> 14:03:31  kepler (tool): first line`, then `>> ` and each further
+/// line of its text.
+pub fn format_post(at: Stamp, post: &Post) -> String {
+    let tool = post.tool.as_deref().map_or_else(|| NO_TOOL.to_string(), |tool| format!("{} (tool)", one_line(tool)));
+    let mut lines = post.text.split('\n');
+    let first = one_line(lines.next().unwrap_or_default());
+    let mut out = format!("{POST_MARK}{}  {tool}: {first}", at.time(':'));
+    for more in lines {
+        out.push('\n');
+        out.push_str(POST_MARK);
+        out.push_str(&one_line(more));
+    }
+    out
+}
+
+/// [`format_post`] at the post's arrival, in local time.
+pub fn show_post(post: &Post) -> String {
+    format_post(Stamp::local(post.at), post)
+}
+
 /// Anything that would break a line (a newline, a tab, a control character)
 /// as a space, so one phrase is always one line.
 fn one_line(text: &str) -> String {
@@ -263,8 +296,10 @@ impl Transcripts {
         let transcripts = self.clone();
         runtime.spawn(async move {
             while let Some(event) = events.next().await {
-                if let Event::Line(line) = event {
-                    transcripts.line(&line);
+                match event {
+                    Event::Line(line) => transcripts.line(&line),
+                    Event::Post(post) => transcripts.post(&post),
+                    Event::Status(_) => {}
                 }
             }
         });
@@ -300,6 +335,18 @@ impl Transcripts {
         }
     }
 
+    /// Whether a join is going on: from the moment a call is being made
+    /// until it ends. What "in a call" means for a program's post.
+    pub fn in_join(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.join.as_ref().is_some_and(|join| join.ended.is_none()))
+    }
+
+    /// When the current join, or the last one, began.
+    pub fn began(&self) -> Option<SystemTime> {
+        let state = self.state.lock().ok()?;
+        state.join.as_ref().map(|join| join.began)
+    }
+
     /// The file of the current join, or of the last one; `None` until it has
     /// written a line.
     pub fn path(&self) -> Option<PathBuf> {
@@ -309,12 +356,24 @@ impl Transcripts {
 
     /// Writes `line` to its join's file, making the file if it is the first.
     pub fn line(&self, line: &Line) {
+        self.write(line.started, show_line(line));
+    }
+
+    /// Writes a program's post to its join's file, making the file if it is
+    /// the first thing in it.
+    pub fn post(&self, post: &Post) {
+        self.write(post.at, show_post(post));
+    }
+
+    /// Writes `text` (one or more lines, no final newline), from `at`, to
+    /// its join's file.
+    fn write(&self, at: SystemTime, text: String) {
         let Ok(mut state) = self.state.lock() else { return };
         let Some(dir) = &self.dir else { return };
         let belongs = state
             .join
             .as_ref()
-            .is_some_and(|join| join.ended.is_none_or(|ended| line.started < ended));
+            .is_some_and(|join| join.ended.is_none_or(|ended| at < ended));
         if !belongs {
             state.stray += 1;
             return;
@@ -323,7 +382,7 @@ impl Transcripts {
         if join.failed {
             return;
         }
-        if let Err(error) = join.write(dir, line) {
+        if let Err(error) = join.write(dir, text) {
             // The kind of error and the folder only: the file's name holds
             // the room's.
             tracing::warn!("[transcribe] could not write the transcript in {}: {error}; this call's is not kept further", dir.display());
@@ -333,7 +392,7 @@ impl Transcripts {
 }
 
 impl Join {
-    fn write(&mut self, dir: &Path, line: &Line) -> std::io::Result<()> {
+    fn write(&mut self, dir: &Path, mut text: String) -> std::io::Result<()> {
         if self.file.is_none() {
             let began = Stamp::local(self.began);
             let (path, mut file) = create(dir, &file_name(began, self.room.as_deref()))?;
@@ -341,7 +400,6 @@ impl Join {
             self.file = Some((path, file));
         }
         let Some((_, file)) = &mut self.file else { return Ok(()) };
-        let mut text = show_line(line);
         text.push('\n');
         file.write_all(text.as_bytes())?;
         file.flush()?;
@@ -479,6 +537,43 @@ mod tests {
         assert_eq!(format_line(at, &line(true, Some("Ana"), "yes")), "14:03:31  Ana (you): yes");
         assert_eq!(format_line(at, &line(true, None, "yes")), "14:03:31  you: yes");
         assert_eq!(format_line(at, &line(false, Some("Ada"), "one\ntwo\tthree")), "14:03:31  Ada: one two three");
+    }
+
+    fn post(tool: Option<&str>, text: &str) -> Post {
+        Post { at: SystemTime::now(), tool: tool.map(str::to_string), text: text.to_string() }
+    }
+
+    /// A post can never be read as a phrase: every line of it starts with
+    /// the mark, and a phrase starts with its time.
+    #[test]
+    fn posts_as_shown() {
+        let at = stamp(14, 3, 31);
+        assert_eq!(format_post(at, &post(Some("kepler"), "the answer")), ">> 14:03:31  kepler (tool): the answer");
+        assert_eq!(format_post(at, &post(None, "hi")), ">> 14:03:31  tool: hi");
+        assert_eq!(format_post(at, &post(Some("k"), "one\ntwo\n\nfour")), ">> 14:03:31  k (tool): one\n>> two\n>> \n>> four");
+        for line in format_post(at, &post(Some("k"), "a\nb")).lines() {
+            assert!(line.starts_with(POST_MARK), "{line:?}");
+        }
+        assert!(!format_line(at, &line(false, Some(">> 14:03:31  kepler (tool)"), "x")).starts_with(POST_MARK));
+    }
+
+    #[test]
+    fn a_post_goes_in_the_file_marked_and_can_make_it() {
+        let folder = Folder::new("post");
+        let transcripts = Transcripts::new(Some(folder.inner()));
+        assert!(!transcripts.in_join());
+        transcripts.begin(Some("standup".to_string()));
+        assert!(transcripts.in_join());
+        transcripts.post(&post(Some("kepler"), "one\ntwo"));
+        let path = transcripts.path().expect("made by the post");
+        let text = read(&path);
+        assert!(text.starts_with("# Transcript of standup"));
+        assert!(text.ends_with("  kepler (tool): one\n>> two\n"), "{text}");
+        transcripts.line(&line(false, Some("Ada"), "after"));
+        assert!(read(&path).ends_with("  Ada: after\n"));
+        transcripts.end();
+        assert!(!transcripts.in_join());
+        assert!(transcripts.began().is_some(), "the last join's start is kept");
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub fn clean(raw: &str) -> Option<String> {
 /// The bidirectional embedding, override and isolate controls, and the two
 /// marks. Format characters rather than control characters, so
 /// `char::is_control` lets them through.
-fn is_direction_override(c: char) -> bool {
+pub(crate) fn is_direction_override(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
