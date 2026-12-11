@@ -43,7 +43,7 @@
 //! [`Line`]'s `Debug` leaves its text out.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -200,9 +200,22 @@ struct Shared {
     counts: Mutex<Counts>,
     /// Bumped once per worker that ends, for tests to wait on.
     ended: AtomicU64,
+    /// The confidence under which a short line is dropped (`doubt.rs`), as
+    /// an `f32`'s bits: the dial sets it while the worker runs.
+    floor: AtomicU32,
 }
 
 impl Transcriber {
+    /// The confidence under which a short line is dropped; from the next
+    /// line on.
+    pub fn set_floor(&self, floor: f32) {
+        self.shared.floor.store(doubt::clean(floor).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn floor(&self) -> f32 {
+        f32::from_bits(self.shared.floor.load(Ordering::Relaxed))
+    }
+
     /// Off until started. `feed` is the taps' (`Controls::transcript_feed`),
     /// `local` our own entry, for our name.
     pub fn new(feed: Arc<Feed>, local: Arc<PeerStats>) -> Self {
@@ -214,6 +227,7 @@ impl Transcriber {
                 listeners: Mutex::new(Vec::new()),
                 counts: Mutex::new(Counts::default()),
                 ended: AtomicU64::new(0),
+                floor: AtomicU32::new(doubt::FLOOR.to_bits()),
             }),
             control: Mutex::new((0, None)),
         }
@@ -506,9 +520,10 @@ fn heard(shared: &Shared, generation: u64, piece: Piece, said: Result<(String, O
         Ok((text, confidence)) => {
             // The confidence is a number about the model, not anything said.
             if doubt::short(&text, segment.length) {
-                let dropped = doubt::doubtful(&text, segment.length, confidence);
+                let floor = f32::from_bits(shared.floor.load(Ordering::Relaxed));
+                let dropped = doubt::doubtful(&text, segment.length, confidence, floor);
                 tracing::debug!(
-                    "[transcribe] a short line ({:.1} s), confidence {}: {}",
+                    "[transcribe] a short line ({:.1} s), confidence {} against {floor:.2}: {}",
                     segment.length.as_secs_f32(),
                     confidence.map_or("none".to_string(), |confidence| format!("{confidence:.2}")),
                     if dropped { "dropped as doubtful" } else { "kept" }

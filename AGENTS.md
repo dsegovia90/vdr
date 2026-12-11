@@ -132,6 +132,14 @@ focus.
   And only while they are in the room we are in (the same subroom, or the
   main room while we are there): someone in another subroom is not, and a
   move drops the segment open at that moment, unsent.
+  With an open microphone the model writes "Yeah." or "Okay." for a cough
+  or a key (any clip of about a second gets a filler word). A line of one
+  or two words from under two seconds of audio is dropped when the model's
+  own confidence in its least sure token is under the floor;
+  `RUST_LOG=vdr=debug` logs each short line's confidence and whether it was
+  kept, never its text, and turning off logs how many were doubted. Padding
+  such clips with quiet and a loudness floor were both measured and lose
+  real short replies.
   Our own microphone is captured while transcription runs even with nobody
   listening (`net/audio.rs`, `hold_microphone`: an in-process consumer of
   our own audio track, which moq-audio counts as a listener; nothing more
@@ -555,7 +563,8 @@ focus.
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
-| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line; `--transcribe` |
+| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line unless the model doubted it (counted, `doubt.rs`); `--transcribe` |
+| `transcribe/doubt.rs` | which short lines are the model's invention: a word or two from under two seconds of audio whose least sure token is under a floor (0.62 unless the Experimental tab's dial says otherwise, saved in hundredths as `transcribe_floor`; 0 drops nothing); the measurements behind it; the dial's steps (pure) |
 | `transcribe/feed.rs` | the taps: `Feed` (on, off or paused as one atomic, a generation of its own per turn-on and per pause or resume, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on and the person is in our room (`in_our_room`, pure), never waits, and is a drop guard |
 | `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
 | `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure), the call screen's pause (`pausable`, `under_pause`, `stays_paused`, pure; held by the transcriber, never saved) and what the tab draws, sent only when it changes |
@@ -596,5 +605,5 @@ Frames never touch the DOM:
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcript.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcribe/doubt.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.

@@ -21,6 +21,7 @@ use super::updates::Switch;
 use crate::channel::use_channel;
 use super::super::{Button, Size, Tone};
 use crate::settings::Settings;
+use crate::transcribe::doubt;
 use crate::transcribe::models::Model;
 use crate::transcribe::switch::{Shown, Transcription, View};
 use crate::transcribe::worker::Status;
@@ -90,8 +91,44 @@ fn TranscribeCalls() -> Element {
                 }
             }
         }
+        if now.on {
+            DoubtDial {}
+        }
         for (model, shown) in now.models.iter().cloned() {
             ModelRow { key: "{model.id}", model, shown, chosen: model.id == chosen.id }
+        }
+    }
+}
+
+/// The confidence under which a short line is dropped, stepped up and down.
+/// It takes effect on the next line; nothing already written changes.
+#[component]
+fn DoubtDial() -> Element {
+    let transcription = use_context::<Arc<Transcription>>();
+    let mut floor = use_signal({
+        let transcription = transcription.clone();
+        move || transcription.floor()
+    });
+    let set = move |next: f32| {
+        let next = doubt::clean(next);
+        transcription.set_floor(next);
+        floor.set(next);
+        Settings::update(move |settings| settings.transcribe_floor = Some((next * 100.0).round() as u8));
+    };
+    let (mut down, mut up, mut reset) = (set.clone(), set.clone(), set);
+    let now = floor();
+    let shown = if now <= 0.0 { "Off".to_string() } else { format!("{now:.2}") };
+    rsx! {
+        Row {
+            title: "Made-up short lines",
+            first: false,
+            description: "With an open microphone the model can write \"Yeah.\" or \"Okay.\" for a cough or a key. A line of one or two words is left out when the model's confidence in it is under this number. Higher leaves out more, and may lose a real short reply; Off keeps everything. Longer lines are never touched.",
+            div { class: "flex flex-row items-center gap-2",
+                Button { size: Size::Small, onclick: move |_| down(doubt::stepped(*floor.peek(), false)), "\u{2212}" }
+                span { class: "w-10 text-center text-sm tabular-nums text-neutral-100", "{shown}" }
+                Button { size: Size::Small, onclick: move |_| up(doubt::stepped(*floor.peek(), true)), "+" }
+                Button { size: Size::Small, onclick: move |_| reset(doubt::FLOOR), "Reset" }
+            }
         }
     }
 }

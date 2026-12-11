@@ -23,8 +23,29 @@
 
 use std::time::Duration;
 
-/// Under this, a short line is taken for an invention.
+/// Under this, a short line is taken for an invention, unless the
+/// Experimental tab's dial says otherwise.
 pub const FLOOR: f32 = 0.62;
+
+/// One press of the dial.
+const STEP: f32 = 0.02;
+
+/// The highest the dial goes: at 1 every short line would go.
+const TOP: f32 = 0.98;
+
+/// A floor as the dial holds it: two decimals, from 0 (nothing is dropped)
+/// to [`TOP`].
+pub fn clean(floor: f32) -> f32 {
+    if !floor.is_finite() {
+        return FLOOR;
+    }
+    (floor.clamp(0.0, TOP) * 100.0).round() / 100.0
+}
+
+/// The floor one press up or down from `floor`.
+pub fn stepped(floor: f32, up: bool) -> f32 {
+    clean(if up { floor + STEP } else { floor - STEP })
+}
 
 /// The most words a line this applies to has.
 const WORDS: usize = 2;
@@ -37,10 +58,10 @@ pub fn short(text: &str, length: Duration) -> bool {
     length < SHORT && text.split_whitespace().count() <= WORDS
 }
 
-/// Whether to drop a line: [`short`], and the model less sure than
-/// [`FLOOR`]. A model that gives no confidence is never doubted.
-pub fn doubtful(text: &str, length: Duration, confidence: Option<f32>) -> bool {
-    short(text, length) && confidence.is_some_and(|confidence| confidence < FLOOR)
+/// Whether to drop a line: [`short`], and the model less sure than `floor`.
+/// A model that gives no confidence is never doubted.
+pub fn doubtful(text: &str, length: Duration, confidence: Option<f32>, floor: f32) -> bool {
+    short(text, length) && confidence.is_some_and(|confidence| confidence < floor)
 }
 
 #[cfg(test)]
@@ -51,25 +72,36 @@ mod tests {
 
     #[test]
     fn an_unsure_short_word_is_dropped() {
-        assert!(doubtful("Yeah.", SECOND, Some(0.55)));
-        assert!(doubtful("Mm hmm.", SECOND, Some(0.61)));
+        assert!(doubtful("Yeah.", SECOND, Some(0.55), FLOOR));
+        assert!(doubtful("Mm hmm.", SECOND, Some(0.61), FLOOR));
     }
 
     #[test]
     fn a_sure_short_word_is_kept() {
-        assert!(!doubtful("No.", SECOND, Some(0.62)));
-        assert!(!doubtful("Yeah.", SECOND, Some(0.95)));
+        assert!(!doubtful("No.", SECOND, Some(0.62), FLOOR));
+        assert!(!doubtful("Yeah.", SECOND, Some(0.95), FLOOR));
     }
 
     #[test]
     fn longer_lines_are_never_doubted() {
-        assert!(!doubtful("I think so.", SECOND, Some(0.2)));
-        assert!(!doubtful("Yeah.", Duration::from_secs(2), Some(0.2)));
+        assert!(!doubtful("I think so.", SECOND, Some(0.2), FLOOR));
+        assert!(!doubtful("Yeah.", Duration::from_secs(2), Some(0.2), FLOOR));
         assert!(!short("one two three", SECOND));
     }
 
     #[test]
+    fn the_dial_moves_in_steps_and_stays_in_range() {
+        assert_eq!(stepped(0.62, true), 0.64);
+        assert_eq!(stepped(0.62, false), 0.60);
+        assert_eq!(stepped(0.0, false), 0.0);
+        assert_eq!(stepped(0.98, true), 0.98);
+        assert_eq!(clean(f32::NAN), FLOOR);
+        // At zero nothing is dropped, however unsure.
+        assert!(!doubtful("Yeah.", SECOND, Some(0.01), 0.0));
+    }
+
+    #[test]
     fn a_model_that_gives_no_confidence_is_never_doubted() {
-        assert!(!doubtful("Yeah.", SECOND, None));
+        assert!(!doubtful("Yeah.", SECOND, None, FLOOR));
     }
 }
