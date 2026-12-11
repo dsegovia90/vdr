@@ -33,16 +33,17 @@
 //! after a shorter reply that started later has been written. Each line
 //! carries when it was said, to sort by.
 //!
-//! **A short lone word is always a line.** The model can write "Yeah." or
-//! "Okay." for a cough or a key, as seen on test recordings, but a real
-//! one-word answer looks the same, and a transcript must not lose it.
-//! Cleaning stray words is left to whoever reads it.
+//! **A short lone word is a line unless the model itself doubted it.** The
+//! model can write "Yeah." or "Okay." for a cough or a key, and a real
+//! one-word answer reads the same, so nothing is dropped for what it says:
+//! only a word or two from under two seconds of audio that the model was
+//! unsure of (`doubt.rs`, with the measurements). Those are counted.
 //!
 //! **Nothing said is ever logged**: counts, lengths and timings only. A
 //! [`Line`]'s `Debug` leaves its text out.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +51,7 @@ use std::time::{Duration, SystemTime};
 
 use futures_channel::mpsc::UnboundedSender;
 
+use super::doubt;
 use super::engine::{Engine, EngineError};
 use super::feed::{Feed, Piece, Speaker};
 use super::models::Model;
@@ -75,11 +77,21 @@ const LOOK: Duration = Duration::from_millis(250);
 pub trait Recognise {
     /// The text in `samples` (16 kHz mono), trimmed; empty for nothing.
     fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError>;
+
+    /// The text, and how sure the model was of its least sure token (0 to
+    /// 1), for one that says.
+    fn transcribe_scored(&mut self, samples: &[f32]) -> Result<(String, Option<f32>), EngineError> {
+        self.transcribe(samples).map(|text| (text, None))
+    }
 }
 
 impl Recognise for Engine {
     fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError> {
         Engine::transcribe(self, samples)
+    }
+
+    fn transcribe_scored(&mut self, samples: &[f32]) -> Result<(String, Option<f32>), EngineError> {
+        Engine::transcribe_scored(self, samples)
     }
 }
 
@@ -149,6 +161,8 @@ pub struct Counts {
     pub empty: u64,
     /// Segments the model failed on.
     pub failed: u64,
+    /// Short lines dropped because the model doubted them.
+    pub doubted: u64,
     /// Segments dropped unheard while behind.
     pub dropped: u64,
 }
@@ -186,9 +200,22 @@ struct Shared {
     counts: Mutex<Counts>,
     /// Bumped once per worker that ends, for tests to wait on.
     ended: AtomicU64,
+    /// The confidence under which a short line is dropped (`doubt.rs`), as
+    /// an `f32`'s bits: the dial sets it while the worker runs.
+    floor: AtomicU32,
 }
 
 impl Transcriber {
+    /// The confidence under which a short line is dropped; from the next
+    /// line on.
+    pub fn set_floor(&self, floor: f32) {
+        self.shared.floor.store(doubt::clean(floor).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn floor(&self) -> f32 {
+        f32::from_bits(self.shared.floor.load(Ordering::Relaxed))
+    }
+
     /// Off until started. `feed` is the taps' (`Controls::transcript_feed`),
     /// `local` our own entry, for our name.
     pub fn new(feed: Arc<Feed>, local: Arc<PeerStats>) -> Self {
@@ -200,6 +227,7 @@ impl Transcriber {
                 listeners: Mutex::new(Vec::new()),
                 counts: Mutex::new(Counts::default()),
                 ended: AtomicU64::new(0),
+                floor: AtomicU32::new(doubt::FLOOR.to_bits()),
             }),
             control: Mutex::new((0, None)),
         }
@@ -424,10 +452,11 @@ fn work(shared: &Shared, generation: u64, load: Loader) {
     run(shared, generation, &intake, engine);
     let counts = shared.counts.lock().map(|counts| *counts).unwrap_or_default();
     tracing::info!(
-        "[transcribe] off: {} lines, {} empty, {} failed, {} dropped while behind; model freed",
+        "[transcribe] off: {} lines, {} empty, {} failed, {} doubted, {} dropped while behind; model freed",
         counts.lines,
         counts.empty,
         counts.failed,
+        counts.doubted,
         counts.dropped
     );
 }
@@ -464,7 +493,7 @@ fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: B
             shared.current(generation, |state| shared.set(state, Status::Behind));
         }
         if let Some(piece) = queue.pop() {
-            let said = engine.transcribe(&piece.segment.samples);
+            let said = engine.transcribe_scored(&piece.segment.samples);
             if shared.current(generation, |_| ()).is_none() {
                 return;
             }
@@ -484,11 +513,27 @@ fn run(shared: &Shared, generation: u64, intake: &Receiver<Piece>, mut engine: B
 }
 
 /// What became of one segment: a line, or a count.
-fn heard(shared: &Shared, generation: u64, piece: Piece, said: Result<String, EngineError>) {
+fn heard(shared: &Shared, generation: u64, piece: Piece, said: Result<(String, Option<f32>), EngineError>) {
     let Piece { speaker, segment } = piece;
     let text = match said {
-        Ok(text) if text.is_empty() => return shared.count(|counts| counts.empty += 1),
-        Ok(text) => text,
+        Ok((text, _)) if text.is_empty() => return shared.count(|counts| counts.empty += 1),
+        Ok((text, confidence)) => {
+            // The confidence is a number about the model, not anything said.
+            if doubt::short(&text, segment.length) {
+                let floor = f32::from_bits(shared.floor.load(Ordering::Relaxed));
+                let dropped = doubt::doubtful(&text, segment.length, confidence, floor);
+                tracing::debug!(
+                    "[transcribe] a short line ({:.1} s), confidence {} against {floor:.2}: {}",
+                    segment.length.as_secs_f32(),
+                    confidence.map_or("none".to_string(), |confidence| format!("{confidence:.2}")),
+                    if dropped { "dropped as doubtful" } else { "kept" }
+                );
+                if dropped {
+                    return shared.count(|counts| counts.doubted += 1);
+                }
+            }
+            text
+        }
         Err(error) => {
             tracing::warn!("[transcribe] {:.1} s of audio not transcribed: {error}", segment.length.as_secs_f32());
             return shared.count(|counts| counts.failed += 1);
@@ -543,7 +588,14 @@ mod tests {
             if let Some(gate) = &self.gate {
                 let _ = gate.recv_timeout(Duration::from_secs(10));
             }
-            Ok(self.texts[samples[0] as usize].to_string())
+            let text = self.texts[samples[0] as usize];
+            Ok(text.split_once('|').map_or(text, |(_, text)| text).to_string())
+        }
+
+        /// A text written `0.50|Yeah.` comes with that confidence.
+        fn transcribe_scored(&mut self, samples: &[f32]) -> Result<(String, Option<f32>), EngineError> {
+            let confidence = self.texts[samples[0] as usize].split_once('|').and_then(|(score, _)| score.parse().ok());
+            self.transcribe(samples).map(|text| (text, confidence))
         }
     }
 
@@ -738,6 +790,27 @@ mod tests {
         assert_eq!(lines, ["Yeah.", "Yeah, right."]);
         let counts = rig.transcriber.counts();
         assert_eq!((counts.lines, counts.empty), (2, 1));
+    }
+
+    #[test]
+    fn a_short_word_the_model_doubted_is_counted_not_sent() {
+        let mut rig = rig();
+        let (load, _) = fake(&["0.55|Yeah.", "0.90|No.", "0.30|It was the SSO thing."]);
+        rig.transcriber.start_with(load);
+        say(&rig.feed, piece(ada(), 0, 0.0, 0.9));
+        say(&rig.feed, piece(ada(), 1, 1.0, 0.9));
+        say(&rig.feed, piece(ada(), 2, 4.0, 1.5));
+        let lines: Vec<String> = settled(&mut rig.events)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Line(line) => Some(line.text),
+                _ => None,
+            })
+            .collect();
+        // A sentence is kept however unsure the model was of a word in it.
+        assert_eq!(lines, ["No.", "It was the SSO thing."]);
+        let counts = rig.transcriber.counts();
+        assert_eq!((counts.lines, counts.doubted), (2, 1));
     }
 
     #[test]
