@@ -124,9 +124,25 @@ fn DoubtDial() -> Element {
             first: false,
             description: "With an open microphone the model can write \"Yeah.\" or \"Okay.\" for a cough or a key. A line of one or two words is left out when the model's confidence in it is under this number. Higher leaves out more, and may lose a real short reply; Off keeps everything. Longer lines are never touched.",
             div { class: "flex flex-row items-center gap-2",
-                Button { size: Size::Small, onclick: move |_| down(doubt::stepped(*floor.peek(), false)), "\u{2212}" }
+                Button {
+                    size: Size::Small,
+                    onclick: move |_| {
+                        // Read into a local first: the guard must be gone
+                        // before `set` writes the same signal.
+                        let now = *floor.peek();
+                        down(doubt::stepped(now, false));
+                    },
+                    "\u{2212}"
+                }
                 span { class: "w-10 text-center text-sm tabular-nums text-neutral-100", "{shown}" }
-                Button { size: Size::Small, onclick: move |_| up(doubt::stepped(*floor.peek(), true)), "+" }
+                Button {
+                    size: Size::Small,
+                    onclick: move |_| {
+                        let now = *floor.peek();
+                        up(doubt::stepped(now, true));
+                    },
+                    "+"
+                }
                 Button { size: Size::Small, onclick: move |_| reset(doubt::FLOOR), "Reset" }
             }
         }
