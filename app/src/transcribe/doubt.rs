@@ -53,6 +53,16 @@ const WORDS: usize = 2;
 /// Segments this long or longer are never doubted.
 const SHORT: Duration = Duration::from_secs(2);
 
+/// The confidence of the token the model was least sure of, from each
+/// token's; `None` when the model gave none. The runtime says "not
+/// produced" as NaN for some models and as a plain zero for others
+/// (Moonshine writes 0.0 for every token, read in its source), so neither
+/// counts: taken at its word, a zero would drop every short line such a
+/// model writes.
+pub fn least_sure(tokens: impl Iterator<Item = f32>) -> Option<f32> {
+    tokens.filter(|p| p.is_finite() && *p > 0.0).reduce(f32::min)
+}
+
 /// Whether a line is short enough for its confidence to be looked at.
 pub fn short(text: &str, length: Duration) -> bool {
     length < SHORT && text.split_whitespace().count() <= WORDS
@@ -103,5 +113,10 @@ mod tests {
     #[test]
     fn a_model_that_gives_no_confidence_is_never_doubted() {
         assert!(!doubtful("Yeah.", SECOND, None, FLOOR));
+        // Zeros and NaNs are "not produced", whichever a model writes.
+        assert_eq!(least_sure([0.0, 0.0].into_iter()), None);
+        assert_eq!(least_sure([f32::NAN].into_iter()), None);
+        assert_eq!(least_sure(std::iter::empty()), None);
+        assert_eq!(least_sure([0.9, 0.55, 0.0, 0.7].into_iter()), Some(0.55));
     }
 }
