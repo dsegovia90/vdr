@@ -239,6 +239,16 @@ impl Transcription {
         self.publish(&mut inner);
     }
 
+    /// The confidence under which a short line is dropped (`doubt.rs`).
+    pub fn floor(&self) -> f32 {
+        self.transcriber.floor()
+    }
+
+    /// Sets it, from the next line on. Saved by the caller.
+    pub fn set_floor(&self, floor: f32) {
+        self.transcriber.set_floor(floor);
+    }
+
     /// Pauses or resumes transcription, from the call screen. Not saved:
     /// it lasts until toggled, or until transcription stops.
     pub fn set_paused(&self, paused: bool) {

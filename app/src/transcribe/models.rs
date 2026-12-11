@@ -46,6 +46,11 @@ pub struct Model {
     pub licence: &'static str,
     /// The line the licence requires wherever the model is offered.
     pub attribution: &'static str,
+    /// Whether the runtime gives this model's tokens a confidence, which is
+    /// what tells an invented short line from a real one (`doubt.rs`). Read
+    /// in the runtime's source for each: Parakeet's decoder computes one,
+    /// Moonshine's writes zero for every token.
+    pub confident: bool,
 }
 
 /// The models on offer, the default first.
@@ -74,6 +79,7 @@ pub const MODELS: &[Model] = &[
                       (https://creativecommons.org/licenses/by/4.0/). Converted to GGUF \
                       and quantised (Q8_0) by handy-computer for transcribe.cpp; \
                       the weights were not retrained.",
+        confident: true,
     },
     Model {
         id: "moonshine-streaming-small",
@@ -92,6 +98,7 @@ pub const MODELS: &[Model] = &[
                       (dba Moonshine AI). MIT License. Converted to GGUF and quantised \
                       (Q8_0) by handy-computer for transcribe.cpp; the weights were not \
                       retrained.",
+        confident: false,
     },
 ];
 

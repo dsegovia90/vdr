@@ -28,6 +28,17 @@ All three now skip an id the tree no longer has. A node that is gone cannot be h
 and the next layout refreshes the caches. vid's own workaround for the menu
 (kept mounted, hidden) stays; it is harmless.
 
+## A scrolled container took clicks meant for what is above it
+
+`Node::hit_inner` adds the scroll offset to the point and then tests it
+against zero, so a container scrolled down by `n` pixels also matched points
+up to `n` pixels above its own box, and handed them to the rows scrolled out
+there. Seen in the transcript panel: once the pane had scrolled, a click on
+Pause in the header above it marked a line instead, until the pane was
+scrolled back to its top. A scrolled container now refuses a point outside
+its own box, unless a hoisted (z-indexed) child claims it. Not checked
+against upstream `main`.
+
 ## Upstream has the same fix, unreleased
 
 blitz `main` commit `f102663` (PR #1244, 2026-10-23, "Skip nodes dropped

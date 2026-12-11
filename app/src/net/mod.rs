@@ -408,6 +408,7 @@ pub fn use_remote() -> Remote {
             }
         };
         let transcriber = Arc::new(crate::transcribe::worker::Transcriber::new(audio.transcript_feed(), local.clone()));
+        transcriber.set_floor(saved.transcribe_floor());
         if let Some(value) = &Args::get().transcribe {
             transcriber.start_from_flag(value);
         }

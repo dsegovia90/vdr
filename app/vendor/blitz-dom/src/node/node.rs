@@ -1441,6 +1441,22 @@ impl Node {
             return None;
         }
 
+        // vid patch: the tests above compare the scrolled point against zero,
+        // so a scrolled container also matched points up to its scroll offset
+        // above (or left of) its own box, where its scrolled-away content
+        // would be were it not clipped. A click on whatever sits above a
+        // scrolled pane then went to a row scrolled out under it. Content
+        // scrolled out of a container cannot be hit; hoisted (z-indexed)
+        // children are left to their own test below.
+        let scroll = self.scroll_offset();
+        if (scroll.x != 0.0 || scroll.y != 0.0) && !matches_hoisted_content {
+            let local_x = x - scroll.x as f32;
+            let local_y = y - scroll.y as f32;
+            if local_x < 0.0 || local_y < 0.0 || local_x > size.width || local_y > size.height {
+                return None;
+            }
+        }
+
         // Descendants overwrite, so the innermost scroll container's thumb
         // wins. Thumb coords are border-box relative (unscrolled).
         if matches_self
