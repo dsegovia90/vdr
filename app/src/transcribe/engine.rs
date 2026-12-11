@@ -121,8 +121,17 @@ impl Engine {
     /// The text in `samples` (16 kHz, mono, -1..1), trimmed; empty when
     /// nothing was said. Blocks for the whole computation.
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, EngineError> {
+        self.transcribe_scored(samples).map(|(text, _)| text)
+    }
+
+    /// [`transcribe`](Self::transcribe), with how sure the model was of the
+    /// token it was least sure of (0 to 1), when it says: the runtime gives
+    /// each token a confidence, which for Parakeet comes from how spread its
+    /// choice was. `None` for no tokens, or a model that gives none
+    /// (Moonshine's are all zero).
+    pub fn transcribe_scored(&mut self, samples: &[f32]) -> Result<(String, Option<f32>), EngineError> {
         if samples.is_empty() {
-            return Ok(String::new());
+            return Ok((String::new(), None));
         }
         if let Some(max) = self.max_samples().filter(|max| samples.len() > *max) {
             return Err(EngineError::TooLong { samples: samples.len(), max });
@@ -134,7 +143,8 @@ impl Engine {
             samples.len() as f64 / RATE as f64,
             started.elapsed().as_millis()
         );
-        Ok(transcript.text.trim().to_string())
+        let least = super::doubt::least_sure(transcript.tokens.iter().map(|token| token.p));
+        Ok((transcript.text.trim().to_string(), least))
     }
 }
 

@@ -302,6 +302,12 @@ pub struct Settings {
     /// it hands what everyone says to whatever runs as us.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
     pub tool_socket: Option<bool>,
+    /// The confidence, in hundredths, under which a short transcript line is
+    /// dropped as the model's invention (`transcribe/doubt.rs`). `None` is
+    /// the default there; 0 drops nothing
+    /// ([`transcribe_floor`](Self::transcribe_floor)).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_hundredths")]
+    pub transcribe_floor: Option<u8>,
 
     /// Whether compact view shows our own tile. `None` is the default, which
     /// is **off** ([`compact_shows_self`](Self::compact_shows_self)): the
@@ -407,6 +413,12 @@ impl Settings {
         self.tool_socket.unwrap_or(false)
     }
 
+    /// The confidence under which a short transcript line is dropped.
+    pub fn transcribe_floor(&self) -> f32 {
+        self.transcribe_floor
+            .map_or(crate::transcribe::doubt::FLOOR, |hundredths| crate::transcribe::doubt::clean(hundredths as f32 / 100.0))
+    }
+
     /// The model chosen to transcribe with.
     pub fn transcribe_model(&self) -> &'static crate::transcribe::models::Model {
         self.transcribe_model
@@ -423,6 +435,18 @@ fn lenient_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
         serde_json::Value::Null => Ok(None),
         other => {
             tracing::warn!("settings: ignoring {other}: not text");
+            Ok(None)
+        }
+    }
+}
+
+/// A whole number from 0 to 100, or the default when it is anything else.
+fn lenient_hundredths<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(number) if number.as_u64().is_some_and(|n| n <= 100) => Ok(number.as_u64().map(|n| n as u8)),
+        other => {
+            tracing::warn!("settings: ignoring {other}: not a whole number from 0 to 100");
             Ok(None)
         }
     }
@@ -1119,6 +1143,17 @@ mod tests {
         assert_eq!(odd.name.as_deref(), Some("Ada"));
         let odd: Settings = serde_json::from_str(r#"{"transcribe_model":5}"#).expect("still valid");
         assert_eq!(odd.transcribe_model, None);
+
+        // The floor: the default until set, in hundredths once it is, and a
+        // bad value costs only itself.
+        assert_eq!(older.transcribe_floor(), crate::transcribe::doubt::FLOOR);
+        let set: Settings = serde_json::from_str(r#"{"transcribe_floor":70}"#).expect("valid");
+        assert_eq!(set.transcribe_floor(), 0.7);
+        let zero: Settings = serde_json::from_str(r#"{"transcribe_floor":0}"#).expect("valid");
+        assert_eq!(zero.transcribe_floor(), 0.0);
+        let odd: Settings = serde_json::from_str(r#"{"transcribe_floor":"high","name":"Ada"}"#).expect("still valid");
+        assert_eq!(odd.transcribe_floor(), crate::transcribe::doubt::FLOOR);
+        assert_eq!(odd.name.as_deref(), Some("Ada"));
     }
 
     #[test]
