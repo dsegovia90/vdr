@@ -91,16 +91,14 @@ fn TranscribeCalls() -> Element {
                 }
             }
         }
-        // Shown whatever the switch says: `--transcribe` runs it with the
-        // switch off, and the dial is what a test run is for.
-        DoubtDial {}
         for (model, shown) in now.models.iter().cloned() {
             ModelRow { key: "{model.id}", model, shown, chosen: model.id == chosen.id }
         }
     }
 }
 
-/// The confidence under which a short line is dropped, stepped up and down.
+/// The confidence under which a short line is dropped, stepped up and down,
+/// drawn inside the row of a model that gives one.
 /// It takes effect on the next line; nothing already written changes.
 #[component]
 fn DoubtDial() -> Element {
@@ -119,11 +117,15 @@ fn DoubtDial() -> Element {
     let now = floor();
     let shown = if now <= 0.0 { "Off".to_string() } else { format!("{now:.2}") };
     rsx! {
-        Row {
-            title: "Made-up short lines",
-            first: false,
-            description: "With an open microphone the model can write \"Yeah.\" or \"Okay.\" for a cough or a key. A line of one or two words is left out when the model's confidence in it is under this number. Higher leaves out more, and may lose a real short reply; Off keeps everything. Longer lines are never touched.",
-            div { class: "flex flex-row items-center gap-2",
+        // Under the model's text, past its radio button (`w-4` and `gap-3`).
+        div { class: "mt-3 flex flex-row items-center gap-4 pl-7",
+            div { class: "flex min-w-0 flex-1 flex-col gap-0.5",
+                span { class: "text-sm text-neutral-100", "Leave out made-up short lines" }
+                span { class: "text-xs text-neutral-500",
+                    "With an open microphone this model can write \"Yeah.\" or \"Okay.\" for a cough or a key. A line of one or two words is left out when the model's confidence in it is under this number. Higher leaves out more, and may lose a real short reply; Off keeps everything. Longer lines are never touched."
+                }
+            }
+            div { class: "flex shrink-0 flex-row items-center gap-2",
                 Button {
                     size: Size::Small,
                     onclick: move |_| {
@@ -159,7 +161,8 @@ fn ModelRow(model: &'static Model, shown: Shown, chosen: bool) -> Element {
     let (state, problem) = model_state(&shown);
     let size = model.megabytes();
     rsx! {
-        div { class: "flex flex-row items-center gap-4 border-t border-neutral-800 py-3",
+        div { class: "flex flex-col border-t border-neutral-800 py-3",
+        div { class: "flex flex-row items-center gap-4",
             div {
                 class: "flex min-w-0 flex-1 cursor-pointer flex-row items-start gap-3",
                 onclick: move |_| {
@@ -199,6 +202,12 @@ fn ModelRow(model: &'static Model, shown: Shown, chosen: bool) -> Element {
                     },
                 }
             }
+        }
+        // With the model it belongs to: only one that gives a confidence
+        // can be asked how sure it was.
+        if model.confident {
+            DoubtDial {}
+        }
         }
     }
 }
