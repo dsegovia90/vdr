@@ -138,6 +138,43 @@ impl Engine {
     }
 }
 
+/// Makes quitting the app end the process there and then, before ggml's
+/// Metal devices are torn down. Call it once a model has loaded, in the app
+/// only.
+///
+/// Cmd+Q is AppKit's `terminate:`, which calls `exit` from inside the event
+/// loop: nothing of ours is dropped, so a loaded model is still holding its
+/// Metal buffers when ggml's list of devices is destroyed, and ggml asserts
+/// that no buffer is left (`ggml_metal_rsets_free`: "you haven't deallocated
+/// all Metal resources before exiting") and aborts. macOS then says the app
+/// quit unexpectedly and writes a crash report, on every quit with
+/// transcription on.
+///
+/// Exit handlers run in reverse order of registration, and **that list is a
+/// function-local static, made when the first model loads** (read in
+/// `ggml-metal-device.cpp`), so its destructor is registered then. A handler
+/// registered at startup therefore ran after it, too late: seen. Registered
+/// here, after a load, ours runs first, and `_exit` leaves the rest undone;
+/// the system takes back the memory either way. Not for the command-line
+/// modes, which drop their engine and keep their exit codes.
+#[cfg(target_os = "macos")]
+pub fn end_at_exit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    extern "C" fn end() {
+        // SAFETY: `_exit` takes a status and does not return.
+        unsafe { libc::_exit(0) }
+    }
+    ONCE.call_once(|| {
+        // SAFETY: `end` is a plain function that lives for the whole process.
+        if unsafe { libc::atexit(end) } != 0 {
+            tracing::warn!("could not register the exit handler; quitting with a model loaded may be reported as a crash");
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn end_at_exit() {}
+
 /// Threads for a machine with `available` cores: half of them, from one to
 /// [`MAX_THREADS`].
 fn threads(available: usize) -> i32 {

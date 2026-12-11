@@ -224,7 +224,11 @@ impl Transcriber {
     /// Turns transcription on with the model file at `path`.
     pub fn start_file(&self, path: PathBuf) {
         self.start_with(Box::new(move || {
-            Engine::load(&path).map(|engine| Box::new(engine) as Box<dyn Recognise>).map_err(|error| error.to_string())
+            let engine = Engine::load(&path).map_err(|error| error.to_string())?;
+            // Only here, where the real engine is loaded for the app: a
+            // test's stand-in must not make the test process exit clean.
+            super::engine::end_at_exit();
+            Ok(Box::new(engine) as Box<dyn Recognise>)
         }));
     }
 
