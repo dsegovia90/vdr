@@ -175,6 +175,8 @@ pub struct Remote {
     pub transcripts: Arc<crate::transcribe::file::Transcripts>,
     /// The Experimental tab's switch for it, which turns it on and off.
     pub transcription: Arc<crate::transcribe::switch::Transcription>,
+    /// The tool socket: programs following the transcript and posting back.
+    pub tools: Arc<crate::tools::server::Tools>,
 }
 
 /// Starts whichever remote path the command line asked for.
@@ -421,6 +423,13 @@ pub fn use_remote() -> Remote {
             saved.transcribe_model(),
             Args::get().transcribe.is_some(),
         );
+        // The tool socket, as saved or as `--tools` says; served only while
+        // transcription runs.
+        let tools = crate::tools::server::Tools::start(
+            transcriber.clone(),
+            transcripts.clone(),
+            saved.serves_tools() || Args::get().tools,
+        );
         let share = ShareWish::new();
         let (tap, feed) = frame_tap();
         // The decision, not the feed, is what gets deferred. The call thread
@@ -519,6 +528,7 @@ pub fn use_remote() -> Remote {
             transcriber,
             transcripts,
             transcription,
+            tools,
         }
     })
 }

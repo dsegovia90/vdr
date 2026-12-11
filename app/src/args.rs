@@ -43,9 +43,13 @@
 //! vdr --who team --json                   # who is in a room, printed, then exit; no window (see `who`)
 //! vdr --transcribe-file a.wav --transcribe-model m.gguf  # a recording's text, printed, then exit; no window (see `transcribe::cli`)
 //! vdr --ephemeral --transcribe m.gguf     # transcribe the call from the start, for testing: a model id (downloaded) or a .gguf file
+//! vdr --profile /tmp/p --transcribe m.gguf --tools  # and serve the transcript to programs, for testing (see `tools`)
+//! vdr --follow --profile /tmp/p           # that instance's transcript as JSON lines; no window (see `tools::cli`)
+//! vdr --post 'hello' --as kepler --profile /tmp/p  # text shown only in that instance's transcript; no window
 //! ```
 //!
-//! `--who` is read by `crate::who`, before this parser and before logging
+//! `--who` is read by `crate::who`, and `--follow` and `--post` by
+//! `crate::tools::cli`, before this parser and before logging
 //! starts: it is a different program sharing the binary, whose bad
 //! arguments must fail with an exit code rather than a log line, and which
 //! must not open the app's log file.
@@ -309,6 +313,10 @@ pub struct Args {
     /// .gguf path>`); a model id must be downloaded already. The setting
     /// that does this for people is not here yet.
     pub transcribe: Option<String>,
+    /// Serve the transcript to programs on this computer from the start,
+    /// for testing (`--tools`), as the Experimental tab's switch does,
+    /// without saving it, until that switch is touched.
+    pub tools: bool,
 }
 
 impl Args {
@@ -354,6 +362,7 @@ impl Args {
         let mut spare_route = None;
         let mut fake_web = None;
         let mut transcribe = None;
+        let mut tools = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => peering = Peering::Listen,
@@ -445,6 +454,7 @@ impl Args {
                         tracing::error!("--profile needs a folder; this run uses a throwaway one");
                     }
                 }
+                "--tools" => tools = true,
                 "--transcribe" => match args.next() {
                     Some(value) => transcribe = Some(value),
                     None => tracing::error!("--transcribe needs a model id or a .gguf file"),
@@ -479,6 +489,7 @@ impl Args {
             spare_route,
             fake_web,
             transcribe,
+            tools,
         }
     }
 }
