@@ -210,17 +210,23 @@ fn Offered(
 }
 
 /// An on/off switch. A plain element rather than a [`Button`]: it has no
-/// label to keep from wrapping, and its look is its state.
+/// label to keep from wrapping, and its look is its state. A disabled one
+/// is dimmed and takes no clicks.
 #[component]
-pub(super) fn Switch(on: bool, onclick: EventHandler<MouseEvent>) -> Element {
+pub(super) fn Switch(on: bool, onclick: EventHandler<MouseEvent>, #[props(default)] disabled: bool) -> Element {
     rsx! {
         div {
-            class: if on {
-                "relative h-6 w-11 shrink-0 cursor-pointer rounded-full bg-blue-600"
-            } else {
-                "relative h-6 w-11 shrink-0 cursor-pointer rounded-full bg-neutral-700"
+            class: match (on, disabled) {
+                (true, false) => "relative h-6 w-11 shrink-0 cursor-pointer rounded-full bg-blue-600",
+                (false, false) => "relative h-6 w-11 shrink-0 cursor-pointer rounded-full bg-neutral-700",
+                (true, true) => "relative h-6 w-11 shrink-0 rounded-full bg-blue-600 opacity-40",
+                (false, true) => "relative h-6 w-11 shrink-0 rounded-full bg-neutral-700 opacity-40",
             },
-            onclick: move |event| onclick.call(event),
+            onclick: move |event| {
+                if !disabled {
+                    onclick.call(event);
+                }
+            },
             div {
                 class: if on {
                     "absolute left-[22px] top-[2px] h-5 w-5 rounded-full bg-white"

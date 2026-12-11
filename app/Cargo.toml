@@ -88,7 +88,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The decode pipeline calls `tokio::spawn`, so building one needs a runtime in
 # context even for the in-process loopback -- there is no non-async way in.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 # Local speech-to-text (transcribe.cpp and ggml, built from source with cmake).
 # Pinned exactly: a young 0.x interface that moves every few weeks, and this
 # is the version whose speed and accuracy were measured. Only

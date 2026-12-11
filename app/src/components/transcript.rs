@@ -17,6 +17,11 @@
 //! of text with Cmd/Ctrl-C (read in its source, not relied on); it does not
 //! send a click at the end of a drag, so a drag never moves the range.
 //!
+//! **A program's post is a row of its own look** (a grey border, the tool's
+//! name and a `tool` tag), its text below on lines of its own as the program
+//! broke it: `whitespace-pre-line`, which blitz hands to parley as
+//! preserve-breaks (read in their source, not seen running).
+//!
 //! **Following the bottom** is in [`Transcript::follow_later`] and
 //! [`Transcript::to_bottom`]; the reason it waits is there.
 
@@ -36,7 +41,7 @@ use crate::net::RemoteStatus;
 use crate::transcribe::file::Transcripts;
 use crate::transcribe::switch::{Transcription, pausable};
 use crate::transcribe::worker::{Event, Status, Transcriber};
-use crate::transcript::{Lines, Selection, at_bottom, clock, copy_text, speaker, status_text};
+use crate::transcript::{Item, Lines, Selection, at_bottom, clock, copy_text, speaker, status_text, tool};
 
 /// How long after a line lands the pane is scrolled to its bottom; see
 /// [`Transcript::follow_later`].
@@ -106,18 +111,18 @@ pub fn use_transcript_provider(transcriber: Arc<Transcriber>, call: Signal<Remot
                     if *status.peek() != next {
                         status.set(next);
                     }
+                    return;
                 }
-                Event::Line(line) => {
-                    lines.write().insert(line);
-                    let held = *selection.peek();
-                    let kept = held.kept(&lines.peek());
-                    if kept != held {
-                        selection.set(kept);
-                    }
-                    if *open.peek() && *following.peek() {
-                        transcript.follow_later();
-                    }
-                }
+                Event::Line(line) => lines.write().insert(line),
+                Event::Post(post) => lines.write().post(post),
+            }
+            let held = *selection.peek();
+            let kept = held.kept(&lines.peek());
+            if kept != held {
+                selection.set(kept);
+            }
+            if *open.peek() && *following.peek() {
+                transcript.follow_later();
             }
         }
     });
@@ -243,12 +248,17 @@ struct Row {
     own: bool,
     /// The class of the speaker's name.
     name_class: &'static str,
+    /// A program's post, not speech.
+    post: bool,
     marked: bool,
 }
 
 /// Our own name's class: the blue of our rows' left border, and not one of
 /// [`NAME_COLOURS`].
 const OWN_NAME: &str = "font-medium text-blue-300";
+
+/// A program's name's class on its post: grey, so not anyone's colour.
+const POST_NAME: &str = "font-medium text-neutral-300";
 
 /// A peer's name's class, by the colour the lines gave them: all light
 /// enough to read on the panel, none blue. Whole literals, or Tailwind
@@ -280,6 +290,15 @@ fn row_class(own: bool, marked: bool) -> &'static str {
     }
 }
 
+/// A post's row: a grey border, never one a speaker has.
+fn post_class(marked: bool) -> &'static str {
+    if marked {
+        "cursor-pointer border-l-2 border-neutral-400 bg-blue-900 px-2 py-1 text-sm leading-snug break-words"
+    } else {
+        "cursor-pointer border-l-2 border-neutral-400 bg-neutral-800 px-2 py-1 text-sm leading-snug break-words hover:bg-neutral-700"
+    }
+}
+
 /// "1 line", "3 lines".
 fn lines_word(count: usize) -> String {
     if count == 1 { "1 line".to_string() } else { format!("{count} lines") }
@@ -303,14 +322,30 @@ pub fn TranscriptPanel() -> Element {
             .entries()
             .iter()
             .enumerate()
-            .map(|(position, entry)| Row {
-                id: entry.id,
-                clock: clock(entry.line.started),
-                speaker: speaker(&entry.line),
-                text: entry.line.text.clone(),
-                own: entry.line.own,
-                name_class: name_class(lines.colour(&entry.line)),
-                marked: range.is_some_and(|(first, last)| (first..=last).contains(&position)),
+            .map(|(position, entry)| {
+                let marked = range.is_some_and(|(first, last)| (first..=last).contains(&position));
+                match &entry.item {
+                    Item::Line(line) => Row {
+                        id: entry.id,
+                        clock: clock(line.started),
+                        speaker: speaker(line),
+                        text: line.text.clone(),
+                        own: line.own,
+                        name_class: name_class(lines.colour(line)),
+                        post: false,
+                        marked,
+                    },
+                    Item::Post(post) => Row {
+                        id: entry.id,
+                        clock: clock(post.at),
+                        speaker: tool(post),
+                        text: post.text.clone(),
+                        own: false,
+                        name_class: POST_NAME,
+                        post: true,
+                        marked,
+                    },
+                }
             })
             .collect();
         (rows, range, lines.trimmed(), lines.is_empty())
@@ -417,7 +452,7 @@ pub fn TranscriptPanel() -> Element {
                 for row in rows {
                     div {
                         key: "{row.id}",
-                        class: row_class(row.own, row.marked),
+                        class: if row.post { post_class(row.marked) } else { row_class(row.own, row.marked) },
                         onclick: move |_| {
                             let next = selection.peek().click(row.id);
                             selection.set(next);
@@ -429,8 +464,15 @@ pub fn TranscriptPanel() -> Element {
                         // on an inline span does nothing in blitz (seen:
                         // time, name and text ran together).
                         span { class: "text-xs text-neutral-500", "{row.clock}\u{a0}\u{a0}" }
-                        span { class: row.name_class, "{row.speaker}\u{a0}\u{a0}" }
-                        span { class: "text-neutral-200", "{row.text}" }
+                        if row.post {
+                            span { class: row.name_class, "{row.speaker}\u{a0}" }
+                            span { class: "text-xs uppercase text-neutral-400", "tool" }
+                            // On lines of its own, as the program broke it.
+                            div { class: "whitespace-pre-line text-neutral-200", "{row.text}" }
+                        } else {
+                            span { class: row.name_class, "{row.speaker}\u{a0}\u{a0}" }
+                            span { class: "text-neutral-200", "{row.text}" }
+                        }
                     }
                 }
                 // Remounted at each settle, to scroll from its mount; see

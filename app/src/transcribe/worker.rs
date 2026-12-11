@@ -39,8 +39,16 @@
 //! only a word or two from under two seconds of audio that the model was
 //! unsure of (`doubt.rs`, with the measurements). Those are counted.
 //!
+//! **Posts from programs pass through here too** ([`Transcriber::post`]):
+//! text a program on this computer handed back over the tool socket
+//! (`crate::tools`), shown only to us. They go to the same listeners as
+//! lines, so the panel, the transcript file and the socket's followers see
+//! lines and posts in one order. The transcriber does nothing else with
+//! them: they never reach the taps, the model or the call.
+//!
 //! **Nothing said is ever logged**: counts, lengths and timings only. A
-//! [`Line`]'s `Debug` leaves its text out.
+//! [`Line`]'s `Debug` leaves its text out, and a [`Post`]'s its text and its
+//! tool's name.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -143,12 +151,35 @@ impl std::fmt::Debug for Line {
     }
 }
 
+/// Text a program on this computer posted, shown only to us.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Post {
+    /// When it arrived, by this machine's clock.
+    pub at: SystemTime,
+    /// The name the program gave, cleaned (`name::clean`); `None` for none.
+    pub tool: Option<String>,
+    /// Cleaned: no control characters but newlines (`tools::wire::clean_text`).
+    pub text: String,
+}
+
+impl std::fmt::Debug for Post {
+    /// Never the text, nor the tool's name: its length only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Post")
+            .field("at", &self.at)
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a listener hears.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Sent when it changes, and once to each new listener.
     Status(Status),
     Line(Line),
+    /// A program's post, whatever the status: it is not speech.
+    Post(Post),
 }
 
 /// What the current turn-on has done, for the log and the interface. Counts
@@ -336,8 +367,15 @@ impl Transcriber {
         self.shared.counts.lock().map(|counts| *counts).unwrap_or_default()
     }
 
-    /// Sends `listener` the status now, then every change and every line
-    /// until it is closed. Lines said before it listened are not sent.
+    /// Hands a program's post to every listener, on or off. Never to the
+    /// taps, the model or the call.
+    pub fn post(&self, post: Post) {
+        self.shared.emit(Event::Post(post));
+    }
+
+    /// Sends `listener` the status now, then every change, every line and
+    /// every post until it is closed. Lines said before it listened are not
+    /// sent.
     pub fn listen(&self, listener: UnboundedSender<Event>) {
         let Ok(state) = self.shared.state.lock() else { return };
         if listener.unbounded_send(Event::Status(state.shown.clone())).is_err() {
@@ -976,6 +1014,28 @@ mod tests {
         for bad in ["whisper", "", "model.bin"] {
             assert!(choose(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A post reaches every listener even while nothing transcribes, and
+    /// counts as no line.
+    #[test]
+    fn a_post_reaches_listeners_while_off() {
+        let mut rig = rig();
+        assert_eq!(next(&mut rig.events), Event::Status(Status::Off));
+        let post = Post { at: at(1.0), tool: Some("kepler".to_string()), text: "two\nlines".to_string() };
+        rig.transcriber.post(post.clone());
+        assert_eq!(next(&mut rig.events), Event::Post(post));
+        assert_eq!(rig.transcriber.counts().lines, 0);
+        assert_eq!(rig.feed.generation(), 0, "nothing is fed");
+    }
+
+    #[test]
+    fn a_post_shown_for_debugging_holds_no_text_and_no_tool() {
+        let post = Post { at: at(0.0), tool: Some("kepler".to_string()), text: "the secret plan".to_string() };
+        let shown = format!("{post:?} {:?}", Event::Post(post.clone()));
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("kepler"), "{shown}");
+        assert!(shown.contains("15"), "its length: {shown}");
     }
 
     #[test]

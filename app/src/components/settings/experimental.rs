@@ -11,6 +11,13 @@
 //! live in `transcribe::switch`, which outlives this tab; the tab draws what
 //! it sends and calls in. Switching on never downloads: with no model on
 //! disk, the tab offers the download.
+//!
+//! Letting programs read the transcript (**off** by default: it hands what
+//! everyone says to whatever runs as us): the tool socket, `crate::tools`.
+//! Its switch is **disabled, not merely inert**, while transcription is off:
+//! there is nothing to read then, and the panel a post would land in is not
+//! there, so a switch that seemed to work would mislead. Its saved value is
+//! kept meanwhile.
 
 use std::sync::Arc;
 
@@ -25,6 +32,7 @@ use crate::transcribe::doubt;
 use crate::transcribe::models::Model;
 use crate::transcribe::switch::{Shown, Transcription, View};
 use crate::transcribe::worker::Status;
+use crate::tools::server::{Serve, Tools, View as ToolsView};
 
 /// Only transcription is still being tried out; the switches that proved
 /// themselves live with what they change, in the Network and Topology tabs.
@@ -38,6 +46,7 @@ pub fn ExperimentalTab() -> Element {
             }
             div { class: "mt-6 flex flex-col",
                 TranscribeCalls {}
+                ToolSocket {}
             }
         }
     }
@@ -95,6 +104,74 @@ fn TranscribeCalls() -> Element {
             ModelRow { key: "{model.id}", model, shown, chosen: model.id == chosen.id }
         }
     }
+}
+
+/// The tool socket's switch, and where it stands while on.
+#[component]
+fn ToolSocket() -> Element {
+    let tools = use_context::<Arc<Tools>>();
+    let transcription = use_context::<Arc<Transcription>>();
+    let mut view = use_signal(|| None::<ToolsView>);
+    let mut transcribing = use_signal(|| false);
+    let tx = use_channel(move |next: ToolsView| view.set(Some(next)));
+    // Only whether transcription is on (or was started by `--transcribe`),
+    // written when that changes.
+    let watched = use_channel(move |next: View| {
+        let on = next.on || next.status != Status::Off;
+        if *transcribing.peek() != on {
+            transcribing.set(on);
+        }
+    });
+    use_hook({
+        let tools = tools.clone();
+        move || {
+            tools.watch(tx);
+            transcription.watch(watched);
+        }
+    });
+    let Some(now) = view() else { return rsx! {} };
+    let enabled = transcribing();
+    let status = tools_status(&now, enabled);
+    rsx! {
+        Row {
+            title: "Let programs read the transcript",
+            first: false,
+            description: "Opens a socket in vdr's data folder, usable only by you, where a program on this computer can follow the transcript as it is written and post text back. A post is shown only to you, in the transcript panel, and is never sent to the call. Needs Transcribe calls.",
+            Switch {
+                on: now.on,
+                disabled: !enabled,
+                onclick: move |_| {
+                    // Read into a local first: no read guard is held past here.
+                    let on = view.peek().as_ref().is_some_and(|view| view.on);
+                    let next = !on;
+                    tools.set_on(next);
+                    Settings::update(move |settings| settings.tool_socket = Some(next));
+                },
+            }
+        }
+        if let Some(line) = status {
+            Row { title: "Socket", first: false, description: line.text, notice: line.problem }
+        }
+    }
+}
+
+/// The socket's status row, shown while its switch is on.
+fn tools_status(view: &ToolsView, transcribing: bool) -> Option<StatusLine> {
+    if !view.on {
+        return None;
+    }
+    let line = |text: String| StatusLine { text, problem: None, offer: false };
+    Some(match &view.serve {
+        Serve::Serving(path) => line(format!("Programs can connect at {}.", path.display())),
+        Serve::Off | Serve::Waiting if !transcribing => line("Starts when Transcribe calls is on.".to_string()),
+        Serve::Off | Serve::Waiting => line("Starts when transcription is running.".to_string()),
+        Serve::InUse => line("Another copy of vdr is serving this data folder's socket.".to_string()),
+        Serve::Failed(reason) => StatusLine {
+            text: "The socket could not be opened.".to_string(),
+            problem: Some(crate::update::capitalised(reason)),
+            offer: false,
+        },
+    })
 }
 
 /// The confidence under which a short line is dropped, stepped up and down,
@@ -296,6 +373,18 @@ mod tests {
         let line = status_line(&with(true, Shown::Downloading(42), Status::Off)).expect("said");
         assert!(!line.offer);
         assert!(line.text.contains("42%"), "{line:?}");
+    }
+
+    #[test]
+    fn the_socket_says_where_it_stands_only_while_on() {
+        let view = |on, serve| ToolsView { on, serve };
+        assert_eq!(tools_status(&view(false, Serve::Off), true), None);
+        let serving = tools_status(&view(true, Serve::Serving("/d/tools.sock".into())), true).expect("said");
+        assert!(serving.text.contains("/d/tools.sock"), "{serving:?}");
+        assert!(tools_status(&view(true, Serve::Waiting), false).unwrap().text.contains("Transcribe calls"));
+        assert!(tools_status(&view(true, Serve::InUse), true).unwrap().text.contains("Another copy"));
+        let failed = tools_status(&view(true, Serve::Failed("could not open the socket: too long".into())), true).unwrap();
+        assert_eq!(failed.problem.as_deref(), Some("Could not open the socket: too long"));
     }
 
     #[test]
