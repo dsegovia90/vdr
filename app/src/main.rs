@@ -46,7 +46,35 @@ fn main() {
     init_logging();
     install_crypto_provider();
     warn_if_unbundled();
+    #[cfg(target_os = "macos")]
+    end_at_exit();
     dioxus_native::launch(App);
+}
+
+/// Makes quitting the app end the process there and then, before the C++
+/// side's static destructors run.
+///
+/// Cmd+Q is AppKit's `terminate:`, which calls `exit` from inside the event
+/// loop: nothing of ours is dropped, so a loaded speech model is still
+/// holding its Metal buffers when ggml's static list of devices is
+/// destroyed, and ggml asserts that no buffer is left (`ggml_metal_rsets_free`:
+/// "you haven't deallocated all Metal resources before exiting") and aborts.
+/// macOS then says the app quit unexpectedly and writes a crash report, on
+/// every quit with transcription on. Handlers run in reverse order of
+/// registration, and that list was registered before `main`, so this one
+/// runs first and `_exit` leaves the rest undone; the system takes back the
+/// memory either way. Registered only here, on the way into the window, so
+/// the command-line modes above keep their exit codes.
+#[cfg(target_os = "macos")]
+fn end_at_exit() {
+    extern "C" fn end() {
+        // SAFETY: `_exit` takes a status and does not return.
+        unsafe { libc::_exit(0) }
+    }
+    // SAFETY: `end` is a plain function that lives for the whole process.
+    if unsafe { libc::atexit(end) } != 0 {
+        tracing::warn!("could not register the exit handler; quitting with a model loaded may be reported as a crash");
+    }
 }
 
 /// What is logged when `RUST_LOG` says nothing: our own progress and the audio
