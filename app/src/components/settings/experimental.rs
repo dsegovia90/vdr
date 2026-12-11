@@ -91,9 +91,9 @@ fn TranscribeCalls() -> Element {
                 }
             }
         }
-        if now.on {
-            DoubtDial {}
-        }
+        // Shown whatever the switch says: `--transcribe` runs it with the
+        // switch off, and the dial is what a test run is for.
+        DoubtDial {}
         for (model, shown) in now.models.iter().cloned() {
             ModelRow { key: "{model.id}", model, shown, chosen: model.id == chosen.id }
         }
