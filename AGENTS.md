@@ -143,6 +143,25 @@ focus.
   Our `transcribing` in presence, and the mark on our tile, mean "running
   now", so a pause turns both off and a resume back on; nothing new is said
   for a pause. Turning the switch off clears it.
+- **The tool socket** (`tools/`; README, "The transcript, for another
+  program") is tested against a `--profile` instance, never an
+  `--ephemeral` one, whose data folder is named by its process id and so
+  unreachable from `vdr --follow`/`--post`. `--tools` (testing only) turns
+  it on for the run, as `--transcribe` does transcription, until the
+  Experimental tab's switch is touched:
+
+  ```sh
+  ./target/dx/vdr/release/macos/Vdr.app/Contents/MacOS/vdr --profile /tmp/vdr-t \
+      --transcribe m.gguf --tools --no-audio --camera-off --relay http://localhost:4443/t
+  vdr --follow --profile /tmp/vdr-t
+  vdr --post 'hello' --as kepler --profile /tmp/vdr-t
+  ```
+
+  It is served only while transcription's status is not off (the rule that
+  shows the panel's button), so with `--no-audio` there are no peers' lines
+  to follow, only our own and posts. A post is refused outside a join
+  (`Transcripts::in_join`, from Preparing to the end of the attempt), so
+  loopback refuses every one.
 - **Rooms (`--relay`) need a relay running.** `just relay` builds and runs the
   stock `moq-relay` from a checkout of [moq-dev/moq](https://github.com/moq-dev/moq)
   (the recipe expects it at `~/projects/demos/moq`; adjust to yours). It
@@ -432,6 +451,26 @@ focus.
   mounted only then. Blitz-shell then redraws once per display refresh
   (`AutoVsync`), repainting the whole window each time. Over
   `web_layout::MOVING_MAX` carrying lines only the focus's paths move.
+- **A post is the program's words, never ours, and never the room's.**
+  It travels as `Event::Post` through the transcriber's listeners
+  (`Transcriber::post`), so the panel, the transcript file and the socket's
+  followers see lines and posts in one order with no plumbing of their own;
+  it reaches no tap, no model, no presence field and nothing on the wire.
+  Keep it so: nothing a program sends has a path to the audio or the call.
+  In the file every line of a post starts `>> ` (`file::format_post`),
+  where a phrase starts with its time and the header with `# `.
+- **The tool socket never waits on a program.** Each follower has a
+  bounded queue (`tools::server::QUEUE`) offered with `try_send`; a full one
+  drops the follower. Writes happen in the connection's own task, with a
+  timeout, and the hub's mutex is never held across an await. The socket is
+  0600 and every connection's peer uid is checked (macOS's handling of a
+  socket file's mode on connect was not checked, so the uid check is the
+  guard that counts). One vdr per data folder serves it, by an `flock` on
+  `tools.lock` (`File::try_lock`, read in std's source to be `flock` on
+  Linux and Apple), so a socket file found while holding the lock is a dead
+  run's and is replaced, and another live vdr's is left alone. A vdr that
+  found it in use tries again at the next status change or switch touch,
+  not on a timer.
 - **Video tiles are flex rows, not a grid** (`components/layout.rs`), with
   zero-height line breaks per breakpoint. The box *is* the card; the paint code
   crops the sides when a box is narrower than the video.
@@ -506,6 +545,11 @@ focus.
   a bar along the bottom. Add `overflow-x-hidden` to a pane that should only
   scroll vertically.
 - **No tooltips**: blitz ignores `title`.
+- **A post's text keeps its line breaks with `whitespace-pre-line`**
+  (`components/transcript.rs`): blitz hands `white-space-collapse` to
+  parley, which keeps CR and LF as forced breaks under preserve-breaks
+  (read in blitz-dom's `stylo_to_parley.rs` and parley 0.12's
+  `resolve/tree.rs`, not yet seen on screen).
 
 ## Conventions
 
@@ -540,13 +584,15 @@ focus.
   a segment's samples, a model's output. Counts, lengths and timings only.
   `transcribe::worker::Line` and `feed::Piece` have hand-written `Debug`
   impls that leave the content out; keep it so for anything that carries
-  speech.
+  speech. A program's post is treated the same, its tool's name included:
+  `worker::Post`, `tools::wire::Request` and `tools::cli::Command` have such
+  impls, each with a test.
 
 ## Layout of `app/src/`
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe` for testing; `--who` is read apart, in `who.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe` and `--tools` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap (an action is bound to a chord, or, for the subroom digits, to a modifier held with 1 to 9: one row, stored as `"join_subroom": "cmd+digit"`), which key a press is, ids a newer build left kept for saving. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
@@ -555,14 +601,18 @@ focus.
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
-| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines and status, counts), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line; `--transcribe` |
+| `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines, posts and status, counts; `post` hands a program's post to the listeners and nothing else), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line; `--transcribe` |
 | `transcribe/feed.rs` | the taps: `Feed` (on, off or paused as one atomic, a generation of its own per turn-on and per pause or resume, the bounded channel to the worker, segments lost on the way in, our id) and `Tap`, one per person (a peer's decoded voice in `net/audio.rs`, our microphone after echo cancellation in `audio/control.rs`), which holds a cutter only while on and the person is in our room (`in_our_room`, pure), never waits, and is a drop guard |
 | `transcribe/queue.rs` | the segments waiting for the model, oldest said first, bounded by the audio waiting; dropping the oldest and being behind (pure) |
 | `transcribe/switch.rs` | the Experimental tab's switch: `Transcription` (the switch and the chosen model as saved, the downloads, one task that starts and stops the transcriber), what to run (`want`, pure), the call screen's pause (`pausable`, `under_pause`, `stays_paused`, pure; held by the transcriber, never saved) and what the tab draws, sent only when it changes |
-| `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line, appended and flushed per line; local time (`Stamp`), the file name and the line format the panel's copy shares (pure) |
+| `transcribe/file.rs` | the transcript file: one per join in `transcripts/` in the data folder (0700, files 0600), made on the first line or post, appended and flushed per line; local time (`Stamp`), the file name and the line and post formats the panel's copy shares (pure); whether a join is going on (`in_join`), what "in a call" means for a post |
 | `transcribe/cli.rs` | `vdr --transcribe-file`: a WAV's text, printed, then exit, with no window, devices or log file; its command line and WAV reader (pure) |
 | `who.rs` | `vdr --who <room>`: who is in a room, printed, then exit, with no window, devices, settings or log file. Its own strict command line (read in `main` before logging starts), a recent room by name, when the room has settled, the text and `--json` output, exit codes (pure) |
-| `transcript.rs` | the transcript panel's lines (by when said, capped), the marked range, the copy text, whether the pane is at its bottom, each speaker's name colour (one of eight, in the order peers first speak, per join; ours stays blue) (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
+| `tools/wire.rs` | the tool socket's JSON lines: the version, requests and their errors, every message's shape, times as RFC 3339 UTC, a post's cleaning and caps (pure) |
+| `tools/backlog.rs` | the last minutes of lines and posts a new follower is sent first, by time, bounded by age and count, never from before the join (pure) |
+| `tools/server.rs` | the tool socket: `Tools` (the switch, served while transcription runs, the lock file and a stale socket, the peer check), the hub every line and post is offered to, each connection's hello, request and answer, the tab's `View` |
+| `tools/cli.rs` | `vdr --follow` and `vdr --post`: their strict command line and durations (pure), the blocking client, exit codes |
+| `transcript.rs` | the transcript panel's entries, lines and programs' posts (by when said or arrived, capped), the marked range, the copy text, whether the pane is at its bottom, each speaker's name colour (one of eight, in the order peers first speak, per join; ours stays blue) (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
 | `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
@@ -589,12 +639,12 @@ focus.
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |
 | `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included, compact view's switch), `layout.rs` (rows, share mode and compact view), `measure.rs` (the tile area's size, for compact view), `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
-| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs`, `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it |
+| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it |
 
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcript.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `tools/wire.rs`, `tools/backlog.rs`, `tools/cli.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.
