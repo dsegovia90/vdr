@@ -67,10 +67,14 @@ is the page for someone who was sent a build and a link.
 
 A direct call needs no relay:
 
-1. Run vdr on two machines (or twice on one, with `--camera` to pick
-   different cameras).
+1. Run vdr on two machines.
 2. Copy the key from one window into the field at the top of the other.
 3. Connect. You are on a call.
+
+On one machine, start the second copy with `--ephemeral`, which gives it a
+key of its own: two copies otherwise share one key, and vdr refuses to dial
+itself. `--camera` picks a different camera for it, and `--no-audio` keeps
+the two from hearing each other through the same speaker and microphone.
 
 ## How a call connects
 
