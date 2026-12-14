@@ -2,8 +2,8 @@
 //! so every shape is tested without a socket.
 //!
 //! **A small versioned contract.** The server says `hello` with
-//! [`PROTOCOL`] first. Programs are written against the README's
-//! description of these shapes, so a field or a message type is added,
+//! [`PROTOCOL`] first. Programs are written against the description
+//! of these shapes in `docs/tool-socket.md`, so a field or a message type is added,
 //! never renamed or removed, and a client is told to ignore what it does
 //! not know. Unknown request fields are ignored here for the same reason.
 //!
