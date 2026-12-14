@@ -40,6 +40,7 @@ The project is pre-1.0; expect things to change.
 - [Building and running](#building-and-running)
 - [Builds and releases](#builds-and-releases)
 - [Contributing](#contributing)
+- [Built with AI](#built-with-ai)
 - [How it is built](#how-it-is-built)
 
 More detail lives in [`docs/`](docs/):
@@ -442,6 +443,31 @@ the working guide to this codebase: how to run and test it, which dependency
 pins are load-bearing and why, and what a pull request should say. It is
 written so that a coding agent can be pointed at it, and it reads the same for
 a person.
+
+## Built with AI
+
+Most of this code was written by AI coding agents, directed and reviewed by a
+person. [`AGENTS.md`](AGENTS.md) is the guide they work from. Every change is
+a pull request that passes CI, and anything that changes behaviour is tried
+by hand before it merges.
+
+We think that is a reasonable way to build this app in particular, because
+of how little a mistake in it can reach:
+
+- **A call is ephemeral.** Nothing is recorded and nothing is stored on the
+  relay. When you leave, what was said and shown is gone.
+- **There is almost no data to keep.** vdr saves your settings, your recent
+  rooms and a log, all on your own machine. The one thing it can keep of a
+  call is a transcript, only if you turn transcription on, and that is a file
+  on your machine that is sent nowhere.
+- **There are no servers of ours to expose.** No hosted service, no accounts,
+  no backend. A team's relay is the stock `moq-relay`, which is not this
+  project's code.
+
+That is a judgement about what a fault could cost, not a claim that there are
+none. vdr still opens your camera and microphone and talks to the network, so
+read the code, or run it only with people you trust, as you would any
+pre-1.0 project.
 
 ## How it is built
 
