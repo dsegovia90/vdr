@@ -176,6 +176,7 @@ use futures_util::StreamExt as _;
 
 use super::super::adapt;
 use super::super::door;
+use super::super::health;
 use super::super::quiet::{self, Quiet};
 use super::super::status::{RemoteStatus, Via};
 use super::super::{Metrics, PeerStats};
@@ -815,6 +816,8 @@ struct Member {
     door_noted: bool,
     /// Whether its session was dialled free, to the host the call is on.
     free: bool,
+    /// Its session's last few seconds, for judging its node. Measured only.
+    health: health::Window,
 }
 
 impl Member {
@@ -835,6 +838,7 @@ impl Member {
             retired: None,
             door_noted: false,
             free: false,
+            health: health::Window::default(),
             target,
         }
     }
@@ -996,6 +1000,14 @@ fn named(member: &Member, relay: &str) -> String {
     match &member.target.host {
         None => relay.to_string(),
         Some(id) => format!("host {id}"),
+    }
+}
+
+/// The node a session goes to, for its health.
+fn node(member: &Member) -> health::Node {
+    match &member.target.host {
+        None => health::Node::Relay,
+        Some(id) => health::Node::Host(id.clone()),
     }
 }
 
@@ -1198,6 +1210,7 @@ pub(super) fn join(args: Join) -> Peer {
                             Event::Live { priced } => {
                                 member.priced = priced;
                                 quiet.forget(index);
+                                member.health.clear();
                                 if !priced && member.gate.is_some() && local.spare_route() {
                                     tracing::info!("{} carries no route price, so it holds no spare offer of ours", name(member));
                                 }
@@ -1305,14 +1318,23 @@ pub(super) fn join(args: Join) -> Peer {
                 // routes go as a lost session's, the pass below moves our
                 // media to the spare, and it rests and is dialled again as
                 // one that ended does.
-                for (index, member) in members.iter().enumerate() {
+                // One read of each session's statistics feeds both this and
+                // the node health below, which only measures.
+                for (index, member) in members.iter_mut().enumerate() {
                     match (&member.session, member.state.up()) {
                         (Some(session), true) => {
-                            let bytes = session.monitor.stats().and_then(|stats| stats.bytes_received);
+                            let stats = session.monitor.stats();
+                            let bytes = stats.as_ref().and_then(|stats| stats.bytes_received);
                             // Only the relay is judged; a host is evidence.
                             quiet.observe(index, bytes, member.limit, member.target.host.is_none(), now);
+                            if let Some(stats) = stats.filter(|_| member.health.due(now)) {
+                                member.health.push(now, health::Sample::of(&stats));
+                            }
                         }
-                        _ => quiet.forget(index),
+                        _ => {
+                            quiet.forget(index);
+                            member.health.clear();
+                        }
                     }
                 }
                 if let Some(guests_heard) = &guests_heard {
@@ -1477,6 +1499,18 @@ pub(super) fn join(args: Join) -> Peer {
                         local.set_sending(Some(now));
                     }
                 }
+
+                // Each live session summed up, for the attendance loop to
+                // judge the nodes by: measured and logged, never acted on.
+                let carrying = carrier.filter(|_| !on_guests);
+                local.set_sessions(
+                    members
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, member)| member.state != State::Retired && member.state.up())
+                        .filter_map(|(index, member)| member.health.own(node(member), carrying == Some(index)))
+                        .collect(),
+                );
 
                 let now_via = via(&states, serving);
                 if now_via.relay || now_via.hosts > 0 || (now_via.hosting && relay_tried) {
@@ -3426,11 +3460,27 @@ mod socket_tests {
     /// A network path between members and a server, over UDP, that can fail:
     /// it forwards everything, drops everything, or drops a share of the
     /// packets, both ways, as `loss` (a percentage) says from one packet to
-    /// the next. Members dial its port instead of the server's.
+    /// the next, and can hold every packet a while each way (`delay`, in
+    /// milliseconds). Members dial its port instead of the server's.
     struct Path {
         port: u16,
         loss: Arc<std::sync::atomic::AtomicU8>,
+        delay: Arc<std::sync::atomic::AtomicU64>,
         _forwarding: Abort,
+    }
+
+    /// Sends one packet on, after the path's delay when it has one: a task
+    /// per packet, so a slow path is a slow path, not a narrow one.
+    async fn pass_on(delay: &std::sync::atomic::AtomicU64, send: impl std::future::Future<Output = ()> + Send + 'static) {
+        match delay.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => send.await,
+            ms => {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    send.await;
+                });
+            }
+        }
     }
 
     /// Every packet through.
@@ -3446,6 +3496,8 @@ mod socket_tests {
             let port = socket.local_addr().unwrap().port();
             let loss = Arc::new(std::sync::atomic::AtomicU8::new(FORWARD));
             let dropping = loss.clone();
+            let delay = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let holding = delay.clone();
             let forwarding = Abort(tokio::spawn(async move {
                 // One upstream socket per client, so the server tells them apart.
                 let mut clients: std::collections::HashMap<std::net::SocketAddr, (Arc<UdpSocket>, Abort)> =
@@ -3460,6 +3512,7 @@ mod socket_tests {
                         let back = upstream.clone();
                         let socket = socket.clone();
                         let dropping = dropping.clone();
+                        let holding = holding.clone();
                         let returning = Abort(tokio::spawn(async move {
                             let mut buffer = vec![0u8; 65_536];
                             let mut seed = from.port() as u64 | 1;
@@ -3469,23 +3522,38 @@ mod socket_tests {
                                     continue;
                                 };
                                 if passes(&dropping, &mut seed) {
-                                    let _ = socket.send_to(&buffer[..length], from).await;
+                                    let packet = buffer[..length].to_vec();
+                                    let socket = socket.clone();
+                                    pass_on(&holding, async move {
+                                        let _ = socket.send_to(&packet, from).await;
+                                    })
+                                    .await;
                                 }
                             }
                         }));
                         slot.insert((upstream, returning));
                     }
                     if passes(&dropping, &mut seed) {
-                        let (upstream, _) = &clients[&from];
-                        let _ = upstream.send(&buffer[..length]).await;
+                        let upstream = clients[&from].0.clone();
+                        let packet = buffer[..length].to_vec();
+                        pass_on(&holding, async move {
+                            let _ = upstream.send(&packet).await;
+                        })
+                        .await;
                     }
                 }
             }));
             Path {
                 port,
                 loss,
+                delay,
                 _forwarding: forwarding,
             }
+        }
+
+        /// Holds every packet `ms` each way from now on.
+        fn slow(&self, ms: u64) {
+            self.delay.store(ms, std::sync::atomic::Ordering::Relaxed);
         }
 
         fn url(&self) -> url::Url {
@@ -3768,6 +3836,68 @@ mod socket_tests {
         assert!(sending_through_relay(&r.host.local), "the host left the relay");
         assert_eq!(count(&lost), 0, "the relay lost m");
         r.arrivals.more(30, "video never came back").await;
+    }
+
+    /// Each of `local`'s sessions judged as the attendance loop would with
+    /// nobody's views: by our own sessions alone.
+    fn judged(local: &PeerStats) -> Vec<(health::Node, health::Verdict)> {
+        let owns = local.sessions();
+        owns.iter()
+            .map(|own| {
+                let others: Vec<&health::Own> = owns.iter().filter(|other| other.node != own.node).collect();
+                (own.node.clone(), health::verdict(Some(own), &others, health::Tally::default()))
+            })
+            .collect()
+    }
+
+    /// The verdict on one node, when `local` holds a summed-up session to it.
+    fn judged_of(local: &PeerStats, node: &health::Node) -> Option<health::Verdict> {
+        judged(local).into_iter().find(|(at, _)| at == node).map(|(_, verdict)| verdict)
+    }
+
+    /// A relay path that turns slow (300 ms each way) while the host's stays
+    /// clean makes m's session to the relay sluggish by its round trip, and
+    /// the host's stays fast; before that, neither is. Nothing here is a
+    /// bound on time: each wait is for a state, with a deadline far past it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_relay_path_is_judged_sluggish_and_a_clean_one_is_not() {
+        let r = behind().await;
+        let host = health::Node::Host(id('c'));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while judged_of(&r.on_m, &health::Node::Relay).is_none() || judged_of(&r.on_m, &host).is_none() {
+            assert!(Instant::now() < deadline, "m never summed up both sessions: {:?}", r.on_m.sessions());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for _ in 0..3 {
+            for (node, verdict) in judged(&r.on_m) {
+                assert_ne!(verdict.health, health::Health::Sluggish, "{node:?} on a clean path: {verdict:?}");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(r.on_m.sessions().iter().any(|own| own.node == health::Node::Relay && own.carrier), "{:?}", r.on_m.sessions());
+
+        r.to_relay.slow(300);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let verdict = loop {
+            match judged_of(&r.on_m, &health::Node::Relay) {
+                Some(verdict) if verdict.health == health::Health::Sluggish => break verdict,
+                other => assert!(Instant::now() < deadline, "the slow relay was never judged sluggish: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!(verdict.why, health::Why::OwnRtt, "{verdict:?}");
+        let other = judged_of(&r.on_m, &host).expect("m lost its session to the host");
+        assert_ne!(other.health, health::Health::Sluggish, "the host on a clean path: {other:?}");
+        eprintln!("slow relay: {}", verdict.reason);
+        // What the attendance loop would log and write, from the same figures.
+        let (entries, changes) = health::Nodes::default().tick(Instant::now(), &id('m'), &r.on_m.sessions(), &[]);
+        for change in &changes {
+            eprintln!("slow relay, said: {}", change.said());
+        }
+        eprintln!("slow relay, summed: {}", health::summary(&entries));
+        let relay = entries.iter().find(|entry| entry.node == health::Node::Relay).expect("no entry for the relay");
+        eprintln!("slow relay, stats: {}", health::stats(relay));
+        assert_eq!(relay.shown, health::Health::Sluggish);
     }
 
     /// How long the relay below gives its sessions once it says it is going.

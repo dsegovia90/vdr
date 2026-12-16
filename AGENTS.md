@@ -620,6 +620,7 @@ focus.
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
+| `net/health.rs` | each node's health (the relay, each host), measured only: our sessions' round trip, loss on the way up and traffic over a few seconds, receivers' views credited to the node a sender goes through, a verdict (good, held, sluggish, unknown) that one person's network cannot make, and its log and `--stats` forms; nothing in presence, on screen or in routing (pure) |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
 | `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines, posts and status, counts; `post` hands a program's post to the listeners and nothing else), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line unless the model doubted it (counted, `doubt.rs`); `--transcribe` |
 | `transcribe/doubt.rs` | which short lines are the model's invention: a word or two from under two seconds of audio whose least sure token is under a floor; only for a model that gives a confidence, which Parakeet does and Moonshine does not (0.62 unless the dial in that model's row of the Experimental tab says otherwise; `Model::confident` says which models have one, saved in hundredths as `transcribe_floor`; 0 drops nothing); the measurements behind it; the dial's steps (pure) |
@@ -665,7 +666,7 @@ focus.
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.
 
-`cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`,
+`cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`, `net/health.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
 `update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `tools/wire.rs`, `tools/backlog.rs`, `tools/cli.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcribe/doubt.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.

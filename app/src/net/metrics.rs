@@ -698,6 +698,9 @@ pub struct PeerStats {
     /// The hosts we hold a session to, cleaned and sorted (`web::clean_held`);
     /// on a peer's entry, the ones they say they hold (`held` in presence).
     held: std::sync::Mutex<Vec<String>>,
+    /// Each session of our join summed up, for judging the nodes. Meaningful
+    /// on our own entry; nothing on screen reads it.
+    sessions: std::sync::Mutex<Vec<super::health::Own>>,
     /// Where the room meets, when it is an endpoint we can name. Our own
     /// entry only; `None` outside a room and in a room on a relay server.
     meets_at: std::sync::Mutex<Option<super::arrival::MeetsAt>>,
@@ -942,6 +945,7 @@ impl Default for PeerStats {
             arrival: std::sync::Mutex::new(None),
             sending: std::sync::Mutex::new(None),
             held: std::sync::Mutex::new(Vec::new()),
+            sessions: std::sync::Mutex::new(Vec::new()),
             meets_at: std::sync::Mutex::new(None),
             map_open: AtomicBool::new(false),
             routes_wanted: AtomicBool::new(false),
@@ -1356,6 +1360,17 @@ impl PeerStats {
             *slot = held;
             changed
         })
+    }
+
+    /// Each session of our join, summed up over its last few seconds.
+    pub(super) fn sessions(&self) -> Vec<super::health::Own> {
+        self.sessions.lock().map(|sessions| sessions.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn set_sessions(&self, sessions: Vec<super::health::Own>) {
+        if let Ok(mut slot) = self.sessions.lock() {
+            *slot = sessions;
+        }
     }
 
     /// Where the room meets, when it is an endpoint. Meaningful on our own
