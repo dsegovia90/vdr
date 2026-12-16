@@ -338,6 +338,9 @@ pub fn use_remote() -> Remote {
         for (who, voice) in &saved.peer_volumes {
             audio.set_peer_volume(who, voice.percent as f32 / 100.0);
         }
+        // Whether muting keeps the microphone open; the Profile tab changes
+        // it from here on, and the flag turns it on for a run, unsaved.
+        audio.set_keep_open(saved.keeps_mic_open() || crate::args::Args::get().keep_mic_open);
         let metrics = Arc::new(Metrics::default());
         let local = Arc::new(PeerStats::default());
         // Our name, as last saved or as this run was told; the Profile tab

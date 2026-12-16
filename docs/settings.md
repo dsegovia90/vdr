@@ -19,6 +19,22 @@ place of your short id. A change reaches a call you are already in.
 Names are not verified: anyone can choose any name, and two people can choose
 the same one.
 
+### Compact view
+
+*Show my own tile in compact view*, off by default. Compact view shows only
+the people in your room, edge to edge; with the switch on, your own camera is
+one of the tiles.
+
+### Microphone
+
+*Keep the microphone open while muted*, off by default, is for Bluetooth
+headsets. Muting normally closes the microphone, and a headset switches
+between call sound and music sound each time it opens or closes, a few
+seconds each way. With the switch on the microphone stays open for the whole
+call and nothing is sent while you are muted, so the headset stays on call
+sound: no switching, at the price of call-quality sound throughout and your
+computer's microphone indicator staying on while you are muted.
+
 ## Keyboard
 
 Lists the shortcuts and changes them: click a key, then press the new one.

@@ -120,7 +120,7 @@ pub fn MicControl(props: MicrophoneProps) -> Element {
                     // else's: a voice in what we send, loud enough, held as
                     // long. Heard on the capture thread; this only asks
                     // whether we talked since the last poll. Nothing while
-                    // muted, since the input is closed.
+                    // muted: the input is closed, or hushed if kept open.
                     let mut talking = Talking::every(POLL);
                     let mut sent: Option<Meter> = None;
                     loop {

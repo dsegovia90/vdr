@@ -203,6 +203,11 @@ sharer's camera.
 
 Both are in the bar, and shown on your tile to the room.
 
+Muting closes the microphone, which switches a Bluetooth headset between call
+sound and music sound each time. *Keep the microphone open while muted*
+(Settings, *Profile*) stops that: the sound then stays call quality and the
+microphone indicator stays on while you are muted, though nothing is sent.
+
 ## Keyboard shortcuts
 
 | Action | macOS | Linux |
@@ -229,7 +234,7 @@ tab; in short:
 
 | Tab | What is there |
 |---|---|
-| *Profile* | your display name, shown under your video in place of your short id. Names are not verified: anyone can choose any name |
+| *Profile* | your display name, shown under your video in place of your short id. Names are not verified: anyone can choose any name. Also *Keep the microphone open while muted*, for Bluetooth headsets |
 | *Keyboard* | the shortcuts, and changing them |
 | *Updates* | checking for and installing a newer release ([below](#updates)) |
 | *Network* | charts of what your camera and share sent against what the link can carry, and the *Connection report*: signal bars on each video, and who gets what from whom |

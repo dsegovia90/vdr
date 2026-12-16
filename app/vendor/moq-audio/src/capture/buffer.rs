@@ -1,7 +1,7 @@
 //! Preallocated handoff from the microphone callback to the async capture loop.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -27,6 +27,7 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) fn channel(
 	channels: usize,
 	#[cfg(feature = "aec")] aec: Option<crate::aec::Attachment>,
+	hush: Option<Arc<AtomicBool>>,
 ) -> (Writer, Reader) {
 	let samples = CHUNK_FRAMES * channels;
 	let (filled, pending) = HeapRb::<Filled>::new(DEPTH).split();
@@ -61,6 +62,8 @@ pub(super) fn channel(
 		channels,
 		#[cfg(feature = "aec")]
 		aec,
+		hush,
+		hushed: false,
 	};
 	let reader = Reader {
 		rx,
@@ -119,6 +122,10 @@ pub(super) struct Writer {
 	channels: usize,
 	#[cfg(feature = "aec")]
 	aec: Option<crate::aec::Attachment>,
+	/// vid patch: zeros are handed on while this is set. See [`Writer::write`].
+	hush: Option<Arc<AtomicBool>>,
+	/// vid patch: whether the last callback was hushed.
+	hushed: bool,
 }
 
 impl Writer {
@@ -142,6 +149,25 @@ impl Writer {
 		let chunk_samples = CHUNK_FRAMES * self.channels;
 		let complete = input.len() - input.len() % self.channels;
 
+		// vid patch: hushed, the canceller still hears every buffer, so it stays
+		// adapted to the room, but what is handed on is zeros. Read once per
+		// callback so one callback is never half hushed. Zeros, not nothing, so
+		// the reader's timeline has no hole; the driver drops them anyway, and
+		// they only matter for what is still queued when the hush lifts: those
+		// were captured hushed, so they must be silent. The canceller holds up
+		// to a 10 ms frame of earlier input, so the first callback after the
+		// hush lifts starts it over (`mark_discontinuous` empties that FIFO)
+		// rather than letting it hand on what was said while hushed.
+		let hushed = self.hush.as_ref().is_some_and(|hush| hush.load(Ordering::Acquire));
+		#[cfg(feature = "aec")]
+		if self.hushed
+			&& !hushed
+			&& let Some(aec) = &self.aec
+		{
+			aec.mark_discontinuous();
+		}
+		self.hushed = hushed;
+
 		for input in input[..complete].chunks(chunk_samples) {
 			let Some(mut output) = self.take() else {
 				self.drop_one();
@@ -154,6 +180,10 @@ impl Writer {
 			#[cfg(feature = "aec")]
 			if let Some(aec) = &self.aec {
 				aec.process(&mut output.data);
+			}
+			// vid patch: after the canceller, which keeps learning from the room.
+			if hushed {
+				output.data.fill(0.0);
 			}
 
 			let recycle = CachingProd::new(self.recycle[output.slot].ring.clone());
@@ -314,6 +344,7 @@ mod tests {
 			channels,
 			#[cfg(feature = "aec")]
 			None,
+			None,
 		)
 	}
 
@@ -325,7 +356,7 @@ mod tests {
 		)
 		.unwrap();
 		let attachment = aec.attach(48_000, channels as u32).unwrap();
-		let (writer, reader) = channel(channels, Some(attachment));
+		let (writer, reader) = channel(channels, Some(attachment), None);
 		(writer, reader, aec)
 	}
 
@@ -430,6 +461,60 @@ mod tests {
 			aec.pending_samples(),
 			448,
 			"samples buffered before overflow leaked into the recovery callback"
+		);
+	}
+
+	/// vid patch: hushed, every buffer handed on is zeros, without allocating;
+	/// unhushed, the next callback's samples go through as they were.
+	#[tokio::test]
+	async fn a_hushed_writer_hands_on_zeros() {
+		let hush = Arc::new(AtomicBool::new(true));
+		let (mut writer, mut reader) = channel(
+			1,
+			#[cfg(feature = "aec")]
+			None,
+			Some(hush.clone()),
+		);
+
+		assert_eq!(activity(|| writer.write_f32(&[0.5; 480])), 0);
+		assert!(reader.recv().await.unwrap().data.iter().all(|&s| s == 0.0));
+
+		hush.store(false, Ordering::Release);
+		writer.write_f32(&[0.5; 480]);
+		assert!(reader.recv().await.unwrap().data.iter().all(|&s| s == 0.5));
+	}
+
+	/// vid patch: the canceller holds up to a frame of earlier input. When the
+	/// hush lifts, none of what it heard while hushed comes out after it.
+	#[cfg(feature = "aec")]
+	#[tokio::test]
+	async fn lifting_the_hush_empties_the_canceller() {
+		let (writer, reader, aec) = create_with_aec(1);
+		let hush = Arc::new(AtomicBool::new(true));
+		let (mut writer, mut reader) = (
+			Writer {
+				hush: Some(hush.clone()),
+				..writer
+			},
+			reader,
+		);
+
+		// Leaves 32 samples said while hushed waiting for a frame.
+		writer.write_f32(&[0.5; 512]);
+		assert!(reader.recv().await.unwrap().data.iter().all(|&s| s == 0.0));
+		assert_eq!(aec.pending_samples(), 32);
+
+		hush.store(false, Ordering::Release);
+		writer.write_f32(&[0.25; 448]);
+		assert_eq!(
+			aec.pending_samples(),
+			448,
+			"samples heard while hushed were kept for the first frame after it"
+		);
+		let first = reader.recv().await.unwrap();
+		assert!(
+			first.data.iter().all(|&s| s == 0.0),
+			"the first buffer after the hush carried earlier input"
 		);
 	}
 

@@ -32,6 +32,7 @@
 //! vdr --no-catchup                        # measure audio sync, never speed it up
 //! vdr --loopback --audio-stall 800        # hold audio back once, to make a backlog
 //! vdr --ephemeral --no-audio              # opens neither microphone nor speaker
+//! vdr --keep-mic-open                     # muting keeps the microphone open and sends nothing, for testing
 //! vdr --ephemeral --name guest            # a display name for this run only
 //! vdr --profile /tmp/vdr-a                # a test instance's own lasting folder and key
 //! vdr --move-calls                       # follow the call when someone moves it
@@ -317,6 +318,10 @@ pub struct Args {
     /// for testing (`--tools`), as the Experimental tab's switch does,
     /// without saving it, until that switch is touched.
     pub tools: bool,
+    /// Keep the microphone open while muted from the start, for testing
+    /// (`--keep-mic-open`), as the Profile tab's switch does, without saving
+    /// it, until that switch is touched.
+    pub keep_mic_open: bool,
 }
 
 impl Args {
@@ -340,7 +345,13 @@ impl Args {
     }
 
     fn parse() -> Self {
-        let mut args = std::env::args().skip(1);
+        Self::from_args(std::env::args().skip(1))
+    }
+
+    /// The parse itself, apart from the process's arguments so a test can
+    /// give it some.
+    fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut args = args.into_iter();
         let mut peering = Peering::Idle;
         let mut camera = None;
         let mut camera_off = false;
@@ -363,6 +374,7 @@ impl Args {
         let mut fake_web = None;
         let mut transcribe = None;
         let mut tools = false;
+        let mut keep_mic_open = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => peering = Peering::Listen,
@@ -455,6 +467,7 @@ impl Args {
                     }
                 }
                 "--tools" => tools = true,
+                "--keep-mic-open" => keep_mic_open = true,
                 "--transcribe" => match args.next() {
                     Some(value) => transcribe = Some(value),
                     None => tracing::error!("--transcribe needs a model id or a .gguf file"),
@@ -490,6 +503,7 @@ impl Args {
             fake_web,
             transcribe,
             tools,
+            keep_mic_open,
         }
     }
 }
@@ -529,6 +543,16 @@ mod tests {
         for bad in ["ftp://host/room", "not a url", "localhost:4443/room"] {
             assert!(relay_url(bad).is_err(), "{bad} should not be a relay url");
         }
+    }
+
+    #[test]
+    fn keeping_the_microphone_open_is_a_flag_off_by_default() {
+        let args = |list: &[&str]| Args::from_args(list.iter().map(|arg| arg.to_string()));
+        assert!(!args(&[]).keep_mic_open);
+        assert!(!args(&["--no-audio"]).keep_mic_open);
+        let on = args(&["--keep-mic-open", "--no-audio"]);
+        assert!(on.keep_mic_open);
+        assert!(on.no_audio, "and the flags after it are still read");
     }
 
     #[test]

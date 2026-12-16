@@ -100,8 +100,9 @@ pub(super) async fn open_playback(controls: &Controls) -> Option<playback::Engin
 /// and capture is on demand: the microphone opens only once a subscriber is
 /// listening, and is released when the last one leaves. A peer therefore sees
 /// audio appear in the catalog some time after video, which is what
-/// [`subscribe`] is built to wait for. While transcription runs we listen to
-/// ourselves ([`hold_microphone`]), so the microphone stays open alone.
+/// [`subscribe`] is built to wait for. While transcription runs, or while
+/// the microphone is kept open through mutes, we listen to ourselves
+/// ([`hold_microphone`]), so the microphone stays open alone.
 ///
 /// Returns the driver alongside the control handle. See [`drive`] for why it
 /// cannot simply be spawned.
@@ -244,8 +245,9 @@ pub(super) fn drive(driver: encode::Driver<super::fresh::Ext>) {
     }
 }
 
-/// Keeps our microphone captured while transcription runs, whether or not
-/// anyone is listening to it.
+/// Keeps our microphone captured while transcription runs, or while the
+/// device is to be kept open through mutes, whether or not anyone is
+/// listening to it.
 ///
 /// **Why it is needed.** Capture is on demand: moq-audio opens the
 /// microphone only while the track has a consumer and releases it when the
@@ -262,28 +264,41 @@ pub(super) fn drive(driver: encode::Driver<super::fresh::Ext>) {
 /// handle exists (read in moq-net 0.3.24 and kio 0.6.4, not measured on
 /// the wire). Alone, the cost is capturing and encoding Opus for nobody,
 /// and our audio's bandwidth reservation counting against a budget no
-/// video is using. Muted is still closed: a stopped publication idles
-/// whatever the demand.
+/// video is using. Muted is still closed, unless the device is kept open
+/// (below): a stopped publication idles whatever the demand.
+///
+/// **Kept open (`keep_open`, the Profile tab's switch)** is the other
+/// reason to hold: a Bluetooth headset changes between call and music sound
+/// whenever its microphone opens or closes, and with nobody listening the
+/// library would close it, alone in a room or muted, flipping the headset
+/// all the same. Muted and kept open, the publication is hushed: open, and
+/// nothing of it reaches the encoder, so the hold costs no Opus then.
 pub(super) async fn hold_microphone(
     broadcast: moq_net::broadcast::Consumer,
     track: String,
     mut running: tokio::sync::watch::Receiver<bool>,
+    mut keep_open: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut held: Option<moq_net::track::Consumer> = None;
     loop {
-        let on = *running.borrow_and_update();
+        let on = *running.borrow_and_update() || *keep_open.borrow_and_update();
         if on && held.is_none() {
             match broadcast.track(&track) {
                 Ok(consumer) => {
-                    tracing::debug!("[audio] holding the microphone for transcription");
+                    tracing::debug!("[audio] holding the microphone open");
                     held = Some(consumer);
                 }
-                Err(error) => tracing::debug!("[audio] could not hold the microphone for transcription: {error:#}"),
+                Err(error) => tracing::debug!("[audio] could not hold the microphone open: {error:#}"),
             }
         } else if !on && held.take().is_some() {
-            tracing::debug!("[audio] no longer holding the microphone for transcription");
+            tracing::debug!("[audio] no longer holding the microphone open");
         }
-        if running.changed().await.is_err() {
+        // A sender gone is the controls gone, which only happens at exit.
+        let changed = tokio::select! {
+            changed = running.changed() => changed,
+            changed = keep_open.changed() => changed,
+        };
+        if changed.is_err() {
             return;
         }
     }
@@ -818,7 +833,8 @@ mod tests {
         let broadcast = origin.create_broadcast("held").unwrap();
         let reserved = broadcast.reserve_track("audio").unwrap();
         let (running, follow) = tokio::sync::watch::channel(true);
-        let holding = tokio::spawn(hold_microphone(broadcast.consume(), "audio".to_string(), follow));
+        let (_keep_open, kept) = tokio::sync::watch::channel(false);
+        let holding = tokio::spawn(hold_microphone(broadcast.consume(), "audio".to_string(), follow, kept));
         // Held before the track is served, as before the microphone's first
         // probe.
         tokio::task::yield_now().await;
@@ -827,6 +843,31 @@ mod tests {
         running.send_replace(false);
         settles(&track, false).await;
         running.send_replace(true);
+        settles(&track, true).await;
+        holding.abort();
+        let _ = holding.await;
+        settles(&track, false).await;
+    }
+
+    /// Either reason holds it: transcription running, or the device kept
+    /// open through mutes; neither, and it is let go.
+    #[tokio::test]
+    async fn the_microphone_is_held_while_either_asks() {
+        let origin = moq_tokio::origin::spawn();
+        let broadcast = origin.create_broadcast("held").unwrap();
+        let reserved = broadcast.reserve_track("audio").unwrap();
+        let (running, follow) = tokio::sync::watch::channel(false);
+        let (keep_open, kept) = tokio::sync::watch::channel(true);
+        let holding = tokio::spawn(hold_microphone(broadcast.consume(), "audio".to_string(), follow, kept));
+        tokio::task::yield_now().await;
+        let track = reserved.accept(None);
+        settles(&track, true).await;
+        running.send_replace(true);
+        keep_open.send_replace(false);
+        settles(&track, true).await;
+        running.send_replace(false);
+        settles(&track, false).await;
+        keep_open.send_replace(true);
         settles(&track, true).await;
         holding.abort();
         let _ = holding.await;
