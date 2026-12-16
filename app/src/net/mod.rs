@@ -19,6 +19,7 @@
 mod adapt;
 pub(crate) mod arrival;
 mod audio;
+pub(crate) mod backup;
 mod call;
 mod codec_check;
 mod follow;
@@ -212,9 +213,13 @@ pub fn use_remote() -> Remote {
     // keyed by the room's identity: kept when it is, dropped if it never is.
     // Not a signal, because nothing on screen reads it.
     let waiting: Rc<RefCell<Vec<(String, crate::recent::Host)>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    // The same for the backup relays an invite lists: kept with the room
+    // once it is remembered, and nothing else done with them yet.
+    let waiting_backups: Rc<RefCell<Vec<(String, backup::Backup)>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let settled = use_channel({
         let doors = doors.clone();
         let waiting = waiting.clone();
+        let waiting_backups = waiting_backups.clone();
         move |waited_for: u64| {
             if *arrival.peek() != waited_for {
                 return;
@@ -234,6 +239,15 @@ pub fn use_remote() -> Remote {
                     *waiting = rest;
                     ours.into_iter().map(|(_, host)| host).collect()
                 };
+                let backups: Vec<backup::Backup> = {
+                    let mut waiting = waiting_backups.borrow_mut();
+                    let (ours, rest) = waiting.drain(..).partition(|(room, _)| *room == key);
+                    *waiting = rest;
+                    ours.into_iter().map(|(_, backup)| backup).collect()
+                };
+                if !backups.is_empty() {
+                    tracing::info!("keeping {} backup relays with this room", backups.len());
+                }
                 crate::recent::change(&mut recent, |list| {
                     list.joined(&url, now);
                     if let Some(door) = door {
@@ -241,6 +255,9 @@ pub fn use_remote() -> Remote {
                     }
                     for host in hosts {
                         list.heard(&key, host, now);
+                    }
+                    for backup in backups {
+                        list.heard_backup(&key, backup, now);
                     }
                 });
             }
@@ -376,10 +393,15 @@ pub fn use_remote() -> Remote {
         let prepare = {
             let doors = doors.clone();
             let waiting = waiting.clone();
+            let waiting_backups = waiting_backups.clone();
             let local = local.clone();
             move |peering: Peering| -> Peering {
                 let Peering::Join(url) = peering else { return peering };
-                let (url, invited) = crate::recent::split_invite(&url, crate::recent::now());
+                let crate::recent::Invite {
+                    link: url,
+                    hosts: invited,
+                    backups,
+                } = crate::recent::split_invite(&url, crate::recent::now());
                 let key = crate::recent::identity(&url);
                 // Where else the room can meet, for the join to dial beside the
                 // relay: what the room has heard, then what the invite lists,
@@ -399,6 +421,9 @@ pub fn use_remote() -> Remote {
                     // A new decision: what an earlier attempt left is stale.
                     waiting.clear();
                     waiting.extend(invited.into_iter().map(|host| (key.clone(), host)));
+                    let mut waiting_backups = waiting_backups.borrow_mut();
+                    waiting_backups.clear();
+                    waiting_backups.extend(backups.into_iter().map(|backup| (key.clone(), backup)));
                 }
                 if local.host_rooms() {
                     let door = recent.peek().door_for(&key).map(Ok).unwrap_or_else(door::fresh);

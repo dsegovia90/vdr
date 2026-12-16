@@ -325,7 +325,7 @@ pub fn run(request: Result<Request, String>) -> i32 {
     };
     // An invite's hosts are for a join to dial when the relay is down; this
     // reads the relay alone, and they never go to it.
-    let (url, _) = crate::recent::split_invite(&url, 0);
+    let url = crate::recent::split_invite(&url, 0).link;
     if hosted(&url) {
         eprintln!(
             "vdr --who: this room is hosted by a person (its link has a door), and is not read: \

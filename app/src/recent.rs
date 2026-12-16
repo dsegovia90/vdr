@@ -18,6 +18,10 @@
 //! These are secrets like the token, kept here for the day the relay is down,
 //! and never displayed or logged.
 //!
+//! **And the room's backup relays** (`net::backup`): other relays it can
+//! meet on, each a link with its own token, from an invite. Kept, and passed
+//! on in the invite, under the same secrecy. Nothing dials them yet.
+//!
 //! Nothing here panics, for the reasons [`crate::settings`] gives: a missing or
 //! corrupt file is an empty list, and a failed write is a log line.
 
@@ -27,6 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus_native::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::net::backup::{Backup, Dropped};
 
 /// The file, beside the settings.
 const FILE: &str = "rooms.json";
@@ -117,22 +123,45 @@ fn invited(value: &str, now: u64) -> Option<Host> {
     Host::new(id, door, None, now)
 }
 
-/// Splits an invite into the link to dial and the hosts it lists.
+/// An invite taken apart: the link to dial, and where else it says the room
+/// meets.
+pub struct Invite {
+    pub link: url::Url,
+    pub hosts: Vec<Host>,
+    pub backups: Vec<Backup>,
+}
+
+/// Splits an invite into the link to dial, the hosts it lists and its backup
+/// relays.
 ///
-/// **The hosts never go to the relay.** They ride in the link as repeated
-/// `host=<endpoint id>.<door>` parameters, which an older build passes to the
+/// **Neither goes to the relay.** They ride in the link as repeated `host=`
+/// parameters, `<endpoint id>.<door>` for a host and a whole link for a
+/// backup relay (told apart by its `://`), which an older build passes to the
 /// relay untouched (a relay reads only `jwt`), but this one takes them out
-/// before dialling and before remembering the link. A malformed entry is
-/// dropped; the rest of the link is unaffected.
-pub fn split_invite(url: &url::Url, now: u64) -> (url::Url, Vec<Host>) {
+/// before dialling and before remembering the link. Builds from v0.5.0 read a
+/// backup as a host that is not one and drop it, with a warning that does not
+/// quote it. A malformed entry is dropped; the rest of the link is
+/// unaffected.
+pub fn split_invite(url: &url::Url, now: u64) -> Invite {
     let param = crate::net::door::HOST_PARAM;
     if !url.query_pairs().any(|(key, _)| key == param) {
-        return (url.clone(), Vec::new());
+        return Invite {
+            link: url.clone(),
+            hosts: Vec::new(),
+            backups: Vec::new(),
+        };
     }
     let mut hosts = Vec::new();
+    let mut backups = Vec::new();
+    let mut refused = 0;
     let mut kept = Vec::new();
     for (key, value) in url.query_pairs() {
-        if key == param {
+        if key == param && value.contains("://") {
+            match Backup::new(&value, url, None, now) {
+                Some(backup) => backups.push(backup),
+                None => refused += 1,
+            }
+        } else if key == param {
             match invited(&value, now) {
                 Some(host) if !hosts.iter().any(|known: &Host| known.id == host.id) => hosts.push(host),
                 Some(_) => {}
@@ -142,13 +171,24 @@ pub fn split_invite(url: &url::Url, now: u64) -> (url::Url, Vec<Host>) {
             kept.push((key.into_owned(), value.into_owned()));
         }
     }
+    if refused > 0 {
+        tracing::warn!("ignoring {refused} backup relays in this link that are not relay links");
+    }
+    // Several for one relay: the first listed, as several hosts with one id.
+    let mut seen = std::collections::HashSet::new();
+    backups.retain(|backup| seen.insert(backup.identity()));
+    crate::net::backup::settle(&mut backups, Some(url), now);
     let mut clean = url.clone();
     if kept.is_empty() {
         clean.set_query(None);
     } else {
         clean.query_pairs_mut().clear().extend_pairs(kept);
     }
-    (clean, hosts)
+    Invite {
+        link: clean,
+        hosts,
+        backups,
+    }
 }
 
 /// A room's own door, read from the file: anything that is not a door is
@@ -187,6 +227,13 @@ pub struct Room {
     /// Where else it can meet, most recently heard first.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_hosts")]
     hosts: Vec<Host>,
+    /// Its backup relays, most recently heard first. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::net::backup::lenient_backups")]
+    backups: Vec<Backup>,
+    /// Backup relays removed here, by identity alone, so that one announced
+    /// again is not taken back. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::net::backup::lenient_dropped")]
+    dropped_backups: Dropped,
 }
 
 /// By hand, so that a stray `{:?}` cannot write the token into a log.
@@ -198,6 +245,8 @@ impl std::fmt::Debug for Room {
             .field("pinned", &self.pinned)
             .field("door", &self.door.is_some())
             .field("hosts", &self.hosts)
+            .field("backups", &self.backups)
+            .field("dropped_backups", &self.dropped_backups.len())
             .finish()
     }
 }
@@ -255,8 +304,9 @@ impl Room {
     /// The link to hand someone so they can join, and meet here when the
     /// relay is down: the link with the room's hosts after it, ourselves
     /// first when `me` is given (we host it and have a door), then the most
-    /// recently heard. **Carries the token and every door**: for the
-    /// clipboard, never a screen or a log.
+    /// recently heard, then its backup relays. **Carries the token, every
+    /// door and every backup's token**: for the clipboard, never a screen or
+    /// a log.
     pub fn invite(&self, me: Option<&str>) -> String {
         let Some(mut url) = self.url() else { return self.link.clone() };
         let ours = me.zip(self.door.as_deref()).and_then(|(me, door)| Host::new(me, door, None, 0));
@@ -264,6 +314,7 @@ impl Room {
             .iter()
             .chain(self.hosts.iter().filter(|host| Some(host.id.as_str()) != me))
             .map(Host::param)
+            .chain(self.backups.iter().map(|backup| backup.link().to_string()))
             .collect();
         if !hosts.is_empty() {
             let mut pairs = url.query_pairs_mut();
@@ -292,9 +343,12 @@ impl Room {
         self.hosts.truncate(HOSTS_KEPT);
     }
 
-    /// Drops hosts not heard for [`HOST_EXPIRES`].
+    /// Drops hosts not heard for [`HOST_EXPIRES`], and puts the backups in
+    /// the shape they are kept in.
     fn expire(&mut self, now: u64) {
         self.hosts.retain(|host| now.saturating_sub(host.heard) < HOST_EXPIRES);
+        let main = self.url();
+        crate::net::backup::settle(&mut self.backups, main.as_ref(), now);
     }
 }
 
@@ -328,6 +382,8 @@ impl RecentRooms {
         let kept = self.rooms.iter().find(|room| room.key() == key);
         let door = kept.and_then(|room| room.door.clone());
         let hosts = kept.map(|room| room.hosts.clone()).unwrap_or_default();
+        let backups = kept.map(|room| room.backups.clone()).unwrap_or_default();
+        let dropped_backups = kept.map(|room| room.dropped_backups.clone()).unwrap_or_default();
         self.rooms.retain(|room| room.key() != key);
         self.rooms.push(Room {
             link: url.to_string(),
@@ -335,8 +391,38 @@ impl RecentRooms {
             pinned,
             door,
             hosts,
+            backups,
+            dropped_backups,
         });
         self.tidy();
+    }
+
+    /// Records a backup relay heard for the room with this key, under
+    /// `net::backup`'s rules. Returns whether the room is in the list; one
+    /// not remembered yet keeps nothing.
+    pub fn heard_backup(&mut self, key: &str, backup: Backup, now: u64) -> bool {
+        let mut found = false;
+        for room in self.rooms.iter_mut().filter(|room| room.key() == key) {
+            if Some(backup.identity()) != room.url().map(|url| crate::net::backup::identity(&url)) {
+                crate::net::backup::heard(&mut room.backups, &mut room.dropped_backups, backup.clone(), now);
+            }
+            room.expire(now);
+            found = true;
+        }
+        found
+    }
+
+    /// The backup relays the room with this key keeps, leaving out any not
+    /// heard for `net::backup::EXPIRES` by `now`.
+    #[allow(dead_code)] // Its caller arrives with the join that dials backups.
+    pub fn backups_for(&self, key: &str, now: u64) -> Vec<Backup> {
+        self.rooms
+            .iter()
+            .filter(|room| room.key() == key)
+            .flat_map(|room| room.backups.iter())
+            .filter(|backup| now.saturating_sub(backup.heard_at()) < crate::net::backup::EXPIRES)
+            .cloned()
+            .collect()
     }
 
     /// The hosts the room with this key keeps, leaving out any not heard
@@ -837,7 +923,8 @@ mod tests {
         let me = hex('a');
         let invite = list.rooms()[0].invite(Some(&me));
         let parsed = url(&invite);
-        let (link, hosts) = split_invite(&parsed, 99);
+        let Invite { link, hosts, backups } = split_invite(&parsed, 99);
+        assert!(backups.is_empty());
         assert_eq!(link.as_str(), format!("https://relay.example.com/team?jwt={TOKEN}"));
         let got: Vec<(String, String)> = hosts.iter().map(|host| (host.id.clone(), host.door.clone())).collect();
         assert_eq!(got, [(me, DOOR.to_string()), (hex('c'), DOOR.to_string()), (hex('b'), OTHER_DOOR.to_string())]);
@@ -845,19 +932,197 @@ mod tests {
         assert_eq!(identity(&parsed), key, "an invite is the same room as its link");
 
         let alone = list.rooms()[0].invite(None);
-        assert_eq!(split_invite(&url(&alone), 0).1.len(), 2, "without us, the hosts heard");
+        assert_eq!(split_invite(&url(&alone), 0).hosts.len(), 2, "without us, the hosts heard");
     }
 
     #[test]
     fn a_link_with_only_hosts_loses_its_query_and_a_bad_host_costs_only_itself() {
         let a = hex('a');
         let text = format!("iroh://{b}/team?host={a}.{DOOR}&host=nonsense&host={a}.{OTHER_DOOR}&host={a}", b = hex('b'));
-        let (link, hosts) = split_invite(&url(&text), 0);
+        let Invite { link, hosts, .. } = split_invite(&url(&text), 0);
         assert_eq!(link.as_str(), format!("iroh://{}/team", hex('b')));
         assert_eq!(hosts.len(), 1, "one well-formed host, once");
         assert_eq!(hosts[0].door, DOOR);
         let plain = url("https://relay.example.com/team?jwt=x");
-        assert_eq!(split_invite(&plain, 0).0, plain);
+        assert_eq!(split_invite(&plain, 0).link, plain);
+    }
+
+    const BACKUP_TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.other-secret.sig";
+
+    fn with_backups() -> (RecentRooms, String) {
+        let (mut list, key) = team();
+        list.heard(&key, host('b', DOOR, 10), 10);
+        let main = url(list.rooms()[0].link());
+        for link in [format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}"), format!("iroh://{}/team", hex('c'))] {
+            assert!(list.heard_backup(&key, Backup::new(&link, &main, None, 10).unwrap(), 10));
+        }
+        (list, key)
+    }
+
+    #[test]
+    fn an_invite_carries_the_backups_as_hosts_that_are_links_and_splits_back_into_them() {
+        let (list, key) = with_backups();
+        let invite = list.rooms()[0].invite(None);
+        assert!(invite.contains("&host=https%3A%2F%2Fbackup.example.com%2Fteam%3Fjwt%3D"), "percent-encoded: {}", invite.len());
+        assert!(invite.contains(&format!("&host=iroh%3A%2F%2F{}%2Fteam", hex('c'))));
+        let parsed = url(&invite);
+        assert_eq!(identity(&parsed), key);
+        let Invite { link, hosts, backups } = split_invite(&parsed, 99);
+        assert_eq!(link.as_str(), format!("https://relay.example.com/team?jwt={TOKEN}"), "neither reaches the relay");
+        assert_eq!(hosts.len(), 1);
+        let links: Vec<&str> = backups.iter().map(Backup::link).collect();
+        assert_eq!(links, [format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}"), format!("iroh://{}/team", hex('c'))]);
+        assert!(backups.iter().all(|backup| backup.heard_at() == 99));
+    }
+
+    #[test]
+    fn an_invite_with_a_bad_backup_the_main_relay_or_too_many_keeps_the_rest() {
+        let backup = |link: &str| format!("&host={}", url::form_urlencoded::byte_serialize(link.as_bytes()).collect::<String>());
+        let mut text = format!("https://relay.example.com/team?jwt={TOKEN}");
+        text += &backup("https://relay.example.com:443/team?jwt=again");
+        text += &backup("ftp://elsewhere.example.com/team");
+        text += &backup("https://b.example.com/team?jwt=first&door=no");
+        text += &backup("https://b.example.com/team?jwt=second");
+        for n in 0..5 {
+            text += &backup(&format!("https://b{n}.example.com/team"));
+        }
+        let Invite { link, backups, .. } = split_invite(&url(&text), 7);
+        assert_eq!(link.as_str(), format!("https://relay.example.com/team?jwt={TOKEN}"));
+        assert_eq!(backups.len(), crate::net::backup::BACKUPS_KEPT);
+        assert_eq!(backups[0].link(), "https://b.example.com/team?jwt=first", "the first for a relay, cleaned");
+    }
+
+    /// What every build from v0.5.0 does with an invite that carries
+    /// backups: it reads each `host=` value with [`invited`] (unchanged
+    /// since), drops each that is not an id and a door with a warning that
+    /// does not quote it, and dials the link without any of them. Checked
+    /// against that build's `split_invite` before this one learned backups:
+    /// the link came back clean and no host was read.
+    #[test]
+    fn an_older_build_drops_the_backups_an_invite_carries_and_keeps_its_hosts() {
+        let (list, _) = with_backups();
+        let parsed = url(&list.rooms()[0].invite(None));
+        let values: Vec<String> = parsed.query_pairs().filter(|(key, _)| key == "host").map(|(_, value)| value.into_owned()).collect();
+        assert_eq!(values.len(), 3);
+        let read: Vec<bool> = values.iter().map(|value| invited(value, 0).is_some()).collect();
+        assert_eq!(read, [true, false, false], "the host is read, the backups are not");
+    }
+
+    /// A file as this build's predecessors wrote it comes back out byte for
+    /// byte: a room with no backup relays says nothing new.
+    #[test]
+    fn a_file_without_backups_is_written_back_unchanged() {
+        let path = temp("bytes");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = now();
+        let (b, c) = (hex('b'), hex('c'));
+        let text = format!(
+            r#"{{
+  "rooms": [
+    {{
+      "link": "https://relay.example.com/team?jwt={TOKEN}",
+      "last_joined": 5,
+      "pinned": true,
+      "door": "{DOOR}",
+      "hosts": [
+        {{
+          "id": "{b}",
+          "door": "{OTHER_DOOR}",
+          "told_by": "{b}",
+          "heard": {now}
+        }},
+        {{
+          "id": "{c}",
+          "door": "{DOOR}",
+          "told_by": null,
+          "heard": {now}
+        }}
+      ]
+    }},
+    {{
+      "link": "https://relay.example.com/other",
+      "last_joined": 4,
+      "pinned": false
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(&path, &text).unwrap();
+        let loaded = RecentRooms::load_from(&path);
+        loaded.write_to(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// What an older build does with a newer file: fields it does not know
+    /// are passed over, and every room still reads. Run against the build
+    /// before backups as it stands here, `backups` and `dropped_backups`
+    /// being unknown to it then; `from_later` stands in for them now.
+    #[test]
+    fn fields_this_build_does_not_know_cost_nothing() {
+        let path = temp("unknown");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"rooms":[{"link":"https://relay.example.com/team","last_joined":1,"pinned":true,
+                "backups":[{"link":"https://backup.example.com/team?jwt=x","told_by":null,"heard":1}],
+                "dropped_backups":["https://other.example.com:443/team"],"from_later":[1]}],"later":1}"#,
+        )
+        .unwrap();
+        let loaded = RecentRooms::load_from(&path);
+        assert_eq!(keys(&loaded), ["team"]);
+        assert!(loaded.rooms()[0].pinned());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_saved_room_keeps_its_backups_and_removals_and_shows_neither() {
+        let path = temp("backups");
+        let (mut list, key) = with_backups();
+        let gone = list.rooms()[0].backups[1].identity();
+        for room in list.rooms.iter_mut() {
+            crate::net::backup::drop_relay(&mut room.backups, &mut room.dropped_backups, &gone);
+        }
+        list.heard_backup(&key, Backup::new("https://third.example.com/team", &url(list.rooms()[0].link()), None, 20).unwrap(), 20);
+        // Heard long ago by the clock of the test, so loading must not
+        // expire them: refreshed to now.
+        let now = now();
+        list.heard_backup(&key, Backup::new(&format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}"), &url(list.rooms()[0].link()), None, now).unwrap(), now);
+        list.heard_backup(&key, Backup::new("https://third.example.com/team", &url(list.rooms()[0].link()), None, now).unwrap(), now);
+        list.write_to(&path);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"backups\"") && written.contains("\"dropped_backups\""));
+        let loaded = RecentRooms::load_from(&path);
+        assert_eq!(loaded.rooms()[0].backups, list.rooms()[0].backups);
+        assert_eq!(loaded.rooms()[0].backups.len(), 2);
+        assert_eq!(loaded.rooms()[0].dropped_backups, std::slice::from_ref(&gone));
+        assert_eq!(loaded.backups_for(&key, now).len(), 2);
+        assert!(loaded.backups_for(&key, now + crate::net::backup::EXPIRES).is_empty());
+        let room = &loaded.rooms()[0];
+        for shown in [room.name(), room.host(), room.log_form(), room.key(), format!("{room:?}"), format!("{loaded:?}")] {
+            assert!(!shown.contains(BACKUP_TOKEN) && !shown.contains("backup.example.com") && !shown.contains(&gone), "{shown}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_relay_removed_here_is_not_taken_back_when_announced_again() {
+        let (mut list, key) = with_backups();
+        let main = url(list.rooms()[0].link());
+        let gone = list.rooms()[0].backups[0].identity();
+        for room in list.rooms.iter_mut() {
+            crate::net::backup::drop_relay(&mut room.backups, &mut room.dropped_backups, &gone);
+        }
+        let again = Backup::new(&format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}"), &main, Some(&hex('e')), 30).unwrap();
+        list.heard_backup(&key, again, 30);
+        assert!(list.rooms()[0].backups.iter().all(|backup| backup.identity() != gone));
+    }
+
+    #[test]
+    fn a_rejoin_keeps_the_backups() {
+        let (mut list, _) = with_backups();
+        list.joined(&url("https://relay.example.com/team?jwt=fresh"), 50);
+        assert_eq!(list.rooms()[0].backups.len(), 2);
     }
 
     #[test]
