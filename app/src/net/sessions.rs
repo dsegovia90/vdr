@@ -22,6 +22,17 @@
 //! when the relay is down, everyone who can reach the same first host meets
 //! there, and nobody's media has to cross between hosts.
 //!
+//! **A room's backup relays come between the two** (`backup::Way`): the
+//! main relay, the backups by tag, then the hosts. A backup is a relay in
+//! every way that matters here: dialled with its own link and token and no
+//! door, unpriced as the main relay is (so a viewer prefers it over any
+//! host), and judged by the quiet detector, so one that freezes while it
+//! carries is left as the main relay is. What stays the main relay's alone:
+//! the start's [`HOLD`] for it to answer first, the word "relay" in what we
+//! say, and the room's identity. A member whose link names no backup is on
+//! the main relay only: with it down, nothing carries between it and the
+//! rest, as with a host nobody else reaches.
+//!
 //! **Moving is make-before-break**: the new offer is made before the old one
 //! is withdrawn, so a viewer has a route to ask through again the moment the
 //! path is bounced. A withdrawal with
@@ -1578,7 +1589,7 @@ pub(super) fn join(args: Join) -> Peer {
 
                 let ways: Vec<&Way> = members.iter().map(|member| &member.target.way).collect();
                 let now_via = via(&states, &ways, serving);
-                if now_via.relay || now_via.hosts > 0 || (now_via.hosting && relay_tried) {
+                if now_via.relay || now_via.backups > 0 || now_via.hosts > 0 || (now_via.hosting && relay_tried) {
                     if said != Some(now_via) {
                         let _ = status.unbounded_send(RemoteStatus::InRoom {
                             room: room.clone(),
@@ -5014,11 +5025,20 @@ mod socket_tests {
 
     impl Process {
         fn start(port: u16) -> Option<Process> {
+            Self::start_with(port, None)
+        }
+
+        /// The same, asking `moq auth serve` on `auth` about every session
+        /// instead of letting everyone in (0.17 only).
+        fn start_with(port: u16, auth: Option<u16>) -> Option<Process> {
             let bin = std::env::var("VDR_TEST_RELAY_BIN").ok()?;
             let dir = std::env::temp_dir().join(format!("vdr-test-relay-{port}"));
             std::fs::create_dir_all(&dir).ok()?;
             let version = std::process::Command::new(&bin).arg("--version").output().ok()?;
-            let toml = relay_config(&String::from_utf8_lossy(&version.stdout), port);
+            let mut toml = relay_config(&String::from_utf8_lossy(&version.stdout), port);
+            if let Some(auth) = auth {
+                toml = toml.replace("public = \"**\"", &format!("url = \"http://127.0.0.1:{auth}\""));
+            }
             std::fs::write(dir.join("relay.toml"), toml).ok()?;
             let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("relay.log")).ok()?;
             let child = std::process::Command::new(bin)
@@ -5141,6 +5161,173 @@ mod socket_tests {
             }
         }
         assert!(stuck.is_empty(), "the second host after the guests moved back: {stuck:?}");
+    }
+
+    // Backup relays: a second relay the room can meet on, dialled beside the
+    // main one as a relay (no door, no host's price, judged when quiet).
+    // Two in-process relays as A (main) and B (backup). Final states only,
+    // polled with ceilings well past what each takes: no timing assertion.
+
+    fn backup_at(url: url::Url) -> Target {
+        Target::backup(url)
+    }
+
+    /// What `url` is said as, as a backup: its tag.
+    fn backup_sending(url: &url::Url) -> super::super::super::arrival::Sending {
+        super::super::super::arrival::Sending::Backup(backup::tag(&backup::identity(url)))
+    }
+
+    /// The most any of these waits for a state: far past the hold, the quiet
+    /// limit, a rest and a redial, on a busy machine.
+    const CEILING: Duration = Duration::from_secs(40);
+
+    async fn until(what: &str, test: impl Fn() -> bool) {
+        let deadline = Instant::now() + CEILING;
+        while !test() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A member of a room with a backup, its entry, and its reads of the
+    /// others' frames.
+    struct OnBoth {
+        member: Member,
+        local: Arc<PeerStats>,
+        reads: Vec<(Abort, Tally)>,
+    }
+
+    fn on_both(me: &str, targets: Vec<Target>, others: &[&str]) -> OnBoth {
+        let local = Arc::new(PeerStats::default());
+        let member = member_as(me, targets, patient_client(), local.clone());
+        let reads = others.iter().map(|who| tally(&member.inbound, who)).collect();
+        OnBoth { member, local, reads }
+    }
+
+    impl OnBoth {
+        /// Waits for `more` frames from every other member.
+        async fn sees_everyone(&self, more: usize, what: &str) {
+            for (_, read) in &self.reads {
+                read.more(more, what).await;
+            }
+        }
+    }
+
+    /// The main relay is down when everyone joins: the call forms on the
+    /// backup, everyone says so, and the status line says it in words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_main_relay_down_at_join_the_call_forms_on_the_backup() {
+        let down = Reserved::new();
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(down.url()), backup_at(b.url())];
+        let mut m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        m.sees_everyone(20, "m never saw v on the backup").await;
+        v.sees_everyone(20, "v never saw m on the backup").await;
+        until("m never said its media goes to the backup", || m.local.sending() == Some(backup_sending(&b.url()))).await;
+        assert!(heard_within(&b.origin, &camera_path("m"), WITHIN).await);
+        let mut via = next_via(&mut m.member).await;
+        while via.backups == 0 {
+            via = next_via(&mut m.member).await;
+        }
+        assert_eq!(via, Via { relay: false, backups: 1, hosts: 0, hosting: false });
+        assert!(m.local.held().contains(&backup::tag(&backup::identity(&b.url()))));
+    }
+
+    /// Everyone on both relays; the main one dies: everyone ends up on the
+    /// backup and still sees everyone. It comes back: our media goes back to
+    /// it once it has held, and everyone still sees everyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn when_the_main_relay_dies_the_call_goes_on_on_the_backup_and_comes_back() {
+        let a = Meeting::start().await;
+        let port = a.port;
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(at(port)), backup_at(b.url())];
+        let m = on_both("m", targets(), &["v", "w"]);
+        let v = on_both("v", targets(), &["m", "w"]);
+        let w = on_both("w", targets(), &["m", "v"]);
+        let all = [&m, &v, &w];
+        for member in all {
+            member.sees_everyone(20, "not everyone was seen on the main relay").await;
+        }
+        let relay = super::super::super::arrival::Sending::Relay;
+        until("someone's media never went to the main relay", || all.iter().all(|member| member.local.sending() == Some(relay.clone()))).await;
+        assert!(heard_within(&b.origin, &camera_path("m"), WITHIN).await, "the backup never held m's spare");
+
+        a.stop().await;
+        until("someone's media never moved to the backup", || {
+            all.iter().all(|member| member.local.sending() == Some(backup_sending(&b.url())))
+        })
+        .await;
+        for member in all {
+            member.sees_everyone(50, "not everyone was seen on the backup").await;
+        }
+
+        let a_again = relay_again(port).await;
+        until("someone's media never went back to the main relay", || all.iter().all(|member| member.local.sending() == Some(relay.clone()))).await;
+        for member in all {
+            member.sees_everyone(50, "not everyone was seen once the main relay was back").await;
+        }
+        routed_through(&m.member.inbound, &camera_path("v"), a_again.origin.hop(), "v never came back through the main relay").await;
+    }
+
+    /// The main relay stops answering without a word (its path drops every
+    /// packet): the backup is heard, so the main relay is left as quiet and
+    /// the call goes on on the backup. The gap is printed, not asserted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_main_relay_that_goes_silent_is_left_for_the_backup() {
+        let a = Meeting::start().await;
+        let to_a = Path::to(a.port).await;
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(to_a.url()), backup_at(b.url())];
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        v.sees_everyone(30, "v never saw m on the main relay").await;
+        let relay = super::super::super::arrival::Sending::Relay;
+        until("m's media never went to the main relay", || m.local.sending() == Some(relay.clone())).await;
+        let cut = Instant::now();
+        to_a.set(DROP);
+        until("m's media never left the silent main relay", || m.local.sending() == Some(backup_sending(&b.url()))).await;
+        v.sees_everyone(50, "v lost m when the main relay went silent").await;
+        eprintln!("silent main relay: v's longest gap for m {:?}", v.reads[0].1.longest_gap(cut));
+        m.sees_everyone(50, "m lost v when the main relay went silent").await;
+    }
+
+    /// A backup carrying the call goes silent too while a host is heard: it
+    /// is left the same way, and the call goes on through the host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_carrying_the_call_that_goes_silent_is_left_for_a_host() {
+        let down = Reserved::new();
+        let b = Meeting::start().await;
+        let to_b = Path::to(b.port).await;
+        let host = Meeting::start().await;
+        let targets = || vec![relay_at(down.url()), backup_at(to_b.url()), host_at('h', host.url())];
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        until("m's media never went to the backup", || m.local.sending() == Some(backup_sending(&to_b.url()))).await;
+        v.sees_everyone(30, "v never saw m on the backup").await;
+        to_b.set(DROP);
+        let host_sending = super::super::super::arrival::Sending::Host(id('h'));
+        until("m's media never left the silent backup", || m.local.sending() == Some(host_sending.clone())).await;
+        v.sees_everyone(50, "v lost m when the backup went silent").await;
+    }
+
+    /// One member joined with an older link (no backup), one with the new:
+    /// on a live main relay they see each other. With the main relay gone
+    /// the older one has nowhere to go and is simply absent: accepted, as a
+    /// partition with no host is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_link_and_a_new_one_meet_on_the_main_relay_and_part_without_it() {
+        let a = Meeting::start().await;
+        let b = Meeting::start().await;
+        let old = on_both("o", vec![relay_at(a.url())], &["n"]);
+        let new = on_both("n", vec![relay_at(a.url()), backup_at(b.url())], &["o"]);
+        old.sees_everyone(20, "the old link never saw the new").await;
+        new.sees_everyone(20, "the new link never saw the old").await;
+        a.stop().await;
+        until("n's media never moved to the backup", || new.local.sending() == Some(backup_sending(&b.url()))).await;
+        past_the_grace(Instant::now()).await;
+        assert!(!heard_within(&new.member.inbound, &camera_path("o"), Duration::from_secs(2)).await, "o reached n with no way to the backup");
     }
 
     // A room that meets on two independent relays: what the library and two
@@ -5497,22 +5684,37 @@ mod socket_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_stops() {
-        on_two_real_relays_a_join(false).await;
+        on_two_real_relays_a_join(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_freezes() {
-        on_two_real_relays_a_join(true).await;
+        on_two_real_relays_a_join(true, false).await;
     }
 
-    async fn on_two_real_relays_a_join(freeze: bool) {
+    /// The same with the second relay given as what it is, a backup: dialled
+    /// as a relay and judged when quiet, as the main one is.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_with_a_backup_goes_on_when_the_main_relay_stops() {
+        on_two_real_relays_a_join(false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_with_a_backup_goes_on_when_the_main_relay_freezes() {
+        on_two_real_relays_a_join(true, true).await;
+    }
+
+    async fn on_two_real_relays_a_join(freeze: bool, as_backup: bool) {
         use super::super::super::arrival::Sending;
         let Some(((a, pa), (b, pb))) = two_relays().await else {
             eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
             return;
         };
-        let targets = || vec![relay_at(at(pa)), host_at('b', at(pb))];
+        let second = || if as_backup { backup_at(at(pb)) } else { host_at('b', at(pb)) };
+        let targets = || vec![relay_at(at(pa)), second()];
         let local = Arc::new(PeerStats::default());
         let outbound = moq_tokio::origin::spawn();
         let mut camera = camera("m", &outbound);
@@ -5564,6 +5766,110 @@ mod socket_tests {
         );
         assert_eq!(arrivals.left(), 0, "m's tile was taken down");
         drop((a, b));
+    }
+
+    /// `moq auth serve` answering one relay with one key: what makes that
+    /// relay take only tokens signed with it. Needs `VDR_TEST_MOQ_BIN`.
+    struct Auth {
+        child: std::process::Child,
+        port: u16,
+        key: std::path::PathBuf,
+    }
+
+    impl Auth {
+        fn start(name: &str) -> Option<Auth> {
+            let bin = std::env::var("VDR_TEST_MOQ_BIN").ok()?;
+            let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+            let dir = std::env::temp_dir().join(format!("vdr-test-auth-{name}-{port}"));
+            std::fs::create_dir_all(&dir).ok()?;
+            let key = dir.join("key.jwk");
+            let made = std::process::Command::new(&bin).args(["auth", "generate", "--out"]).arg(&key).output().ok()?;
+            if !made.status.success() {
+                return None;
+            }
+            let log = std::fs::File::create(dir.join("auth.log")).ok()?;
+            let child = std::process::Command::new(&bin)
+                .args(["auth", "serve", "--listen", &format!("127.0.0.1:{port}"), "--key"])
+                .arg(&key)
+                .stdout(log.try_clone().ok()?)
+                .stderr(log)
+                .spawn()
+                .ok()?;
+            Some(Auth { child, port, key })
+        }
+
+        /// A token for the room `team`, publishing and subscribing anywhere
+        /// in it. Never printed.
+        fn token(&self) -> String {
+            let bin = std::env::var("VDR_TEST_MOQ_BIN").expect("VDR_TEST_MOQ_BIN");
+            let signed = std::process::Command::new(bin)
+                // `**`, not the empty pattern: moq 0.19's `sign` writes an
+                // empty one as new-style `publish`/`subscribe` claims under
+                // which no media flowed here (seen), where `**` comes out as
+                // the older `put`/`get` whole-room grant the production
+                // tokens carry.
+                .args(["auth", "sign", "--root", "team", "--publish", "**", "--subscribe", "**", "--key"])
+                .arg(&self.key)
+                .output()
+                .expect("moq auth sign");
+            assert!(signed.status.success(), "moq auth sign failed");
+            String::from_utf8(signed.stdout).expect("a token").trim().to_string()
+        }
+    }
+
+    impl Drop for Auth {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Two real relays, each taking only tokens signed with its own key, as
+    /// two relays run by different people do. A room's main link carries A's
+    /// token and its backup B's: both sessions come up, so each relay was
+    /// given its own; the call moves to B when A stops. A member whose
+    /// backup link carries A's token is turned away by B and stays on A.
+    /// Needs `VDR_TEST_RELAY_BIN` (0.17) and `VDR_TEST_MOQ_BIN`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_with_tokens_each_relay_gets_its_own() {
+        let (Some(auth_a), Some(auth_b)) = (Auth::start("a"), Auth::start("b")) else {
+            eprintln!("VDR_TEST_MOQ_BIN is not set; nothing to run");
+            return;
+        };
+        let (pa, pb) = (Reserved::new().release(), Reserved::new().release());
+        let Some(a) = Process::start_with(pa, Some(auth_a.port)) else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        let b = Process::start_with(pb, Some(auth_b.port)).expect("B");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let with = |port: u16, token: &str| {
+            let mut url = at(port);
+            url.query_pairs_mut().append_pair("jwt", token);
+            url
+        };
+        let (token_a, token_b) = (auth_a.token(), auth_b.token());
+        let targets = || vec![relay_at(with(pa, &token_a)), backup_at(with(pb, &token_b))];
+        let tag = backup::tag(&backup::identity(&at(pb)));
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        let wrong = on_both("x", vec![relay_at(with(pa, &token_a)), backup_at(with(pb, &token_a))], &["m"]);
+        v.sees_everyone(30, "v never saw m").await;
+        until("m never held both relays", || {
+            let held = m.local.held();
+            held.contains(&super::super::super::web::HELD_RELAY.to_string()) && held.contains(&tag)
+        })
+        .await;
+        wrong.sees_everyone(30, "x never saw m on the main relay").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!wrong.local.held().contains(&tag), "B let in a session with A's token");
+        let cut = Instant::now();
+        a.stop();
+        until("m never moved to the backup", || m.local.sending() == Some(backup_sending(&at(pb)))).await;
+        v.sees_everyone(50, "v lost m when A stopped").await;
+        eprintln!("tokens, A stopped: v's longest gap for m {:?}", v.reads[0].1.longest_gap(cut));
+        drop(b);
     }
 
     /// Three members who hold different relays: x both, y only B, z only A.
