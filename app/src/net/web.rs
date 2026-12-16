@@ -91,6 +91,7 @@ pub(crate) fn say_via<S: serde::Serializer>(via: &Option<Sending>, serializer: S
     match via {
         Some(Sending::Relay) => serializer.serialize_str(VIA_RELAY),
         Some(Sending::Guests) => serializer.serialize_str(VIA_GUESTS),
+        Some(Sending::Backup(tag)) => serializer.serialize_str(tag),
         Some(Sending::Host(id)) => serializer.serialize_str(id),
         None => serializer.serialize_none(),
     }
@@ -98,13 +99,15 @@ pub(crate) fn say_via<S: serde::Serializer>(via: &Option<Sending>, serializer: S
 
 /// `via` as it comes off the wire: anything unreadable is nothing said,
 /// never a failed document, because one parse error ends listening to that
-/// peer.
+/// peer. A backup relay is said by its tag (`relay:` and eight hex), which a
+/// build without backups reads as nothing said: it is no id.
 pub(crate) fn lenient_via<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Sending>, D::Error> {
     let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
     Ok(match value {
         serde_json::Value::String(text) => match text.as_str() {
             VIA_RELAY => Some(Sending::Relay),
             VIA_GUESTS => Some(Sending::Guests),
+            tag if super::backup::valid_tag(tag) => Some(Sending::Backup(text)),
             _ => clean_via(Some(Sending::Host(text)), ""),
         },
         _ => None,
@@ -112,7 +115,8 @@ pub(crate) fn lenient_via<'de, D: serde::Deserializer<'de>>(deserializer: D) -> 
 }
 
 /// `held` as it comes off the wire: anything but a list is an empty one, and
-/// entries that are not ids are dropped one by one.
+/// entries that are not ids, [`HELD_RELAY`] or a backup's tag are dropped one
+/// by one. A build without backups drops a tag the same way.
 pub(crate) fn lenient_held<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
     let serde_json::Value::Array(entries) = value else {
@@ -126,21 +130,27 @@ pub(crate) fn lenient_held<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
 }
 
 /// A `via` as we keep or send it: a host is a well-formed id other than the
-/// sender's own, or nothing is said.
+/// sender's own, a backup a well-formed tag, or nothing is said.
 pub(crate) fn clean_via(via: Option<Sending>, sender: &str) -> Option<Sending> {
     match via {
         Some(Sending::Host(id)) if !valid_id(&id) || id == sender => None,
+        Some(Sending::Backup(tag)) if !super::backup::valid_tag(&tag) => None,
         via => via,
     }
 }
 
-/// A `held` list as we keep or send it: [`HELD_RELAY`] and well-formed ids
-/// other than the sender's own, sorted, once each, at most [`HELD_MAX`].
-/// Sorted so that the same sessions are always the same document, and a
-/// re-say is a real change; the word first, so the cap never drops it.
+/// A `held` list as we keep or send it: [`HELD_RELAY`], backups' tags and
+/// well-formed ids other than the sender's own, sorted, once each, at most
+/// [`HELD_MAX`]. Sorted so that the same sessions are always the same
+/// document, and a re-say is a real change; the word first, so the cap never
+/// drops it. A backup's tag sorts after every id (`r` is past hex), so a
+/// cap could drop tags first; a real list (nine hosts, four backups) never
+/// reaches it.
 pub(crate) fn clean_held(held: impl IntoIterator<Item = String>, sender: &str) -> Vec<String> {
-    let mut held: Vec<String> =
-        held.into_iter().filter(|id| *id == HELD_RELAY || (valid_id(id) && id != sender)).collect();
+    let mut held: Vec<String> = held
+        .into_iter()
+        .filter(|id| *id == HELD_RELAY || super::backup::valid_tag(id) || (valid_id(id) && id != sender))
+        .collect();
     held.sort_by(|a, b| (a != HELD_RELAY, a).cmp(&(b != HELD_RELAY, b)));
     held.dedup();
     held.truncate(HELD_MAX);
@@ -492,6 +502,17 @@ pub struct Person {
     pub hop: Option<u64>,
 }
 
+impl Person {
+    /// The same person as a build without backup relays sees them.
+    fn without_backups(&self) -> Person {
+        Person {
+            via: self.via.clone().filter(|via| !matches!(via, Sending::Backup(_))),
+            held: self.held.iter().filter(|held| !super::backup::valid_tag(held)).cloned().collect(),
+            ..self.clone()
+        }
+    }
+}
+
 /// A relay server, as a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relay {
@@ -717,6 +738,11 @@ pub fn build_reported(
     venue: Option<&str>,
     reported: &BTreeMap<String, Reported>,
 ) -> Web {
+    // **Backup relays are not drawn yet.** Someone whose media goes to one,
+    // or who holds one, is drawn as a build without backups reads their
+    // presence: that `via` is nothing said, and a backup in `held` is no line.
+    let drawn: Vec<Person> = people.iter().map(Person::without_backups).collect();
+    let people = &drawn[..];
     let mut base: BTreeMap<&str, Node> = BTreeMap::new();
     for relay in relays {
         base.entry(&relay.id).or_insert_with(|| Node {
@@ -828,7 +854,7 @@ pub fn build_reported(
         let to = match &person.via {
             Some(Sending::Relay) => venue_at,
             Some(Sending::Host(id)) => index(id),
-            Some(Sending::Guests) | None => None,
+            Some(Sending::Backup(_)) | Some(Sending::Guests) | None => None,
         };
         let Some(to) = to.filter(|&to| to != at) else { continue };
         says.push((at, to));
@@ -1024,6 +1050,59 @@ mod tests {
         let many: Vec<String> = (0..100).map(numbered).collect();
         let json = serde_json::json!({ "held": many }).to_string();
         assert_eq!(read(&json).held.len(), HELD_MAX);
+    }
+
+    const TAG: &str = "relay:0123abcd";
+
+    #[test]
+    fn a_backup_is_said_and_read_by_its_tag_and_a_bad_tag_is_nothing() {
+        #[derive(serde::Serialize)]
+        struct Out {
+            #[serde(serialize_with = "say_via")]
+            via: Option<Sending>,
+        }
+        let said = serde_json::to_string(&Out { via: Some(Sending::Backup(TAG.to_string())) }).unwrap();
+        assert_eq!(said, format!(r#"{{"via":"{TAG}"}}"#));
+        assert_eq!(read(&said).via, Some(Sending::Backup(TAG.to_string())));
+        for bad in ["relay:0123ABCD", "relay:0123abc", "relay:", "relay:0123abcde"] {
+            assert_eq!(read(&format!(r#"{{"via":"{bad}"}}"#)).via, None, "{bad}");
+        }
+        assert_eq!(clean_via(Some(Sending::Backup("relay:nope".to_string())), ""), None);
+        let json = format!(r#"{{"held":["{b}","{TAG}","relay","relay:x","{a}"]}}"#, a = id('a'), b = id('b'));
+        assert_eq!(read(&json).held, vec![HELD_RELAY.to_string(), id('a'), id('b'), TAG.to_string()]);
+    }
+
+    /// What a build without backups makes of ours: its `lenient_via` read
+    /// any other word as a host and cleaned it (`clean_via` of a `Host`,
+    /// unchanged here), and its `lenient_held` kept only the word and ids.
+    /// A tag is neither, so `via` is nothing said and the tag leaves `held`:
+    /// the rest of the document reads as before.
+    #[test]
+    fn an_older_build_reads_a_backup_as_nothing_said() {
+        assert_eq!(clean_via(Some(Sending::Host(TAG.to_string())), ""), None);
+        assert!(!valid_id(TAG) && TAG != HELD_RELAY);
+    }
+
+    /// Until the map draws backup relays, someone on one is drawn exactly as
+    /// someone who says nothing, and a backup's verdict lands on no node.
+    #[test]
+    fn someone_on_a_backup_is_drawn_as_someone_who_says_nothing() {
+        use crate::net::health::Health;
+        let (me, b, c) = (id('a'), id('b'), id('c'));
+        let on_backup = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
+            says(&b, Some(Sending::Backup(TAG.to_string())), &[TAG]),
+            says(&c, Some(Sending::Backup(TAG.to_string())), &[TAG, HELD_RELAY]),
+        ];
+        let silent = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
+            says(&b, None, &[]),
+            says(&c, None, &[HELD_RELAY]),
+        ];
+        assert_eq!(build(&on_backup, &server(), Some(RELAY_ID)), build(&silent, &server(), Some(RELAY_ID)));
+        let health = vec![verdict(HealthNode::Backup(TAG.to_string()), Health::Sluggish)];
+        let web = with_health(build(&on_backup, &server(), Some(RELAY_ID)), RELAY_ID, &health);
+        assert!(web.nodes.iter().all(|node| node.health.is_none()), "a backup's verdict was put on a node");
     }
 
     #[test]

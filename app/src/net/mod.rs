@@ -416,6 +416,17 @@ pub fn use_remote() -> Remote {
                     }
                 }
                 doors.set_hosts(key.clone(), hosts);
+                // Its backup relays: what the invite lists, then what the
+                // room has kept, each relay once. An invite's link for a
+                // relay is the newest heard, so it wins.
+                let mut relays: Vec<url::Url> = Vec::new();
+                for kept in backups.iter().chain(&recent.peek().backups_for(&key, crate::recent::now())) {
+                    let Ok(url) = url::Url::parse(kept.link()) else { continue };
+                    if !relays.iter().any(|known| backup::identity(known) == backup::identity(&url)) {
+                        relays.push(url);
+                    }
+                }
+                doors.set_backups(key.clone(), relays);
                 {
                     let mut waiting = waiting.borrow_mut();
                     // A new decision: what an earlier attempt left is stale.
