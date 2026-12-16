@@ -227,6 +227,9 @@ focus.
     speaker signal, so every call echoed) and exposes its statistics. It also
     taps the samples it encodes (`PublicationOptions::tap`), which is how our
     own tile's talking dot hears us by the same rule as everyone else's.
+    On macOS it opens the speaker at the rate the device is running at, so
+    Bluetooth earbuds held at their call rate by their own open microphone
+    no longer refuse every reopen.
   - `moq-video`: its PipeWire capture dropped every DMA-BUF frame from
     Hyprland's portal. It also replays the portal's restore token on every
     open, so a second share silently got the first one's screen;

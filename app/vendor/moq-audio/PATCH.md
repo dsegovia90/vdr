@@ -2,7 +2,8 @@
 
 The crate as published on crates.io (MIT OR Apache-2.0, see `Cargo.toml`),
 vendored unchanged in its own commit. Every change is in `src/aec.rs`,
-`src/encode/capture.rs` and `src/encode/mod.rs`, and marked `vid patch`, so
+`src/encode/capture.rs`, `src/encode/mod.rs` and `src/playback/device.rs`,
+and marked `vid patch`, so
 the diff against that commit is the whole patch.
 
 **Moved from 0.0.22 to 0.1.21 on 2026-11-06.** Upstream renamed `Canceller`
@@ -94,6 +95,47 @@ from the sample count rather than assume it.
 
 **Leaving.** Not upstream in any form. Needs its own upstream PR, or another
 way to the processed samples, before the vendored copy can go.
+
+## 4. The speaker opens at the rate the device is running at (macOS)
+
+**The bug.** With Bluetooth earbuds as the speaker, opening the earbuds' own
+microphone drops the headset to call mode (16 kHz mono). The playback driver
+logs "audio output lost", and then every reopen fails with `cannot open output
+stream: Sample rate update timed out` for as long as the microphone stays
+open; it recovers about 2 s after the microphone closes. So whoever turns on
+an earbud microphone in a call stops hearing the call.
+
+**Observed** in vid's log with `moq_audio=debug`, on macOS with Bluetooth
+earbuds. **The cause is read, not observed:** cpal 0.18.2
+(`src/host/coreaudio/macos/device.rs`) lists the device's available nominal
+rates in `supported_output_configs`, and the headset still lists 44.1 kHz
+while in call mode. `negotiate` prefers 48 or 44.1 kHz, so it asks for 44.1;
+cpal's `set_sample_rate` then sets the device's clock and waits for the
+change, which a headset held in call mode never makes, and gives up with
+`DeviceNotAvailable`.
+
+**The fix.** `negotiate` reads the rate the device is running at
+(`default_output_config().sample_rate()`) and `choose`, `preference` and
+`preferred_rate` rank it ahead of `RATES`, after the channel count, so the
+stream opens at what the device already runs and cpal changes nothing on it.
+A running rate no configuration covers is ignored. The mixer, the sinks'
+resamplers and the canceller's reference all take the device rate as given
+and resample to and from it, and mono output is remixed to the reference's
+stereo (read in `playback/driver.rs`, `playback/mixer.rs`, `aec.rs`); a call
+in call mode is played at 16 kHz, as the headset plays it anyway. When the
+microphone closes and the headset returns to its music rate, cpal's listener
+on the nominal rate reports `StreamInvalidated`, the driver rebuilds, and the
+reopen finds the music rate running (read in cpal's `macos/mod.rs`, not seen
+yet). Three tests in `device.rs` cover the order.
+
+**macOS only**, because only there is the default config the device's live
+state: cpal reads it from the device's current stream format. On other hosts
+the default is a choice of cpal's or the sound server's, not a reason to
+prefer one rate, so they keep the order they had.
+
+**Leaving.** Not upstream (not in the local checkout of moq's `main`, dated
+2026-09-02; later `main` not checked). Should be reported upstream, with the
+log lines above, and could go as a small PR on `negotiate`.
 
 ## Leaving
 
