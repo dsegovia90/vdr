@@ -287,10 +287,10 @@ pub struct Inputs {
 }
 
 /// Poor from this much recent loss (5 %), held from [`LOSS_HELD`] (2 %).
-const LOSS_POOR: u32 = 50;
-const LOSS_HELD: u32 = 20;
+pub(crate) const LOSS_POOR: u32 = 50;
+pub(crate) const LOSS_HELD: u32 = 20;
 /// Poor from this round trip.
-const RTT_POOR: u32 = 400;
+pub(crate) const RTT_POOR: u32 = 400;
 /// Poor under this estimate, while sending video.
 const ESTIMATE_POOR: u32 = 300;
 /// Poor when the link carries this share of what we ask or less.
@@ -369,14 +369,24 @@ pub const BETTER_AFTER: Duration = Duration::from_secs(5);
 pub struct Judge {
     shown: Quality,
     better_since: Option<Instant>,
+    /// How long better must hold; [`BETTER_AFTER`] when `None`.
+    hold: Option<Duration>,
 }
 
 impl Judge {
+    /// A judge whose better readings must hold for `hold` instead.
+    pub fn with_hold(hold: Duration) -> Self {
+        Judge {
+            hold: Some(hold),
+            ..Judge::default()
+        }
+    }
+
     pub fn observe(&mut self, raw: Quality, now: Instant) -> Quality {
         match (raw.rank(), self.shown.rank()) {
             (Some(next), Some(shown)) if next < shown => {
                 let since = *self.better_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= BETTER_AFTER {
+                if now.saturating_duration_since(since) >= self.hold.unwrap_or(BETTER_AFTER) {
                     self.shown = raw;
                     self.better_since = None;
                 }
@@ -741,6 +751,17 @@ mod tests {
         assert_eq!(judge.observe(Quality::Good, at(15)), Quality::Held);
         assert_eq!(judge.observe(Quality::Good, at(16)), Quality::Good);
         assert_eq!(judge.observe(Quality::Unknown, at(17)), Quality::Unknown);
+    }
+
+    #[test]
+    fn a_judge_with_its_own_hold_waits_that_long_for_better() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut judge = Judge::with_hold(Duration::from_secs(10));
+        assert_eq!(judge.observe(Quality::Poor, at(0)), Quality::Poor);
+        assert_eq!(judge.observe(Quality::Good, at(1)), Quality::Poor);
+        assert_eq!(judge.observe(Quality::Good, at(10)), Quality::Poor, "nine seconds is not ten");
+        assert_eq!(judge.observe(Quality::Good, at(11)), Quality::Good);
     }
 
     #[test]

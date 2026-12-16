@@ -2361,6 +2361,9 @@ async fn attend(
     // delays drained into figures, and the stats file when there is one.
     let mut stats_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut reporter = super::report::Reporter::default();
+    // Each node's health, judged once a second: logged and written to the
+    // stats file, never acted on.
+    let mut nodes = super::health::Nodes::default();
     let mut announced = inbound.announced();
     let mut here = Here::default();
     // **Cloned per participant, never taken.** Clones of an engine share its
@@ -2394,10 +2397,11 @@ async fn attend(
             },
             _ = stats_tick.tick() => {
                 reporter.tick(std::time::Instant::now(), &metrics, &rooms.local, &here.people, &here.present, &me);
+                let health = judge_nodes(&mut nodes, std::time::Instant::now(), &me, &rooms.local, &here.people, &here.present);
                 note_routes(&here.chains, &here.people, &mut here.routes, &routing, in_room, &rooms.local, &me);
                 follow_all_routes(&rooms.local, &here.present, &here.people, &mut following, &inbound);
                 if let Some(file) = stats_file.as_mut() {
-                    write_stats(file, &me, &here.people, &metrics);
+                    write_stats(file, &me, &here.people, &metrics, &health);
                 }
                 // A share whose sharer has since said they stopped is a stop,
                 // not a change of route: its tile comes down now.
@@ -3240,8 +3244,51 @@ fn room_name(room: &Option<String>) -> &str {
     room.as_deref().unwrap_or("main")
 }
 
+/// Judges every node of the call (the relay, each host) from our sessions
+/// and everyone's views, logs what changed, and sums them all up at debug
+/// every so often. Measured only: nothing here reaches presence, the
+/// screen, a price or a move.
+fn judge_nodes(
+    nodes: &mut super::health::Nodes,
+    now: std::time::Instant,
+    me: &str,
+    local: &PeerStats,
+    people: &std::collections::HashMap<String, Arc<PeerStats>>,
+    present: &std::collections::HashSet<String>,
+) -> Vec<super::health::Entry> {
+    use super::health;
+    let mut ids: Vec<&String> = people.keys().filter(|id| present.contains(*id) && id.as_str() != me).collect();
+    ids.sort();
+    let peers: Vec<health::Peer<'_>> = ids
+        .iter()
+        .map(|id| {
+            let stats = &people[*id];
+            health::Peer {
+                id: id.as_str(),
+                via: stats.sending().as_ref().and_then(health::node_of_sending),
+                seen: stats.seen(),
+                arrival: stats.arrival().as_ref().and_then(health::node_of_arrival),
+            }
+        })
+        .collect();
+    let our_via = local.sending().as_ref().and_then(health::node_of_sending);
+    let views = health::views(me, &local.seen(), our_via, &peers);
+    let (entries, changes) = nodes.tick(now, me, &local.sessions(), &views);
+    for change in changes {
+        if change.loud() {
+            tracing::info!("{}", change.said());
+        } else {
+            tracing::debug!("{}", change.said());
+        }
+    }
+    if nodes.summary_due(now) {
+        tracing::debug!("{}", health::summary(&entries));
+    }
+    entries
+}
+
 /// Appends one second's measurements: a line per person we receive, and one
-/// for our link. Read by `call-report`.
+/// for our link, with each node's health. Read by `call-report`.
 ///
 /// Delays are only as good as the two machines' clocks agree (NTP keeps that to
 /// a few ms), and run from encode, a few ms after capture, to decode -- the
@@ -3251,6 +3298,7 @@ fn write_stats(
     me: &str,
     people: &std::collections::HashMap<String, Arc<PeerStats>>,
     metrics: &Metrics,
+    health: &[super::health::Entry],
 ) {
     use std::io::Write as _;
     let t = super::metrics::wall_us() as f64 / 1e6;
@@ -3299,6 +3347,7 @@ fn write_stats(
         "hosting": hosting.is_some(), "guests": hosting.map(|h| h.guests),
         "guests_pulling": hosting.map(|h| h.pulling),
         "forwarded_kbps": hosting.map(|h| h.forwarded), "own_out_kbps": hosting.map(|h| h.own),
+        "nodes": health.iter().map(super::health::stats).collect::<Vec<_>>(),
     });
     lines.push_str(&link.to_string());
     lines.push('\n');
