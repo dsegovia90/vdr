@@ -144,10 +144,16 @@ focus.
   listening (`net/audio.rs`, `hold_microphone`: an in-process consumer of
   our own audio track, which moq-audio counts as a listener; nothing more
   goes on the wire). Alone, that is Opus encoded for nobody. Muted is still
-  closed.
+  closed, unless the Profile tab's "Keep the microphone open while muted"
+  is on (`--keep-mic-open` for a run): then the hold stays for the whole
+  call, and muting hushes the publication (moq-audio's
+  `Publication::hush`): the device stays open and every buffer is dropped
+  before the level, both taps and the encoder, so nothing reaches the wire,
+  the dot or the transcript, exactly as after a stop.
   The transcript panel's header has **Pause / Resume** while a model is
   loading or loaded: paused keeps the model, feeds it nothing (every tap
-  drops its open segment, the microphone hold lets go) and is not saved.
+  drops its open segment, the microphone hold lets go unless the
+  microphone is kept open) and is not saved.
   Our `transcribing` in presence, and the mark on our tile, mean "running
   now", so a pause turns both off and a resume back on; nothing new is said
   for a pause. Turning the switch off clears it.
@@ -227,6 +233,13 @@ focus.
     speaker signal, so every call echoed) and exposes its statistics. It also
     taps the samples it encodes (`PublicationOptions::tap`), which is how our
     own tile's talking dot hears us by the same rule as everyone else's.
+    On macOS it opens the speaker at the rate the device is running at, so
+    Bluetooth earbuds held at their call rate by their own open microphone
+    no longer refuse every reopen. And it can hush a publication
+    (`Publication::hush`): the device stays open, nothing captured is
+    published, measured or tapped, and the canceller's held frame is
+    emptied when the hush lifts, which is how a mute leaves a Bluetooth
+    headset in call mode instead of flipping it.
   - `moq-video`: its PipeWire capture dropped every DMA-BUF frame from
     Hyprland's portal. It also replays the portal's restore token on every
     open, so a second share silently got the first one's screen;
@@ -600,7 +613,7 @@ focus.
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe` and `--tools` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe`, `--tools` and `--keep-mic-open` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap (an action is bound to a chord, or, for the subroom digits, to a modifier held with 1 to 9: one row, stored as `"join_subroom": "cmd+digit"`), which key a press is, ids a newer build left kept for saving. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
@@ -628,7 +641,7 @@ focus.
 | `transcribe/models.rs` | the speech models on offer: the pinned table (URL by revision, size, SHA-256, licence, attribution line), `BASE` (the one place naming the host), file names, resume-or-restart and the server's range answer, progress throttling, the hidden `--model-list`/`--model-fetch` command line (pure) |
 | `transcribe/fetch.rs` | fetching a model into `models/` in the data folder: into a locked `.part`, resumed after a break, renamed only once size and SHA-256 match; deleting; `Models`, the handle the interface drives over a channel; running the hidden commands (stdout, no window, no app log). Ready is the final name (which carries the hash) at the table's length, so nothing is hashed at launch |
 | `channel.rs` | shared single-slot channel primitive |
-| `audio/` | `Controls` (mute, chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; its module doc says where the two taps are) |
+| `audio/` | `Controls` (mute, and whether it keeps the microphone open and hushed; chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; its module doc says where the two taps are) |
 | `camera/hooks/` | chosen device, on/off, persistence, the stream and its watchdog |
 | `camera/pattern.rs` | the test pattern (`--test-pattern`): generated frames, and the thread that feeds them in where a camera's go |
 | `camera/frames.rs` | `FrameSlot`: newest-wins handoff, with its own neutral `Frame`/`Pixels` |

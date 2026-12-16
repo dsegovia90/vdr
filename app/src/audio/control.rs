@@ -55,7 +55,9 @@ pub enum MicStatus {
     /// No call, so nothing is published.
     #[default]
     Idle,
-    /// Muted. The device is released, so the hardware light goes out.
+    /// Muted. The device is released, so the hardware light goes out;
+    /// or, with "Keep the microphone open while muted" on, it stays open
+    /// and nothing it hears is published, measured or tapped.
     Muted,
     /// Published and waiting for someone to listen. The device is not open:
     /// capture is on demand, so an unheard microphone is never opened at all.
@@ -95,8 +97,33 @@ impl std::fmt::Display for MicStatus {
 /// built fresh each attempt.
 struct Mic {
     enabled: bool,
+    /// Muting keeps the device open and hushes it instead of closing it.
+    keep_open: bool,
     device: Option<String>,
     publication: Option<encode::Publication>,
+}
+
+impl Mic {
+    /// Puts the publication in the state `enabled` and `keep_open` ask for.
+    ///
+    /// **The order of each pair is load-bearing.** Unmuting lifts the hush
+    /// before starting, so a stream opened by the start is not hushed for
+    /// its first buffers; muting with the device kept open hushes before
+    /// starting, so a stream opened by the start never hands on a sample.
+    /// Muting without it stops and leaves any hush alone: a hush cleared
+    /// before the driver has closed the device could let a buffer through,
+    /// and the next unmute clears it anyway.
+    fn apply(&self, publication: &impl Switches) {
+        if self.enabled {
+            publication.hush(false);
+            publication.start();
+        } else if self.keep_open {
+            publication.hush(true);
+            publication.start();
+        } else {
+            publication.stop();
+        }
+    }
 }
 
 impl Default for Mic {
@@ -106,9 +133,32 @@ impl Default for Mic {
             // and says so only in a control the user has not looked at yet is a
             // call that starts with "you're on mute".
             enabled: true,
+            keep_open: false,
             device: None,
             publication: None,
         }
+    }
+}
+
+/// What [`Mic::apply`] does to a publication, apart so a test can watch the
+/// order of it without a microphone.
+trait Switches {
+    fn hush(&self, hushed: bool);
+    fn start(&self);
+    fn stop(&self);
+}
+
+impl Switches for encode::Publication {
+    fn hush(&self, hushed: bool) {
+        encode::Publication::hush(self, hushed);
+    }
+
+    fn start(&self) {
+        encode::Publication::start(self);
+    }
+
+    fn stop(&self) {
+        encode::Publication::stop(self);
     }
 }
 
@@ -156,6 +206,10 @@ pub struct Controls {
     /// Whether we are talking, heard on what we send. Outlives each call's
     /// publication, like the rest of this.
     own: Arc<OwnVoice>,
+    /// Whether muting keeps the device open, for the call's hold on our
+    /// microphone (`net::audio::hold_microphone`): capture is on demand, so
+    /// a device kept open for nobody would otherwise close anyway.
+    keep_open: tokio::sync::watch::Sender<bool>,
 }
 
 impl PartialEq for Controls {
@@ -185,18 +239,46 @@ impl Controls {
     /// and its catalog rendition survive: the peer's decoder stays open and
     /// simply stops being fed, and the microphone light goes out, which is the
     /// only honest way to show a mute.
+    ///
+    /// **Unless the device is kept open** ([`set_keep_open`](Self::set_keep_open)),
+    /// for a Bluetooth headset that changes between call and music sound
+    /// each time its microphone opens or closes. Then muting hushes the
+    /// publication: the device stays open and every buffer is dropped before
+    /// the level, our taps and the encoder, so the wire is exactly a
+    /// stopped publication's, with no frames at all. The light stays on;
+    /// that is the cost the person chose.
     pub fn set_enabled(&self, enabled: bool) {
         self.own.muted.store(!enabled, Ordering::Relaxed);
         let Ok(mut mic) = self.mic.lock() else { return };
         mic.enabled = enabled;
-        let Some(publication) = mic.publication.as_ref() else {
-            return;
-        };
-        if enabled {
-            publication.start();
-        } else {
-            publication.stop();
+        if let Some(publication) = mic.publication.as_ref() {
+            mic.apply(publication);
         }
+    }
+
+    /// Whether muting keeps the device open (the Profile tab's switch).
+    pub fn keeps_open(&self) -> bool {
+        self.mic.lock().map(|mic| mic.keep_open).unwrap_or(false)
+    }
+
+    /// Keep the device open while muted, or close it on mute as before.
+    ///
+    /// Takes effect at once, mid-call and muted included: turned on while
+    /// muted, the device opens hushed; turned off while muted, it closes.
+    pub fn set_keep_open(&self, keep_open: bool) {
+        if let Ok(mut mic) = self.mic.lock() {
+            mic.keep_open = keep_open;
+            if let Some(publication) = mic.publication.as_ref() {
+                mic.apply(publication);
+            }
+        }
+        self.keep_open.send_if_modified(|kept| std::mem::replace(kept, keep_open) != keep_open);
+    }
+
+    /// Follows [`keeps_open`](Self::keeps_open), for the call's hold on our
+    /// microphone.
+    pub(crate) fn keep_open_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.keep_open.subscribe()
     }
 
     /// Choose an input by the id [`devices`](super::devices) reports, or `None`
@@ -220,11 +302,14 @@ impl Controls {
     ///
     /// Measured after echo cancellation and noise suppression, so it is what the
     /// peer will actually hear rather than what the room is doing. Zero while
-    /// the input is closed, which includes muted and between calls.
+    /// the input is closed and between calls, and always while muted, even
+    /// with the device kept open: the meter must not say a muted microphone
+    /// hears anything.
     pub fn level(&self) -> f32 {
         self.mic
             .lock()
             .ok()
+            .filter(|mic| mic.enabled)
             .and_then(|mic| mic.publication.as_ref().map(|p| p.level().rms()))
             .unwrap_or(0.0)
     }
@@ -257,6 +342,10 @@ impl Controls {
         let Some(publication) = mic.publication.as_ref() else {
             return MicStatus::Idle;
         };
+        // Kept open, a muted publication is live, but muted is what it is.
+        if !mic.enabled && mic.keep_open {
+            return MicStatus::Muted;
+        }
         match publication.state().status() {
             encode::Status::Stopped => MicStatus::Muted,
             encode::Status::Waiting => MicStatus::Waiting,
@@ -277,11 +366,7 @@ impl Controls {
         if let Some(device) = mic.device.clone() {
             publication.replace(capture::Source::Microphone(Some(device)));
         }
-        if mic.enabled {
-            publication.start();
-        } else {
-            publication.stop();
-        }
+        mic.apply(&publication);
         mic.publication = Some(publication);
     }
 
@@ -419,9 +504,11 @@ async fn switch_output(engine: playback::Engine, device: Option<String>) {
 ///
 /// **The transcript's tap is here too**, for the same samples, under a lock
 /// of its own taken the same way. It hears nothing while we are muted:
-/// muting stops the capture, so no buffer arrives (read in moq-audio's
-/// driver: a stop ends the capture and calls `silence`), and a buffer that
-/// arrives anyway while the switch says muted only ends the open segment.
+/// muting stops the capture, or hushes it when the device is kept open, so
+/// no buffer arrives (read in moq-audio's driver: a stop ends the capture
+/// and calls `silence`, the first hushed buffer calls `silence` and none
+/// after it reaches the tap). A buffer that arrives anyway while the switch
+/// says muted is taken as silence, by the dot and the transcript alike.
 struct OwnVoice {
     speech: Mutex<Option<Speech>>,
     /// Talking heard since the interface last asked. Set, never cleared,
@@ -451,6 +538,12 @@ impl Default for OwnVoice {
 
 impl encode::SampleTap for OwnVoice {
     fn samples(&self, samples: &[f32], rate: u32, channels: u32) {
+        // Muted, nothing heard counts, whatever the driver delivers: the
+        // hush is the guarantee, this is the second one.
+        if self.muted.load(Ordering::Relaxed) {
+            self.silence();
+            return;
+        }
         let Ok(mut speech) = self.speech.try_lock() else { return };
         let channels = channels as usize;
         let speech = match &mut *speech {
@@ -473,11 +566,7 @@ impl encode::SampleTap for OwnVoice {
             self.heard.store(true, Ordering::Relaxed);
         }
         if let Ok(mut transcript) = self.transcript.try_lock() {
-            if self.muted.load(Ordering::Relaxed) {
-                transcript.gap();
-            } else {
-                transcript.hear(samples, rate, channels, SystemTime::now());
-            }
+            transcript.hear(samples, rate, channels, SystemTime::now());
         }
     }
 
@@ -791,6 +880,120 @@ mod tests {
         feed.open(1, tx);
         controls.voice_tap().0.silence();
         assert!(rx.try_recv().is_err());
+    }
+
+    /// What `Mic::apply` did, in order.
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<&'static str>>);
+
+    impl Switches for Recorded {
+        fn hush(&self, hushed: bool) {
+            self.0.lock().unwrap().push(if hushed { "hush" } else { "unhush" });
+        }
+        fn start(&self) {
+            self.0.lock().unwrap().push("start");
+        }
+        fn stop(&self) {
+            self.0.lock().unwrap().push("stop");
+        }
+    }
+
+    fn applied(enabled: bool, keep_open: bool) -> Vec<&'static str> {
+        let mic = Mic { enabled, keep_open, ..Mic::default() };
+        let recorded = Recorded::default();
+        mic.apply(&recorded);
+        recorded.0.into_inner().unwrap()
+    }
+
+    /// Unmuting lifts the hush before a start can open a stream; muting with
+    /// the device kept open hushes before it; muting without it only stops,
+    /// leaving a hush in place until the device has closed.
+    #[test]
+    fn the_hush_is_set_and_lifted_in_the_order_that_lets_nothing_through() {
+        assert_eq!(applied(true, false), ["unhush", "start"]);
+        assert_eq!(applied(true, true), ["unhush", "start"]);
+        assert_eq!(applied(false, true), ["hush", "start"]);
+        assert_eq!(applied(false, false), ["stop"], "the switch off is mute as it always was");
+    }
+
+    /// A publication as a call makes one, never driven: nothing opens.
+    fn publication() -> encode::Publication {
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
+        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+        let (publication, _driver) =
+            encode::Publication::new(broadcast, catalog, encode::PublicationOptions::default()).unwrap();
+        publication
+    }
+
+    #[test]
+    fn kept_open_and_muted_is_hushed_and_reads_as_muted() {
+        let controls = Controls::default();
+        let publication = publication();
+        controls.attach(publication.clone());
+        assert!(!publication.is_hushed());
+
+        controls.set_keep_open(true);
+        assert!(!publication.is_hushed(), "unmuted: nothing to hush");
+        controls.set_enabled(false);
+        assert!(publication.is_hushed());
+        assert_eq!(controls.status(), MicStatus::Muted);
+        assert_eq!(controls.level(), 0.0);
+
+        controls.set_enabled(true);
+        assert!(!publication.is_hushed(), "unmuted");
+        assert_ne!(controls.status(), MicStatus::Muted);
+    }
+
+    /// Turned off while muted, the device closes; the hush stays until the
+    /// next unmute, so no buffer slips out while it does.
+    #[test]
+    fn turning_the_switch_off_while_muted_closes_and_stays_hushed() {
+        let controls = Controls::default();
+        let publication = publication();
+        controls.set_keep_open(true);
+        controls.set_enabled(false);
+        controls.attach(publication.clone());
+        assert!(publication.is_hushed(), "a call joined muted with the switch on starts hushed");
+
+        controls.set_keep_open(false);
+        assert!(publication.is_hushed());
+        controls.set_enabled(true);
+        assert!(!publication.is_hushed());
+    }
+
+    #[test]
+    fn the_hold_follows_the_switch() {
+        let controls = Controls::default();
+        let mut watch = controls.keep_open_watch();
+        assert!(!*watch.borrow_and_update());
+        controls.set_keep_open(true);
+        assert!(watch.has_changed().unwrap());
+        assert!(*watch.borrow_and_update());
+        controls.set_keep_open(true);
+        assert!(!watch.has_changed().unwrap(), "the same value is not a change");
+        assert!(controls.keeps_open());
+    }
+
+    /// Muted with the device kept open, the driver hears nothing to tap;
+    /// if a buffer reached the tap anyway, neither the dot nor the
+    /// transcript would take it.
+    #[test]
+    fn kept_open_and_muted_our_dot_and_transcript_hear_nothing() {
+        let controls = Controls::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        controls.transcript_feed().open(1, tx);
+        controls.set_keep_open(true);
+        controls.set_enabled(false);
+        spoken(&controls, &ah());
+        spoken(&controls, &[0.0; 48_000]);
+        assert!(!controls.talked(), "the dot lit while muted");
+        assert!(rx.try_recv().is_err(), "transcribed while muted");
+
+        controls.set_enabled(true);
+        spoken(&controls, &ah());
+        assert!(controls.talked(), "heard again once unmuted");
+        spoken(&controls, &[0.0; 48_000]);
+        assert!(rx.try_recv().is_ok(), "transcribed again once unmuted");
     }
 
     #[test]

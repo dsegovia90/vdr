@@ -1,5 +1,5 @@
-//! The Profile tab: what everyone in a call sees you called, and how compact
-//! view behaves.
+//! The Profile tab: what everyone in a call sees you called, how compact
+//! view behaves, and whether muting closes the microphone.
 //!
 //! One field, applied as you type: each keystroke is cleaned into our own
 //! entry, and the presence announcer carries it to the room within a quarter
@@ -19,16 +19,23 @@ use super::super::call_screen::CompactPrefs;
 use super::super::keys::{KeyFocus, SettingsPanel};
 use super::Row;
 use super::updates::Switch;
+use crate::audio::Controls;
 use crate::name::clean;
 use crate::net::PeerStats;
 use crate::settings::Settings;
 
 #[component]
-pub fn ProfileTab(local: Arc<PeerStats>) -> Element {
+pub fn ProfileTab(local: Arc<PeerStats>, audio: Arc<Controls>) -> Element {
     let focus = use_context::<KeyFocus>();
     let panel = use_context::<SettingsPanel>();
     let SettingsPanel { mut recording, .. } = panel;
     let CompactPrefs { mut show_self, mut on_share } = use_context::<CompactPrefs>();
+    // The controls hold the truth, set at launch from the file or the flag,
+    // so the switch starts from them each time the tab is shown.
+    let mut keep_open = use_signal({
+        let audio = audio.clone();
+        move || audio.keeps_open()
+    });
     // **The text as typed**, not as cleaned: cleaning in place would eat the
     // space between two words the moment it was typed.
     let mut draft = use_signal({
@@ -159,6 +166,25 @@ pub fn ProfileTab(local: Arc<PeerStats>) -> Element {
                             let next = !*on_share.peek();
                             on_share.set(next);
                             Settings::update(move |settings| settings.compact_on_share = Some(next));
+                        },
+                    }
+                }
+            }
+            // Applied to the call at once, muted included: on, a muted
+            // microphone opens hushed; off, a muted one closes.
+            div { class: "mt-8 text-base font-semibold text-neutral-100", "Microphone" }
+            div { class: "mt-2 flex flex-col",
+                Row {
+                    title: "Keep the microphone open while muted",
+                    description: "For Bluetooth headsets: stops the switch between call sound and music sound when you mute. The sound stays call quality, and your computer's microphone indicator stays on while you are muted. Nothing is sent while muted.",
+                    first: true,
+                    Switch {
+                        on: keep_open(),
+                        onclick: move |_| {
+                            let next = !*keep_open.peek();
+                            keep_open.set(next);
+                            audio.set_keep_open(next);
+                            Settings::update(move |settings| settings.mic_open_muted = Some(next));
                         },
                     }
                 }

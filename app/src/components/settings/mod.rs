@@ -24,6 +24,7 @@ use dioxus_native::prelude::*;
 
 use super::keys::{KeyFocus, SettingsPanel};
 use super::{ChartIcon, CloseIcon, FlaskIcon, InfoIcon, KeyboardIcon, PersonIcon, TopologyIcon, UpdateIcon};
+use crate::audio::Controls;
 use crate::net::{Metrics, Participant, PeerStats};
 
 pub(super) use keyboard::record;
@@ -73,9 +74,9 @@ impl Tab {
     /// while closed, and the Network and Topology tabs sample only while they
     /// can be seen.
     fn body(self, call: Call, open: bool) -> Element {
-        let Call { local, metrics, participants, me } = call;
+        let Call { local, metrics, participants, me, audio } = call;
         match self {
-            Tab::Profile => rsx! { profile::ProfileTab { local } },
+            Tab::Profile => rsx! { profile::ProfileTab { local, audio } },
             Tab::Keyboard => rsx! { keyboard::KeyboardTab {} },
             Tab::Updates => rsx! { updates::UpdatesTab {} },
             Tab::Network => rsx! { network::NetworkTab { metrics, local, participants, me, open } },
@@ -93,18 +94,21 @@ struct Call {
     metrics: Arc<Metrics>,
     participants: Signal<Vec<Participant>>,
     me: String,
+    /// The microphone, whose kept-open switch the Profile tab holds.
+    audio: Arc<Controls>,
 }
 
 /// The window. `local` is our own entry, which the Profile tab names and the
 /// Network and Topology tabs switch; `metrics` the call's numbers and
 /// `participants` everyone else, which the Network and Topology tabs draw;
-/// `me` our id.
+/// `me` our id; `audio` the microphone, which the Profile tab switches.
 #[component]
 pub fn SettingsModal(
     local: Arc<PeerStats>,
     metrics: Arc<Metrics>,
     participants: Signal<Vec<Participant>>,
     me: String,
+    audio: Arc<Controls>,
 ) -> Element {
     let panel = use_context::<SettingsPanel>();
     let focus = use_context::<KeyFocus>();
@@ -156,7 +160,7 @@ pub fn SettingsModal(
                 }
                 // The same thumb and track as every scrolling list in the app.
                 div { class: "min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-8 py-6 [scrollbar-color:rgb(115,115,115)_rgb(38,38,38)]",
-                    {current.body(Call { local: local.clone(), metrics: metrics.clone(), participants, me: me.clone() }, open)}
+                    {current.body(Call { local: local.clone(), metrics: metrics.clone(), participants, me: me.clone(), audio: audio.clone() }, open)}
                 }
                 // A way out that can be seen: Esc and the backdrop close it
                 // too, but neither says so. Over the pane's corner, after it

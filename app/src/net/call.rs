@@ -1385,11 +1385,13 @@ async fn run(
         };
         match published {
             Ok((publication, driver, canceller)) => {
-                // Our own voice is transcribed even with nobody listening.
+                // Our own voice is transcribed even with nobody listening,
+                // and a microphone kept open through mutes stays open alone.
                 microphone_hold = Some(Abort(tokio::spawn(audio::hold_microphone(
                     broadcast.consume(),
                     publication.track_name().to_string(),
                     controls.transcript_feed().running(),
+                    controls.keep_open_watch(),
                 ))));
                 controls.attach(publication);
                 audio::drive(driver);

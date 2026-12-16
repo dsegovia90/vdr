@@ -320,6 +320,15 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
     pub compact_on_share: Option<bool>,
 
+    /// Whether muting keeps the microphone open and sends nothing, rather
+    /// than closing it: for a Bluetooth headset, which changes between call
+    /// and music sound each time its microphone opens or closes. `None` is
+    /// the default, which is **off** ([`keeps_mic_open`](Self::keeps_mic_open)):
+    /// on, the sound stays call quality and the system's microphone
+    /// indicator stays on while muted.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
+    pub mic_open_muted: Option<bool>,
+
     /// How loud each person is played, as we set it from their tile's menu,
     /// keyed by endpoint id, never by name. Someone at 100% has no entry.
     /// At most [`PEER_VOLUMES_MAX`], the ones set longest ago going first,
@@ -401,6 +410,11 @@ impl Settings {
     /// Whether sharing our screen switches to compact view.
     pub fn compact_while_sharing(&self) -> bool {
         self.compact_on_share.unwrap_or(true)
+    }
+
+    /// Whether muting keeps the microphone open.
+    pub fn keeps_mic_open(&self) -> bool {
+        self.mic_open_muted.unwrap_or(false)
     }
 
     /// Whether calls are transcribed.
@@ -1291,6 +1305,26 @@ mod tests {
         let bad: Settings = serde_json::from_str(r#"{"camera":"abc","compact_self":"yes"}"#).expect("still valid");
         assert_eq!(bad.camera.as_deref(), Some("abc"));
         assert!(!bad.compact_shows_self(), "a malformed flag costs only itself");
+    }
+
+    #[test]
+    fn the_microphone_closes_on_mute_unless_kept_open() {
+        assert!(!Settings::default().keeps_mic_open());
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc","compact_self":true}"#).expect("valid");
+        assert!(!older.keeps_mic_open(), "a file from before the setting means off");
+        let on: Settings = serde_json::from_str(r#"{"mic_open_muted":true}"#).expect("valid");
+        assert!(on.keeps_mic_open());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).expect("serialises")).expect("deserialises");
+        assert_eq!(back, on);
+        let off: Settings = serde_json::from_str(r#"{"mic_open_muted":false}"#).expect("valid");
+        assert!(!off.keeps_mic_open());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&off).expect("serialises")).expect("deserialises");
+        assert_eq!(back, off);
+        let json = serde_json::to_string(&Settings::default()).expect("serialises");
+        assert!(!json.contains("mic_open_muted"), "left out until changed: {json}");
+        let bad: Settings = serde_json::from_str(r#"{"camera":"abc","mic_open_muted":"yes"}"#).expect("still valid");
+        assert_eq!(bad.camera.as_deref(), Some("abc"));
+        assert!(!bad.keeps_mic_open(), "a malformed flag costs only itself");
     }
 
     #[test]

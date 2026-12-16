@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -188,6 +189,8 @@ pub struct Publication {
 	level: kio::Consumer<Level>,
 	observed: u64,
 	track_name: Arc<str>,
+	/// vid patch: see [`Publication::hush`].
+	hush: Arc<AtomicBool>,
 }
 
 impl Clone for Publication {
@@ -198,6 +201,7 @@ impl Clone for Publication {
 			level: self.level.clone(),
 			observed: self.state.read().revision,
 			track_name: self.track_name.clone(),
+			hush: self.hush.clone(),
 		}
 	}
 }
@@ -241,8 +245,13 @@ impl Publication {
 	) -> Result<(Self, Driver<E>), Error> {
 		let reserved = Reserved::new(&mut broadcast, catalog, &options.encode)?;
 		let track_name: Arc<str> = reserved.name().into();
+		// vid patch: one hush for every stream this publication opens, so a
+		// replaced input starts hushed if the old one was.
+		let hush = Arc::new(AtomicBool::new(false));
+		let mut config = options.capture;
+		config.hush = Some(hush.clone());
 		let desired = Desired {
-			config: options.capture,
+			config,
 			enabled: true,
 			revision: 0,
 		};
@@ -264,6 +273,7 @@ impl Publication {
 			level: level_tx.consume(),
 			observed: 0,
 			track_name,
+			hush: hush.clone(),
 		};
 		let driver = Driver {
 			_broadcast: broadcast,
@@ -272,6 +282,7 @@ impl Publication {
 			encode: options.encode,
 			clock: options.clock,
 			tap: options.tap,
+			hush,
 			supervisor,
 			desired: desired_tx.consume(),
 			state: state_tx,
@@ -315,6 +326,39 @@ impl Publication {
 		}
 		desired.config.source = source;
 		desired.revision = desired.revision.wrapping_add(1);
+	}
+
+	/// vid patch, not in moq-audio 0.1.21: keep the input open but publish
+	/// nothing from it, or publish again.
+	///
+	/// For a microphone whose opening and closing costs something, such as a
+	/// Bluetooth headset that changes profile each way. [`stop`](Self::stop)
+	/// closes the device; this leaves it open, and from the next buffer on
+	/// every captured sample is dropped before it reaches the level, the tap or
+	/// the encoder. The first hushed buffer zeroes the level, tells the tap
+	/// `silence`, and resets the epoch, dropping a half-built frame; nothing
+	/// is written to the track while hushed, not even silence, exactly as
+	/// after a stop. The microphone callback also hands on zeros, after the
+	/// echo canceller has heard the real buffer, so nothing captured while
+	/// hushed is still queued when the hush lifts, and lifting it empties the
+	/// canceller's frame of earlier input.
+	///
+	/// Not a [`State`] change and not a control revision: a revision restarts
+	/// capture, which closes the device, the very thing this avoids. It holds
+	/// across [`stop`](Self::stop), [`start`](Self::start) and
+	/// [`replace`](Self::replace). It does not keep a device open that nobody
+	/// listens to; capture is still on demand.
+	///
+	/// System audio has no microphone callback, so for it only the driver's
+	/// drop applies, and buffers queued before the hush lifts (at most the
+	/// queue's depth) are published after it.
+	pub fn hush(&self, hushed: bool) {
+		self.hush.store(hushed, Ordering::Release);
+	}
+
+	/// vid patch: whether [`hush`](Self::hush) was last set on.
+	pub fn is_hushed(&self) -> bool {
+		self.hush.load(Ordering::Acquire)
 	}
 
 	/// The stable track name registered for this publication.
@@ -376,6 +420,8 @@ pub struct Driver<E: CatalogExt = ()> {
 	clock: moq_mux::Clock,
 	/// vid patch: see [`PublicationOptions::tap`].
 	tap: Option<Tap>,
+	/// vid patch: see [`Publication::hush`].
+	hush: Arc<AtomicBool>,
 	supervisor: Supervisor,
 	desired: kio::Consumer<Desired>,
 	state: kio::Producer<PublishedState>,
@@ -547,6 +593,7 @@ impl<E: CatalogExt> Driver<E> {
 					level: &self.level,
 					device: None,
 					tap: self.tap.as_ref().zip(layout),
+					hush: &self.hush,
 				};
 				tokio::select! {
 					biased;
@@ -857,6 +904,12 @@ trait Output {
 	fn live(&mut self, _device: Option<capture::Device>) {}
 	fn failed(&mut self, _error: &Error) {}
 	fn reset_epoch(&mut self);
+	/// vid patch: whether every buffer is to be dropped. See [`Publication::hush`].
+	fn hushed(&self) -> bool {
+		false
+	}
+	/// vid patch: the first buffer dropped for a hush.
+	fn hushing(&mut self) {}
 	fn now(&self) -> u64;
 	fn write(&mut self, samples: capture::Samples, timestamp_us: u64) -> Result<(), Error>;
 }
@@ -872,6 +925,8 @@ struct EncoderOutput<'a, E: CatalogExt> {
 	device: Option<capture::Device>,
 	/// vid patch: the tap, with the layout of what `write` is given.
 	tap: Option<(&'a Tap, capture::Layout)>,
+	/// vid patch: see [`Publication::hush`].
+	hush: &'a AtomicBool,
 }
 
 impl<E: CatalogExt> Output for EncoderOutput<'_, E> {
@@ -905,6 +960,14 @@ impl<E: CatalogExt> Output for EncoderOutput<'_, E> {
 
 	fn reset_epoch(&mut self) {
 		self.producer.reset_epoch();
+	}
+
+	fn hushed(&self) -> bool {
+		self.hush.load(Ordering::Acquire)
+	}
+
+	fn hushing(&mut self) {
+		self.silence();
 	}
 
 	fn now(&self) -> u64 {
@@ -1137,6 +1200,8 @@ impl Supervisor {
 					Ok(mut input) => {
 						output.live(source.device(&input));
 						let mut converter = Converter::new(source.layout(&input), output_layout)?;
+						// vid patch: whether this stream's last buffer was dropped for a hush.
+						let mut hushed = false;
 						loop {
 							// Demand wins over a simultaneous buffer or error, so an unused
 							// track releases the device without starting a retry sequence.
@@ -1166,6 +1231,22 @@ impl Supervisor {
 										self.reset();
 										tracing::info!("audio capture recovered");
 									}
+									// vid patch: hushed, every buffer is dropped here, before the
+									// level, the tap and the encoder. Beginning a hush is what a
+									// stop does to them short of closing the device: the meter
+									// and the tap hear silence, and the half-built frame and the
+									// resampler's tail are dropped, so the first buffer after it
+									// starts a new epoch, the hush's gap in its timestamps.
+									if output.hushed() {
+										if !hushed {
+											hushed = true;
+											output.hushing();
+											output.reset_epoch();
+											converter.reset();
+										}
+										continue;
+									}
+									hushed = false;
 									// A bounded-queue drop is a real hole in the timeline.
 									if samples.gap {
 										output.reset_epoch();
@@ -1242,7 +1323,7 @@ mod tests {
 	use std::pin::Pin;
 	use std::sync::{
 		Arc,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	};
 	use std::task::Poll;
 
@@ -1357,16 +1438,28 @@ mod tests {
 	enum OutputEvent {
 		Reset,
 		Write(Vec<u32>),
+		/// vid patch: a hush began.
+		Hush,
 	}
 
 	#[derive(Default)]
 	struct MockOutput {
 		events: Vec<OutputEvent>,
+		/// vid patch: what `hushed` reads.
+		hush: Arc<AtomicBool>,
 	}
 
 	impl Output for MockOutput {
 		fn reset_epoch(&mut self) {
 			self.events.push(OutputEvent::Reset);
+		}
+
+		fn hushed(&self) -> bool {
+			self.hush.load(Ordering::SeqCst)
+		}
+
+		fn hushing(&mut self) {
+			self.events.push(OutputEvent::Hush);
 		}
 
 		fn now(&self) -> u64 {
@@ -1758,6 +1851,224 @@ mod tests {
 
 		drop(publication);
 		task.await.unwrap().unwrap();
+	}
+
+	/// vid patch: what a hushed publication's tap heard, and how often it was
+	/// told the input went quiet.
+	#[derive(Default)]
+	struct Recorder {
+		samples: std::sync::Mutex<Vec<f32>>,
+		silences: AtomicUsize,
+	}
+
+	impl SampleTap for Recorder {
+		fn samples(&self, samples: &[f32], _sample_rate: u32, _channels: u32) {
+			self.samples.lock().unwrap().extend_from_slice(samples);
+		}
+		fn silence(&self) {
+			self.silences.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// vid patch: wait until the driver has taken everything pushed. On this
+	/// single-threaded runtime it then has also finished with it, since it
+	/// only yields at its next read.
+	async fn drained(events: &kio::Queue<Result<capture::Samples, capture::Failure>>) {
+		tokio::time::timeout(Duration::from_secs(1), async {
+			while !events.is_empty() {
+				tokio::task::yield_now().await;
+			}
+			tokio::task::yield_now().await;
+		})
+		.await
+		.expect("the driver never read what was pushed");
+	}
+
+	/// vid patch: wait until the tap has heard `value`.
+	async fn heard(recorder: &Recorder, value: f32) {
+		tokio::time::timeout(Duration::from_secs(1), async {
+			while !recorder.samples.lock().unwrap().contains(&value) {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the tap never heard it");
+	}
+
+	/// vid patch: hushed, the device stays open and nothing it captures
+	/// reaches the level, the tap or the track; lifted, the next buffer does.
+	#[tokio::test]
+	async fn a_hush_keeps_the_device_and_publishes_nothing() {
+		let drops = Arc::new(AtomicUsize::new(0));
+		let (events, input) = stream(Some(drops.clone()));
+		let (mut publication, driver, source, subscription, _catalog) = setup_publication([Open::Stream(input)]).await;
+		let recorder = Arc::new(Recorder::default());
+		let driver = Driver {
+			tap: Some(Tap(recorder.clone())),
+			..driver
+		};
+		let attempts = source.attempts.clone();
+		let task = tokio::spawn(driver.run_with(source));
+		wait_for(&mut publication, Status::Live).await;
+		let mut track = moq_mux::container::Consumer::new(
+			subscription,
+			moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
+		);
+
+		// One Opus frame of stereo, so a packet is published.
+		events
+			.try_push(Ok(capture::Samples::plain(vec![0.1; 1920], false)))
+			.unwrap();
+		heard(&recorder, 0.1).await;
+		tokio::time::timeout(Duration::from_secs(1), track.read())
+			.await
+			.expect("the first frame was not published")
+			.unwrap()
+			.expect("a packet");
+
+		let silences = recorder.silences.load(Ordering::Relaxed);
+		publication.hush(true);
+		assert!(publication.is_hushed());
+		for _ in 0..3 {
+			events
+				.try_push(Ok(capture::Samples::plain(vec![0.3; 1920], false)))
+				.unwrap();
+		}
+		drained(&events).await;
+		assert!(
+			!recorder.samples.lock().unwrap().contains(&0.3),
+			"the tap heard a hushed buffer"
+		);
+		assert!(
+			recorder.silences.load(Ordering::Relaxed) > silences,
+			"the tap was not told the input went quiet"
+		);
+		assert_eq!(publication.level(), Level::default());
+		assert_eq!(publication.state().status(), Status::Live);
+		assert_eq!(drops.load(Ordering::SeqCst), 0, "the device was closed");
+		assert_eq!(attempts.load(Ordering::SeqCst), 1, "the device was reopened");
+		tokio::time::timeout(Duration::from_millis(200), track.read())
+			.await
+			.expect_err("something was published while hushed");
+
+		publication.hush(false);
+		events
+			.try_push(Ok(capture::Samples::plain(vec![0.2; 1920], false)))
+			.unwrap();
+		heard(&recorder, 0.2).await;
+		assert_ne!(publication.level(), Level::default());
+		assert_eq!(drops.load(Ordering::SeqCst), 0);
+		assert!(!recorder.samples.lock().unwrap().contains(&0.3));
+
+		drop(publication);
+		task.await.unwrap().unwrap();
+	}
+
+	/// vid patch: the hush belongs to the publication, not to a stream, so a
+	/// new input opened while hushed is hushed from its first buffer.
+	#[tokio::test]
+	async fn a_replaced_input_stays_hushed() {
+		let (first_events, first) = stream(None);
+		let (second_events, second) = stream(None);
+		let second = with_device(second, "second");
+		let (mut publication, driver, source, _subscription, _catalog) =
+			setup_publication([Open::Stream(first), Open::Stream(second)]).await;
+		let recorder = Arc::new(Recorder::default());
+		let driver = Driver {
+			tap: Some(Tap(recorder.clone())),
+			..driver
+		};
+		let task = tokio::spawn(driver.run_with(source));
+		wait_for(&mut publication, Status::Live).await;
+
+		publication.hush(true);
+		first_events
+			.try_push(Ok(capture::Samples::plain(vec![0.3; 4], false)))
+			.unwrap();
+		drained(&first_events).await;
+
+		publication.replace(capture::Source::Microphone(Some("second".into())));
+		tokio::time::timeout(Duration::from_secs(1), async {
+			loop {
+				let state = publication.state();
+				if state.status() == Status::Live && state.device().is_some_and(|device| device.id == "second") {
+					return;
+				}
+				publication.changed().await.expect("driver still running");
+			}
+		})
+		.await
+		.expect("the second input never opened");
+		assert!(publication.is_hushed());
+		second_events
+			.try_push(Ok(capture::Samples::plain(vec![0.4; 4], false)))
+			.unwrap();
+		drained(&second_events).await;
+		assert!(recorder.samples.lock().unwrap().is_empty(), "a hushed buffer was heard");
+		assert_eq!(publication.level(), Level::default());
+
+		publication.hush(false);
+		second_events
+			.try_push(Ok(capture::Samples::plain(vec![0.2; 4], false)))
+			.unwrap();
+		heard(&recorder, 0.2).await;
+		assert_eq!(*recorder.samples.lock().unwrap(), vec![0.2; 4]);
+
+		drop(publication);
+		task.await.unwrap().unwrap();
+	}
+
+	/// vid patch: the supervisor drops hushed buffers before converting or
+	/// writing them, resets the epoch once as the hush begins, and writes the
+	/// first buffer after it.
+	#[tokio::test(start_paused = true)]
+	async fn the_supervisor_drops_hushed_buffers() {
+		let drops = Arc::new(AtomicUsize::new(0));
+		let (events, input) = stream(Some(drops.clone()));
+		let mut source = source([Open::Stream(input)], false);
+		let (demand_tx, mut demand) = demand(true);
+		let mut output = MockOutput::default();
+		let hush = output.hush.clone();
+		let mut supervisor = Supervisor::exact();
+		let config = config();
+		{
+			let future = supervisor.run(&mut source, &config, &mut demand, &mut output);
+			tokio::pin!(future);
+
+			events
+				.try_push(Ok(capture::Samples::plain(vec![0.25, 0.25], false)))
+				.unwrap();
+			poll_pending(future.as_mut()).await;
+			hush.store(true, Ordering::SeqCst);
+			events
+				.try_push(Ok(capture::Samples::plain(vec![0.5, 0.5], false)))
+				.unwrap();
+			events
+				.try_push(Ok(capture::Samples::plain(vec![0.5, 0.5], true)))
+				.unwrap();
+			poll_pending(future.as_mut()).await;
+			assert_eq!(drops.load(Ordering::SeqCst), 0, "the device was closed");
+			hush.store(false, Ordering::SeqCst);
+			events
+				.try_push(Ok(capture::Samples::plain(vec![0.75, 0.75], false)))
+				.unwrap();
+			poll_pending(future.as_mut()).await;
+
+			set_demand(&demand_tx, false);
+			poll_pending(future.as_mut()).await;
+			drop(demand_tx);
+			future.await.unwrap();
+		}
+		assert_eq!(
+			output.events,
+			[
+				OutputEvent::Write(vec![0.25f32.to_bits(); 2]),
+				OutputEvent::Hush,
+				OutputEvent::Reset,
+				OutputEvent::Write(vec![0.75f32.to_bits(); 2]),
+				OutputEvent::Reset,
+			]
+		);
 	}
 
 	/// `State::device` promises the last microphone that failed while live, so

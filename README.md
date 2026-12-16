@@ -280,6 +280,11 @@ Existing names and meanings stay.
   share, opens that picker again; the room keeps seeing the current screen
   until you pick another, and cancelling the picker changes nothing.
 - **Mute and camera off** are in the bar and shown on your tile to the room.
+  Muting closes the microphone, which switches a Bluetooth headset between
+  call sound and music sound each time; *Keep the microphone open while
+  muted* (Settings, *Profile*) stops that. The sound then stays call quality
+  and the microphone indicator stays on while you are muted, though nothing
+  is sent.
 
 ### Settings and keyboard shortcuts
 
