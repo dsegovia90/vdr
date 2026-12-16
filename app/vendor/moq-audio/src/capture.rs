@@ -94,6 +94,12 @@ pub struct Config {
 	/// Requires the `aec` feature.
 	#[cfg(feature = "aec")]
 	pub aec: Option<crate::aec::Control>,
+
+	/// vid patch, not in moq-audio 0.1.21: while set, the microphone callback
+	/// hands on zeros, after the canceller has heard the real buffer. Set by
+	/// [`Publication::hush`](crate::encode::Publication::hush), which owns it;
+	/// crate-private so a caller cannot hand one stream another's.
+	pub(crate) hush: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// One buffer read from a capture source.
@@ -397,6 +403,8 @@ impl Microphone {
 			channels as usize,
 			#[cfg(feature = "aec")]
 			aec,
+			// vid patch: the hush, read by the callback.
+			config.hush.clone(),
 		);
 		let error_tx = kio::Producer::new(None);
 		let errors = error_tx.consume();
@@ -756,6 +764,7 @@ mod tests {
 		let (tx, rx) = buffer::channel(
 			1,
 			#[cfg(feature = "aec")]
+			None,
 			None,
 		);
 		let failures = kio::Producer::new(None);

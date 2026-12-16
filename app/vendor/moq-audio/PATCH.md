@@ -2,8 +2,8 @@
 
 The crate as published on crates.io (MIT OR Apache-2.0, see `Cargo.toml`),
 vendored unchanged in its own commit. Every change is in `src/aec.rs`,
-`src/encode/capture.rs`, `src/encode/mod.rs` and `src/playback/device.rs`,
-and marked `vid patch`, so
+`src/capture.rs`, `src/capture/buffer.rs`, `src/encode/capture.rs`,
+`src/encode/mod.rs` and `src/playback/device.rs`, and marked `vid patch`, so
 the diff against that commit is the whole patch.
 
 **Moved from 0.0.22 to 0.1.21 on 2026-11-06.** Upstream renamed `Canceller`
@@ -136,6 +136,50 @@ prefer one rate, so they keep the order they had.
 **Leaving.** Not upstream (not in the local checkout of moq's `main`, dated
 2026-09-02; later `main` not checked). Should be reported upstream, with the
 log lines above, and could go as a small PR on `negotiate`.
+
+## 5. A hush: the microphone stays open and nothing is published
+
+**What.** `encode::Publication::hush(bool)` (and `is_hushed`), backed by an
+`Arc<AtomicBool>` the publication creates and hands to every stream it opens
+through a crate-private `capture::Config::hush`. While it is set:
+
+- the driver drops every buffer it reads, before the converter, the level,
+  the tap and the encoder (`Supervisor::run`, through `Output::hushed`). The
+  first dropped buffer does what a stop does short of closing the device:
+  the level goes to zero, the tap hears `silence`, the epoch is reset (a
+  half-built Opus frame and the resampler's tail are dropped) and the
+  converter is reset. Nothing is written to the track, not even silence, so
+  the wire is what it is after a stop.
+- the microphone callback (`capture::buffer::Writer::write`) hands on zeros,
+  after the echo canceller has processed the real buffer, so the canceller
+  keeps adapting to the room. Buffers still queued when the hush lifts were
+  captured hushed, so they are silent. The canceller keeps up to a 10 ms
+  frame of earlier input; the first callback after the hush lifts marks it
+  discontinuous, which empties that FIFO before the new buffer goes in, so
+  nothing said while hushed comes out after it.
+
+The hush is not a `Desired` revision: any revision ends the capture loop and
+closes the device, the one thing this exists to avoid. It survives `stop`,
+`start` and `replace`. Capture stays on demand: a hushed publication with no
+listener still closes the device (vid holds one itself while the switch is
+on). System audio has no callback, so there only the driver's drop applies.
+
+**Why.** A Bluetooth headset switches to call mode (16 kHz mono) when its
+microphone opens and back to music mode when it closes, a few seconds each
+way (see §4). vid's mute was a
+`stop`, so every mute and unmute flipped the headset. vid's "Keep the
+microphone open while muted" switch hushes instead. The cost, which the
+person chooses: call-quality sound for the whole call, and the system's
+microphone indicator stays on while muted.
+
+**Tests.** `a_hush_keeps_the_device_and_publishes_nothing`,
+`a_replaced_input_stays_hushed` and `the_supervisor_drops_hushed_buffers` in
+`encode/capture.rs`; `a_hushed_writer_hands_on_zeros` and
+`lifting_the_hush_empties_the_canceller` in `capture/buffer.rs` (the last
+fails with the canceller's reset taken out). Not run against a headset.
+
+**Leaving.** Not upstream in any form. Upstream's answer would more likely be
+a mute on the publication itself; until a release has one, this stays.
 
 ## Leaving
 
