@@ -67,6 +67,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::arrival::{MeetsAt, Sending};
+use super::health::{Node as HealthNode, Shown};
 use super::metrics::PeerStats;
 use super::quality::valid_id;
 
@@ -392,6 +393,9 @@ pub struct Node {
     pub me: bool,
     /// The node a person says their media goes to (`via`), when it is one.
     pub says: Option<usize>,
+    /// How healthy it looks from here ([`with_health`]): only the meeting
+    /// place and hosts, never us, and only while the map is open.
+    pub health: Option<Shown>,
 }
 
 /// What an edge says about the link between two nodes.
@@ -541,6 +545,29 @@ pub fn meeting(meets_at: Option<&MeetsAt>, me: &str, people: &[Person]) -> Meeti
             relay: Some(Relay { id: RELAY_ID.to_string(), name: None }),
         },
     }
+}
+
+/// Each node's health put on the web: the meeting place takes the verdict on
+/// "the relay", which means wherever the room meets (a relay server, or the
+/// person who hosts a `--host` room), and a host takes the verdict on it by
+/// id. Nobody else has one: never us, never someone who does not host, never
+/// a relay the room does not meet at. Should the meeting place have a verdict
+/// as a host too, the one on it as the meeting place wins: that is the
+/// session the room runs on.
+pub(crate) fn with_health(mut web: Web, venue: &str, health: &[Shown]) -> Web {
+    let find = |node: &HealthNode| health.iter().find(|shown| shown.node == *node).cloned();
+    for node in &mut web.nodes {
+        node.health = if node.me {
+            None
+        } else if node.id == venue {
+            find(&HealthNode::Relay).or_else(|| find(&HealthNode::Host(node.id.clone())))
+        } else if node.kind == Kind::Participant && node.can_host {
+            find(&HealthNode::Host(node.id.clone()))
+        } else {
+            None
+        };
+    }
+    web
 }
 
 /// One person, sampled from their entry: cheap locks and atomics only, so
@@ -699,6 +726,7 @@ pub fn build_reported(
             can_host: false,
             me: false,
             says: None,
+            health: None,
         });
     }
     // A person wins over a relay of the same id: someone in the room is who
@@ -713,6 +741,7 @@ pub fn build_reported(
                 can_host: person.can_host,
                 me: person.me,
                 says: None,
+                health: None,
             },
         );
     }
@@ -730,7 +759,7 @@ pub fn build_reported(
     let unnamed: BTreeMap<u64, String> = unnamed.into_iter().take(UNNAMED_MAX).map(|hop| (hop, unnamed_id(hop))).collect();
     let mut nodes: Vec<Node> = base.into_values().collect();
     for id in unnamed.values() {
-        nodes.push(Node { kind: Kind::Relay, id: id.clone(), name: None, can_host: false, me: false, says: None });
+        nodes.push(Node { kind: Kind::Relay, id: id.clone(), name: None, can_host: false, me: false, says: None, health: None });
     }
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let index = |id: &str| nodes.binary_search_by(|node| node.id.as_str().cmp(id)).ok();
@@ -918,6 +947,48 @@ mod tests {
         fn lines(&self) -> Vec<(String, String, State)> {
             self.edges.iter().map(|edge| (edge.from.clone(), edge.to.clone(), edge.state)).collect()
         }
+    }
+
+    fn verdict(node: HealthNode, shown: crate::net::health::Health) -> Shown {
+        Shown { node, shown, raw: shown, why: crate::net::health::Why::OwnRtt, session: None, views: 0, bad: 0 }
+    }
+
+    #[test]
+    fn health_goes_to_the_meeting_place_and_hosts_only() {
+        use crate::net::health::Health;
+        let (me, h, plain, gone) = (id('a'), id('b'), id('c'), id('d'));
+        let people = vec![
+            Person { id: me.clone(), me: true, can_host: true, ..says(&me, Some(Sending::Relay), &[]) },
+            Person { can_host: true, ..says(&h, Some(Sending::Relay), &[]) },
+            says(&plain, Some(Sending::Relay), &[]),
+        ];
+        let health = vec![
+            verdict(HealthNode::Relay, Health::Good),
+            verdict(HealthNode::Host(h.clone()), Health::Held),
+            // Not a host, us, and nobody here: none of them is drawn with one.
+            verdict(HealthNode::Host(plain.clone()), Health::Sluggish),
+            verdict(HealthNode::Host(me.clone()), Health::Sluggish),
+            verdict(HealthNode::Host(gone.clone()), Health::Sluggish),
+        ];
+        let web = with_health(build(&people, &server(), Some(RELAY_ID)), RELAY_ID, &health);
+        let of = |who: &str| web.nodes[web.index_of(who).unwrap()].health.as_ref().map(|shown| shown.shown);
+        assert_eq!(of(RELAY_ID), Some(Health::Good));
+        assert_eq!(of(&h), Some(Health::Held));
+        assert_eq!((of(&plain), of(&me)), (None, None));
+        assert!(web.index_of(&gone).is_none());
+
+        // A `--host` room meets at its creator: the relay's verdict is theirs,
+        // and wins over one on them as a host.
+        let web = with_health(build(&people, &[], Some(&h)), &h, &health);
+        let of = |who: &str| web.nodes[web.index_of(who).unwrap()].health.as_ref().map(|shown| shown.shown);
+        assert_eq!(of(&h), Some(Health::Good));
+        assert!(web.index_of(RELAY_ID).is_none());
+        // Without one on the meeting place, theirs as a host stands.
+        let web = with_health(build(&people, &[], Some(&h)), &h, &health[1..]);
+        assert_eq!(web.nodes[web.index_of(&h).unwrap()].health.as_ref().map(|shown| shown.shown), Some(Health::Held));
+        // We host it: nothing on us, ever.
+        let web = with_health(build(&people, &[], Some(&me)), &me, &health);
+        assert_eq!(web.nodes[web.index_of(&me).unwrap()].health, None);
     }
 
     /// What the presence fields read as, from a JSON value.

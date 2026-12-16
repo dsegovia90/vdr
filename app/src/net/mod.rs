@@ -25,7 +25,7 @@ mod follow;
 mod forwarded;
 mod fresh;
 mod grace;
-mod health;
+pub(crate) mod health;
 pub(crate) mod door;
 mod metrics;
 mod loopback;
