@@ -47,6 +47,16 @@
 //! **What people say is drawn, not what we infer** (see `net::web`). A direct
 //! call meets nowhere, so it has no relay and no assumed lines; its one line
 //! is the session between the two, drawn once the other's media is heard.
+//!
+//! **How healthy the meeting place and each host look from here** (see
+//! `net::health`) is a small badge at a node's top right: its colour the
+//! tiles' signal bars', its shape a second cue for anyone who cannot tell
+//! the colours apart (a disc good, a half disc held, a triangle sluggish, a
+//! hollow ring unknown). The call writes the verdicts only while the map is
+//! open, rounded to what is shown, and the drawing holds the verdict alone,
+//! so a round trip that moves rewrites the words under the map but does not
+//! rebuild the picture. Nobody else gets a badge, and the node itself, its
+//! ring and its lines are drawn as without one.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -60,13 +70,14 @@ use blitz_dom::node::ComputedStyles;
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 use dioxus_native::{CustomWidgetAttr, Widget};
-use peniko::kurbo::{Affine, BezPath, Circle, Point, Rect, Stroke, Vec2};
+use peniko::kurbo::{Affine, BezPath, Circle, CircleSegment, Point, Rect, Stroke, Vec2};
 use peniko::{Color, Fill};
 
 use super::super::colour;
 use super::network::roster_of;
 use crate::channel::use_channel;
 use crate::net::arrival::Arrival;
+use crate::net::health::{self, Health, Why};
 use crate::net::web::{self, Kind, State, Web};
 use crate::net::{Participant, PeerStats};
 use crate::settings::Settings;
@@ -109,6 +120,8 @@ struct Dot {
     dim: bool,
     /// A relay with no link at all: nobody reaches it.
     lonely: bool,
+    /// Its badge: the verdict only, never the figures behind it.
+    health: Option<Health>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +168,10 @@ const FLOWING: Color = Color::from_rgb8(245, 245, 245);
 const UNDER: Color = Color::from_rgb8(150, 150, 150);
 const DASH: Color = Color::from_rgb8(255, 255, 255);
 const SELECTED: Color = Color::from_rgb8(255, 255, 255);
+/// The square's background (`bg-neutral-950`, `oklch(14.5% 0 0)` in sRGB):
+/// a badge sits on a disc of it, so it is cut out of the host ring and the
+/// lines under it rather than touching them.
+const BACKGROUND: Color = Color::from_rgb8(10, 10, 10);
 /// How much of its strength anything off the selected node's paths keeps.
 const DIMMED: f32 = 0.25;
 
@@ -423,8 +440,74 @@ fn draw(drawing: &Drawing, width: u32, height: u32, scale: f64) -> (Scene, Scene
             let around = Circle::new(centre, dot.place.reach(dot.kind) * side + 3.0 * scale);
             scene.stroke(&Stroke::new(1.5 * scale), Affine::IDENTITY, SELECTED, None, &around);
         }
+        if let Some(health) = dot.health {
+            badge(&mut scene, health, centre, dot.place.reach(dot.kind) * side, size, scale, &faded);
+        }
     }
     (lines, scene)
+}
+
+/// A node's health colour, as the tiles' signal bars have it.
+fn health_colour(health: Health) -> &'static str {
+    match health {
+        Health::Good => colour::GOOD,
+        Health::Held => colour::HELD,
+        Health::Sluggish => colour::POOR,
+        Health::Unknown => colour::UNKNOWN,
+    }
+}
+
+/// How a badge is drawn, beside its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Disc,
+    HalfDisc,
+    Triangle,
+    Ring,
+}
+
+fn shape(health: Health) -> Shape {
+    match health {
+        Health::Good => Shape::Disc,
+        Health::Held => Shape::HalfDisc,
+        Health::Sluggish => Shape::Triangle,
+        Health::Unknown => Shape::Ring,
+    }
+}
+
+/// A node's health badge, at 45° to its top right just outside its `reach`
+/// (in pixels), sized by the node's `size`, on a disc of the background a
+/// pixel and a half wider. The disc is opaque even on a dimmed node: it is a
+/// gap, not a shape, and a faint one would let the line under it through.
+fn badge(scene: &mut Scene, health: Health, centre: Point, reach: f64, size: f64, scale: f64, faded: &dyn Fn(Color, f32) -> Color) {
+    let r = (3.0 * scale).max(0.22 * size);
+    let at = centre + Vec2::new(1.0, -1.0) * ((reach + 0.5 * r) / std::f64::consts::SQRT_2);
+    let ink = colour::rgb(health_colour(health)).map_or(SELECTED, |[r, g, b]| Color::from_rgb8(r, g, b));
+    let ink = faded(ink, 1.0);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, BACKGROUND, None, &Circle::new(at, r + 1.5 * scale));
+    match shape(health) {
+        Shape::Disc => scene.fill(Fill::NonZero, Affine::IDENTITY, ink, None, &Circle::new(at, r)),
+        Shape::HalfDisc => {
+            // The lower half, from three o'clock clockwise round to nine.
+            let half = CircleSegment::new(at, r, 0.0, 0.0, std::f64::consts::PI);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, ink, None, &half);
+            scene.stroke(&Stroke::new(scale), Affine::IDENTITY, ink, None, &Circle::new(at, r - 0.5 * scale));
+        }
+        Shape::Triangle => {
+            // Point up, its corners on the disc's circle.
+            let corner = |turn: f64| {
+                let angle = (turn - 90.0f64).to_radians();
+                at + Vec2::new(angle.cos(), angle.sin()) * r
+            };
+            let mut path = BezPath::new();
+            path.move_to(corner(0.0));
+            path.line_to(corner(120.0));
+            path.line_to(corner(240.0));
+            path.close_path();
+            scene.fill(Fill::NonZero, Affine::IDENTITY, ink, None, &path);
+        }
+        Shape::Ring => scene.stroke(&Stroke::new(scale), Affine::IDENTITY, ink, None, &Circle::new(at, r - 0.5 * scale)),
+    }
 }
 
 /// The room as we see it: us from `local`, everyone else from their entry,
@@ -461,7 +544,8 @@ fn gather(me: &str, local: &PeerStats, roster: &[(String, Arc<PeerStats>)]) -> W
     }
     let at = web::meeting(local.meets_at().as_ref(), me, &people);
     let relays: Vec<web::Relay> = at.relay.into_iter().collect();
-    web::build_reported(&people, &relays, Some(&at.venue), &reported)
+    let web = web::build_reported(&people, &relays, Some(&at.venue), &reported);
+    web::with_health(web, &at.venue, &local.health())
 }
 
 /// The model for this tick: the made-up room of `--fake-web`, or the real one.
@@ -571,7 +655,74 @@ fn details(now: &Web, at: usize) -> Details {
         }
         lines.push((second, false));
     }
+    if let Some(shown) = &node.health {
+        let mut said = health_lines(shown);
+        said.append(&mut lines);
+        lines = said;
+    }
     Details { first, lines }
+}
+
+/// What the map says about a node's health, each line with whether it is
+/// flagged: the verdict, why, the figures, and whether better is on its way.
+fn health_lines(shown: &health::Shown) -> Vec<(String, bool)> {
+    let flagged = matches!(shown.shown, Health::Held | Health::Sluggish);
+    let mut lines = vec![
+        (format!("As seen from here: {}.", shown.shown.word()), flagged),
+        (reason(shown.raw, shown.why, shown.views, shown.bad), false),
+        (figures(shown), false),
+    ];
+    if shown.better_pending() {
+        lines.push((
+            format!("Looks better now; shown as {} until that has lasted {} seconds.", shown.shown.word(), health::HOLD.as_secs()),
+            false,
+        ));
+    }
+    lines
+}
+
+/// What a verdict rests on, in words.
+fn reason(raw: Health, why: Why, views: usize, bad: usize) -> String {
+    match (raw, why) {
+        (Health::Good, Why::OwnRtt) => "Our own connection to it answers quickly.".to_string(),
+        (Health::Held, Why::OwnRtt) => "Our own connection to it is slow to answer.".to_string(),
+        (_, Why::OwnRtt) => "Our connection to it is very slow while another of ours is fast, so the trouble is likely there.".to_string(),
+        (_, Why::OwnLoss) => "Some of what we send to it is lost. That can be our own connection too.".to_string(),
+        (Health::Sluggish, Why::Reports) => {
+            format!("{bad} of {views} streams people receive through it are poor, and not because of any one person.")
+        }
+        (Health::Held, Why::Reports) => {
+            format!("{bad} of {views} streams people receive through it are held back, and not because of any one person.")
+        }
+        (_, Why::Reports) => format!("The {views} streams people receive through it look fine."),
+        (_, Why::HereOnly) => {
+            "Our own connection to it is very slow, but everyone receiving through it sees no trouble: likely slow from here only.".to_string()
+        }
+        (_, Why::Ours) => "Every connection of ours is slow, so this is likely our own connection, not it.".to_string(),
+        (_, Why::None) => "Nothing to judge it by yet: no connection of ours to it, and too few reports through it.".to_string(),
+    }
+}
+
+/// Our own session to it, in words, or that we hold none.
+fn figures(shown: &health::Shown) -> String {
+    let Some(session) = shown.session else {
+        return "No connection of ours to it: judged only by what others receive through it.".to_string();
+    };
+    let rtt = match session.rtt_ms {
+        Some(ms) => format!("Round trip about {ms} ms"),
+        None => "Round trip not measured yet".to_string(),
+    };
+    let loss = match session.loss_pct {
+        Some(0) => "under 1%".to_string(),
+        Some(pct) => format!("{pct}%"),
+        None => "not measured, we send it too little".to_string(),
+    };
+    let carrying = match (session.carrier, session.idle) {
+        (true, _) => "carrying our media",
+        (false, true) => "idle, keep-alives only",
+        (false, false) => "not carrying our media",
+    };
+    format!("{rtt} \u{b7} loss on the way up {loss} \u{b7} {carrying}")
 }
 
 /// The map's drawing for one render: dots and the shown lines, dimmed for a
@@ -632,6 +783,7 @@ fn drawing_of(now: &Web, places: &[Place], shown: &web_layout::Shown, chosen: Op
             place: *place,
             dim: focus.as_ref().is_some_and(|focus| !focus.nodes[at]),
             lonely: node.kind == Kind::Relay && !linked[at],
+            health: node.health.as_ref().map(|shown| shown.shown),
         })
         .collect();
     Drawing { dots, lines, selected: chosen }
@@ -712,6 +864,7 @@ pub(super) fn RoomMap(local: Arc<PeerStats>, participants: Signal<Vec<Participan
     let mut animate = use_signal(|| Settings::load().animates_map());
     let drawing = drawing_of(&now, &places, &shown, chosen_at, animate());
     let lonely = drawing.dots.iter().any(|dot| dot.lonely);
+    let judged = drawing.dots.iter().any(|dot| dot.health.is_some());
 
     let window = use_hook(try_consume_context::<Arc<dyn Window>>);
     let canvas = use_hook(|| Rc::new(RefCell::new(Canvas::default())));
@@ -901,6 +1054,19 @@ pub(super) fn RoomMap(local: Arc<PeerStats>, participants: Signal<Vec<Participan
                     span { "relay nobody reaches" }
                 }
             }
+            // The badges, in the log's words. Inline SVG with plain colours,
+            // the map's own, so no theme token is needed for them.
+            if judged {
+                div { class: "flex flex-row items-center gap-1.5",
+                    span { "as seen from here:" }
+                    for (health, word) in [Health::Good, Health::Held, Health::Sluggish, Health::Unknown].map(|health| (health, health.word())) {
+                        div { key: "{word}", class: "flex flex-row items-center gap-1",
+                            HealthMark { health }
+                            span { "{word}" }
+                        }
+                    }
+                }
+            }
             // Freezes the dashes: the map is then the still picture, and
             // nothing wakes the window between changes.
             div {
@@ -919,6 +1085,31 @@ pub(super) fn RoomMap(local: Arc<PeerStats>, participants: Signal<Vec<Participan
                     },
                 }
                 span { "Animate" }
+            }
+        }
+    }
+}
+
+/// A badge's shape at legend size, as the map draws it.
+#[component]
+fn HealthMark(health: Health) -> Element {
+    let ink = health_colour(health);
+    rsx! {
+        svg {
+            // Needed: blitz hands the serialized subtree to usvg, which only
+            // accepts a root in the SVG namespace.
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "10",
+            height: "10",
+            view_box: "0 0 10 10",
+            match shape(health) {
+                Shape::Disc => rsx! { circle { cx: "5", cy: "5", r: "4.5", fill: "{ink}" } },
+                Shape::HalfDisc => rsx! {
+                    path { d: "M0.5 5A4.5 4.5 0 0 0 9.5 5Z", fill: "{ink}" }
+                    circle { cx: "5", cy: "5", r: "4", fill: "none", stroke: "{ink}", stroke_width: "1" }
+                },
+                Shape::Triangle => rsx! { path { d: "M5 0.5L8.9 7.25L1.1 7.25Z", fill: "{ink}" } },
+                Shape::Ring => rsx! { circle { cx: "5", cy: "5", r: "4", fill: "none", stroke: "{ink}", stroke_width: "1" } },
             }
         }
     }
@@ -1014,6 +1205,7 @@ mod tests {
             place: *place,
             dim: false,
             lonely: false,
+            health: None,
         };
         let line = |a, b, state, forth, back, moving| Line { a, b, state, bow: 0.05, forth, back, dim: false, moving };
         let drawing = Drawing {
@@ -1035,6 +1227,135 @@ mod tests {
         assert_eq!(nodes.commands.len(), 2 * drawing.dots.len() + 1);
         // A degenerate box paints nothing that could go wrong.
         let _ = draw(&drawing, 0, 0, 1.0);
+    }
+
+    #[test]
+    fn each_verdict_has_its_own_colour_and_shape() {
+        let all = [Health::Good, Health::Held, Health::Sluggish, Health::Unknown];
+        let looks: Vec<(&str, Shape)> = all.iter().map(|&health| (health_colour(health), shape(health))).collect();
+        assert_eq!(
+            looks,
+            [
+                (colour::GOOD, Shape::Disc),
+                (colour::HELD, Shape::HalfDisc),
+                (colour::POOR, Shape::Triangle),
+                (colour::UNKNOWN, Shape::Ring),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_reason_has_its_sentence() {
+        let cases = [
+            (Health::Good, Why::OwnRtt, "Our own connection to it answers quickly."),
+            (Health::Held, Why::OwnRtt, "Our own connection to it is slow to answer."),
+            (Health::Sluggish, Why::OwnRtt, "Our connection to it is very slow while another of ours is fast, so the trouble is likely there."),
+            (Health::Held, Why::OwnLoss, "Some of what we send to it is lost. That can be our own connection too."),
+            (Health::Sluggish, Why::Reports, "4 of 6 streams people receive through it are poor, and not because of any one person."),
+            (Health::Held, Why::Reports, "4 of 6 streams people receive through it are held back, and not because of any one person."),
+            (Health::Good, Why::Reports, "The 6 streams people receive through it look fine."),
+            (Health::Held, Why::HereOnly, "Our own connection to it is very slow, but everyone receiving through it sees no trouble: likely slow from here only."),
+            (Health::Held, Why::Ours, "Every connection of ours is slow, so this is likely our own connection, not it."),
+            (Health::Unknown, Why::None, "Nothing to judge it by yet: no connection of ours to it, and too few reports through it."),
+        ];
+        for (health, why, said) in cases {
+            assert_eq!(reason(health, why, 6, 4), said, "{health:?} {why:?}");
+        }
+    }
+
+    fn judged(shown: Health, raw: Health, session: Option<health::Session>) -> health::Shown {
+        health::Shown { node: health::Node::Relay, shown, raw, why: Why::OwnRtt, session, views: 0, bad: 0 }
+    }
+
+    #[test]
+    fn the_readout_says_the_verdict_the_figures_and_what_is_coming() {
+        let session = |rtt_ms, loss_pct, idle, carrier| Some(health::Session { rtt_ms, loss_pct, idle, carrier });
+        let lines = health_lines(&judged(Health::Good, Health::Good, session(Some(40), Some(0), false, true)));
+        assert_eq!(
+            lines,
+            [
+                ("As seen from here: good.".to_string(), false),
+                ("Our own connection to it answers quickly.".to_string(), false),
+                ("Round trip about 40 ms \u{b7} loss on the way up under 1% \u{b7} carrying our media".to_string(), false),
+            ]
+        );
+        let lines = health_lines(&judged(Health::Sluggish, Health::Good, session(Some(60), None, true, false)));
+        assert_eq!(lines[0], ("As seen from here: sluggish.".to_string(), true));
+        assert_eq!(lines[2].0, "Round trip about 60 ms \u{b7} loss on the way up not measured, we send it too little \u{b7} idle, keep-alives only");
+        assert_eq!(lines[3].0, "Looks better now; shown as sluggish until that has lasted 10 seconds.");
+        assert_eq!(figures(&judged(Health::Held, Health::Held, session(Some(300), Some(3), false, false))), "Round trip about 300 ms \u{b7} loss on the way up 3% \u{b7} not carrying our media");
+        let lines = health_lines(&judged(Health::Held, Health::Held, None));
+        assert_eq!(lines[0], ("As seen from here: held.".to_string(), true));
+        assert_eq!(lines[2].0, "No connection of ours to it: judged only by what others receive through it.");
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn a_venue_with_a_verdict_says_it_first_and_people_without_one_do_not() {
+        let web = web_layout::fake(12, 2, 0);
+        let relay = web.index_of("relay-00").unwrap();
+        let about = details(&web, relay);
+        assert_eq!(about.lines[0], ("As seen from here: good.".to_string(), false));
+        assert!(about.lines.iter().any(|(line, _)| line.starts_with("carries ")), "{:?}", about.lines);
+        let me = web.nodes.iter().position(|node| node.me).unwrap();
+        assert!(details(&web, me).lines.iter().all(|(line, _)| !line.starts_with("As seen from here")));
+    }
+
+    #[test]
+    fn a_verdict_changes_the_picture_and_a_figure_does_not() {
+        let web = web_layout::fake(12, 2, 0);
+        let places = web_layout::layout(&web, None);
+        let shown = web_layout::shown_edges(&web, None);
+        let relay = web.index_of("relay-00").unwrap();
+        let with = |health: health::Shown| {
+            let mut web = web.clone();
+            web.nodes[relay].health = Some(health);
+            web
+        };
+        let fast = with(judged(Health::Good, Health::Good, Some(health::Session { rtt_ms: Some(40), loss_pct: None, idle: false, carrier: true })));
+        let slower = with(judged(Health::Good, Health::Good, Some(health::Session { rtt_ms: Some(120), loss_pct: None, idle: false, carrier: true })));
+        let held = with(judged(Health::Held, Health::Held, Some(health::Session { rtt_ms: Some(300), loss_pct: None, idle: false, carrier: true })));
+        assert_ne!(fast, slower, "the readout is rendered again");
+        let drawn = |web: &web::Web| drawing_of(web, &places, &shown, None, true);
+        // As the component does it: the generation moves only when the
+        // drawing differs.
+        let mut canvas = Canvas::default();
+        let mut show = |drawing: Drawing| {
+            if canvas.drawing != drawing {
+                canvas.drawing = drawing;
+                canvas.generation += 1;
+            }
+            canvas.generation
+        };
+        let first = show(drawn(&fast));
+        assert_eq!(show(drawn(&slower)), first);
+        assert_eq!(show(drawn(&held)), first + 1);
+    }
+
+    #[test]
+    fn a_badge_follows_its_node_and_the_selection_ring() {
+        let web = web_layout::fake(30, 3, 0);
+        let places = web_layout::layout(&web, None);
+        let mut drawing = drawing_of(&web, &places, &web_layout::shown_edges(&web, None), None, true);
+        for dot in &mut drawing.dots {
+            dot.health = None;
+        }
+        let plain = draw(&drawing, 400, 300, 2.0).1.commands.len();
+        // Each shape's commands after its disc of background.
+        for (health, shapes) in [(Health::Good, 1), (Health::Held, 2), (Health::Sluggish, 1), (Health::Unknown, 1)] {
+            let mut badged = drawing.clone();
+            badged.dots[1].health = Some(health);
+            badged.selected = Some(1);
+            let mut ringed = drawing.clone();
+            ringed.selected = Some(1);
+            let (_, nodes) = draw(&badged, 400, 300, 2.0);
+            let (_, without) = draw(&ringed, 400, 300, 2.0);
+            assert_eq!(nodes.commands.len(), plain + 1 + 1 + shapes, "{health:?}");
+            // Node 0, node 1 and its ring as before; then the badge, then the rest.
+            let before = 2 + 2 + 1;
+            assert_eq!(nodes.commands[..before], without.commands[..before]);
+            assert_eq!(nodes.commands[before + 1 + shapes..], without.commands[before..]);
+        }
     }
 
     #[test]

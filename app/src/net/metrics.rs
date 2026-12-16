@@ -701,6 +701,9 @@ pub struct PeerStats {
     /// Each session of our join summed up, for judging the nodes. Meaningful
     /// on our own entry; nothing on screen reads it.
     sessions: std::sync::Mutex<Vec<super::health::Own>>,
+    /// Each node's verdict as the map shows it. Our own entry only; written
+    /// once a second while the map is open, emptied once as it closes.
+    health: std::sync::Mutex<Vec<super::health::Shown>>,
     /// Where the room meets, when it is an endpoint we can name. Our own
     /// entry only; `None` outside a room and in a room on a relay server.
     meets_at: std::sync::Mutex<Option<super::arrival::MeetsAt>>,
@@ -946,6 +949,7 @@ impl Default for PeerStats {
             sending: std::sync::Mutex::new(None),
             held: std::sync::Mutex::new(Vec::new()),
             sessions: std::sync::Mutex::new(Vec::new()),
+            health: std::sync::Mutex::new(Vec::new()),
             meets_at: std::sync::Mutex::new(None),
             map_open: AtomicBool::new(false),
             routes_wanted: AtomicBool::new(false),
@@ -1370,6 +1374,18 @@ impl PeerStats {
     pub(super) fn set_sessions(&self, sessions: Vec<super::health::Own>) {
         if let Ok(mut slot) = self.sessions.lock() {
             *slot = sessions;
+        }
+    }
+
+    /// Each node's verdict, as the map shows it. Meaningful on our own entry,
+    /// and only while the map is open.
+    pub(crate) fn health(&self) -> Vec<super::health::Shown> {
+        self.health.lock().map(|health| health.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn set_health(&self, health: Vec<super::health::Shown>) {
+        if let Ok(mut slot) = self.health.lock() {
+            *slot = health;
         }
     }
 

@@ -2362,8 +2362,11 @@ async fn attend(
     let mut stats_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut reporter = super::report::Reporter::default();
     // Each node's health, judged once a second: logged and written to the
-    // stats file, never acted on.
+    // stats file, never acted on, and handed to the room map while it is
+    // open. Whether the map's slot holds anything, so closing it empties the
+    // slot once rather than every second.
     let mut nodes = super::health::Nodes::default();
+    let mut health_shown = false;
     let mut announced = inbound.announced();
     let mut here = Here::default();
     // **Cloned per participant, never taken.** Clones of an engine share its
@@ -2398,6 +2401,13 @@ async fn attend(
             _ = stats_tick.tick() => {
                 reporter.tick(std::time::Instant::now(), &metrics, &rooms.local, &here.people, &here.present, &me);
                 let health = judge_nodes(&mut nodes, std::time::Instant::now(), &me, &rooms.local, &here.people, &here.present);
+                if rooms.local.map_open() {
+                    rooms.local.set_health(health.iter().map(super::health::shown).collect());
+                    health_shown = true;
+                } else if health_shown {
+                    rooms.local.set_health(Vec::new());
+                    health_shown = false;
+                }
                 note_routes(&here.chains, &here.people, &mut here.routes, &routing, in_room, &rooms.local, &me);
                 follow_all_routes(&rooms.local, &here.present, &here.people, &mut following, &inbound);
                 if let Some(file) = stats_file.as_mut() {
@@ -3246,8 +3256,8 @@ fn room_name(room: &Option<String>) -> &str {
 
 /// Judges every node of the call (the relay, each host) from our sessions
 /// and everyone's views, logs what changed, and sums them all up at debug
-/// every so often. Measured only: nothing here reaches presence, the
-/// screen, a price or a move.
+/// every so often. Measured only: nothing here reaches presence, a price
+/// or a move; the caller hands it to the room map while that is open.
 fn judge_nodes(
     nodes: &mut super::health::Nodes,
     now: std::time::Instant,
