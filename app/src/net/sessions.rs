@@ -4837,14 +4837,44 @@ mod socket_tests {
         child: std::process::Child,
     }
 
+    /// The configuration for an open relay on `port`, in the shape the
+    /// binary's version reads (`moq-relay 0.17.19` from `--version`).
+    ///
+    /// From 0.17 the section is `[listen]`, an HTTP listener is wanted beside
+    /// it, and `public = ""` opens nothing: `"**"` opens every path (tried
+    /// by hand on 0.17.19). Older relays keep the shape the tests were
+    /// written against.
+    fn relay_config(version: &str, port: u16) -> String {
+        let minor = version
+            .split_whitespace()
+            .nth(1)
+            .and_then(|number| number.split('.').nth(1))
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .unwrap_or(0);
+        if minor >= 17 {
+            format!(
+                "[log]\nlevel = \"debug\"\n[listen]\nbind = \"127.0.0.1:{port}\"\ntls.generate = [\"localhost\"]\n[web.http]\nlisten = \"127.0.0.1:{port}\"\n[auth]\npublic = \"**\"\n"
+            )
+        } else {
+            format!("[log]\nlevel = \"debug\"\n[server]\nlisten = \"127.0.0.1:{port}\"\ntls.generate = [\"localhost\"]\n[auth]\npublic = \"\"\n")
+        }
+    }
+
+    #[test]
+    fn a_relay_is_configured_in_the_shape_its_version_reads() {
+        assert!(relay_config("moq-relay 0.17.19", 1).contains("[listen]"));
+        assert!(relay_config("moq-relay 0.17.19", 1).contains("public = \"**\""));
+        assert!(relay_config("moq-relay 0.14.14-56e4e65d6", 1).contains("[server]"));
+        assert!(relay_config("nonsense", 1).contains("[server]"));
+    }
+
     impl Process {
         fn start(port: u16) -> Option<Process> {
             let bin = std::env::var("VDR_TEST_RELAY_BIN").ok()?;
             let dir = std::env::temp_dir().join(format!("vdr-test-relay-{port}"));
             std::fs::create_dir_all(&dir).ok()?;
-            let toml = format!(
-                "[log]\nlevel = \"debug\"\n[server]\nlisten = \"127.0.0.1:{port}\"\ntls.generate = [\"localhost\"]\n[auth]\npublic = \"\"\n"
-            );
+            let version = std::process::Command::new(&bin).arg("--version").output().ok()?;
+            let toml = relay_config(&String::from_utf8_lossy(&version.stdout), port);
             std::fs::write(dir.join("relay.toml"), toml).ok()?;
             let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("relay.log")).ok()?;
             let child = std::process::Command::new(bin)
@@ -4860,8 +4890,22 @@ mod socket_tests {
         /// A polite stop, as SIGTERM gives one: the relay says it is going
         /// away, then exits.
         fn stop(mut self) {
-            let _ = std::process::Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status();
+            self.signal("-TERM");
             let _ = self.child.wait();
+        }
+
+        /// Freezes it, as a relay whose machine stops answering: its sockets
+        /// stay open and nothing is said.
+        fn freeze(&self) {
+            self.signal("-STOP");
+        }
+
+        fn thaw(&self) {
+            self.signal("-CONT");
+        }
+
+        fn signal(&self, signal: &str) {
+            let _ = std::process::Command::new("kill").args([signal, &self.child.id().to_string()]).status();
         }
     }
 
@@ -4953,5 +4997,492 @@ mod socket_tests {
             }
         }
         assert!(stuck.is_empty(), "the second host after the guests moved back: {stuck:?}");
+    }
+
+    // A room that meets on two independent relays: what the library and two
+    // real moq-relay processes do with it, before the join dials a backup
+    // relay. The tests print what they saw (`--nocapture`) and assert only
+    // what held on every run: never how long anything took.
+
+    /// Two relays on two ports, up and accepting. `None` without
+    /// `VDR_TEST_RELAY_BIN`.
+    async fn two_relays() -> Option<((Process, u16), (Process, u16))> {
+        let (pa, pb) = (Reserved::new().release(), Reserved::new().release());
+        let a = Process::start(pa)?;
+        let b = Process::start(pb)?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Some(((a, pa), (b, pb)))
+    }
+
+    /// What a frame of [`numbered`] carries: its number, then padding.
+    const NUMBERED: usize = 2000;
+
+    /// `me`'s camera path on `outbound`, a frame of [`NUMBERED`] bytes every
+    /// 20 ms (100 kB/s) whose first eight bytes number it, so a reader can
+    /// tell a frame it got twice.
+    fn numbered(me: &str, outbound: &moq_net::origin::Producer) -> (moq_net::broadcast::Producer, Abort) {
+        let camera = outbound.create_broadcast(camera_path(me)).unwrap();
+        let mut track = camera.create_track("video", None).unwrap();
+        camera.announce(moq_net::origin::Route::default()).unwrap();
+        let writing = Abort(tokio::spawn(async move {
+            for n in 0u64.. {
+                let mut frame = vec![0u8; NUMBERED];
+                frame[..8].copy_from_slice(&n.to_be_bytes());
+                if track.write_frame(moq_net::Timestamp::from_millis(n * 20).unwrap(), frame).is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+        (camera, writing)
+    }
+
+    /// A member at the library's level: its own numbered camera, and a
+    /// session per relay into one inbound origin. A relay given a price is
+    /// offered our camera through a gate of its own at that price, as the
+    /// join offers its carrier (0) and its spare ([`SPARE_COST`]); one with
+    /// `None` is only listened on.
+    struct Node {
+        inbound: moq_net::origin::Producer,
+        connections: Vec<moq_tokio::Connection>,
+        _offers: Vec<(Gate, Offer)>,
+        _camera: (moq_net::broadcast::Producer, Abort),
+    }
+
+    fn node(me: &str, relays: &[(u16, Option<u64>)]) -> Node {
+        let outbound = moq_tokio::origin::spawn();
+        let inbound = moq_tokio::origin::spawn();
+        let camera = numbered(me, &outbound);
+        let mut offers = Vec::new();
+        let mut connections = Vec::new();
+        for (port, price) in relays {
+            let client = patient_client().with_subscriber(inbound.clone());
+            let connection = match price {
+                Some(price) => {
+                    let gate = Gate::new(&outbound);
+                    let offer = gate.offer(&outbound, me, *price);
+                    let connection = client.with_publisher(&gate.origin).connect(at(*port));
+                    offers.push((gate, offer));
+                    connection
+                }
+                None => client.connect(at(*port)),
+            };
+            connections.push(connection);
+        }
+        Node {
+            inbound,
+            connections,
+            _offers: offers,
+            _camera: camera,
+        }
+    }
+
+    /// A member offering its whole origin on every relay, as a host does on
+    /// each of its sessions: what reaches it one way is offered the other.
+    struct Bridge {
+        connections: Vec<moq_tokio::Connection>,
+    }
+
+    fn bridge(relays: &[u16]) -> Bridge {
+        let shared = moq_tokio::origin::spawn();
+        let connections = relays.iter().map(|port| patient_client().with_origin(shared.clone()).connect(at(*port))).collect();
+        Bridge { connections }
+    }
+
+    /// Every frame of `who`'s numbered camera a reader at `inbound` got, as
+    /// the call reads: asking again whenever a read ends.
+    #[derive(Clone, Default)]
+    struct Tally(Arc<std::sync::Mutex<Tallied>>);
+
+    /// When each numbered frame arrived, and how many reads were started.
+    type Tallied = (Vec<(Instant, u64)>, usize);
+
+    impl Tally {
+        fn count(&self) -> usize {
+            self.0.lock().unwrap().0.len()
+        }
+
+        /// How many reads were started: one, unless a read ended.
+        fn reads(&self) -> usize {
+            self.0.lock().unwrap().1
+        }
+
+        /// Frames got more than once since `from`.
+        fn doubled(&self, from: Instant) -> usize {
+            let tally = self.0.lock().unwrap();
+            let mut seen = std::collections::HashSet::new();
+            tally.0.iter().filter(|(at, _)| *at > from).filter(|(_, n)| !seen.insert(*n)).count()
+        }
+
+        /// Frame numbers skipped since `from`: frames never got.
+        fn skipped(&self, from: Instant) -> u64 {
+            let tally = self.0.lock().unwrap();
+            let mut numbers: Vec<u64> = tally.0.iter().filter(|(at, _)| *at > from).map(|(_, n)| *n).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            numbers.windows(2).map(|pair| pair[1] - pair[0] - 1).sum()
+        }
+
+        fn longest_gap(&self, from: Instant) -> Duration {
+            let tally = self.0.lock().unwrap();
+            let mut last = from;
+            let mut longest = Duration::ZERO;
+            for (at, _) in tally.0.iter().filter(|(at, _)| *at > from) {
+                longest = longest.max(*at - last);
+                last = *at;
+            }
+            longest
+        }
+
+        async fn more(&self, more: usize, what: &str) {
+            let from = self.count();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while self.count() < from + more {
+                assert!(Instant::now() < deadline, "{what}: {} of {more} frames", self.count() - from);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// Reads `who` at `inbound` into a [`Tally`]. Like the call's readers it
+    /// starts again whenever the path is announced afresh (a bounce): the
+    /// library bounces the path when a better route appears, but a read
+    /// already open stays on the route it was given (seen on two relays).
+    fn tally(inbound: &moq_net::origin::Producer, who: &str) -> (Abort, Tally) {
+        let consumer = inbound.consume();
+        let path = camera_path(who);
+        let tally = Tally::default();
+        let counting = tally.clone();
+        let (bounced, mut bounces) = tokio::sync::watch::channel(0u64);
+        let mut announced = consumer.announced();
+        let watched = path.clone();
+        let watching = tokio::spawn(async move {
+            while let Some(update) = announced.next().await {
+                if update.prefix.as_str() == watched && update.kind == moq_net::announce::Kind::Announced {
+                    bounced.send_modify(|n| *n += 1);
+                }
+            }
+        });
+        let reading = Abort(tokio::spawn(async move {
+            let _watching = Abort(watching);
+            loop {
+                bounces.borrow_and_update();
+                let read = async {
+                    let Ok(broadcast) = consumer.request_broadcast(path.as_str()).await else { return };
+                    counting.0.lock().unwrap().1 += 1;
+                    let subscribed = match broadcast.track("video") {
+                        Ok(track) => track.subscribe(None).await.ok(),
+                        Err(_) => None,
+                    };
+                    let Some(mut subscriber) = subscribed else { return };
+                    while let Ok(Some(mut group)) = subscriber.recv_group().await {
+                        while let Ok(Some(frame)) = group.read_frame().await {
+                            let number = frame.payload.get(..8).and_then(|head| head.try_into().ok()).map(u64::from_be_bytes);
+                            if let Some(number) = number {
+                                counting.0.lock().unwrap().0.push((Instant::now(), number));
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = read => tokio::time::sleep(Duration::from_millis(50)).await,
+                    _ = bounces.changed() => {}
+                }
+            }
+        }));
+        (reading, tally)
+    }
+
+    /// Every announcement of `path` at `origin`: when, what kind, at what
+    /// cost and over how many hops.
+    type Heard = Arc<std::sync::Mutex<Vec<(Instant, String, u64, usize)>>>;
+
+    fn announcements(origin: &moq_net::origin::Producer, path: &str) -> (Abort, Heard) {
+        let mut announced = origin.consume().announced();
+        let path = path.to_string();
+        let heard = Heard::default();
+        let noting = heard.clone();
+        let watching = Abort(tokio::spawn(async move {
+            while let Some(update) = announced.next().await {
+                if update.prefix.as_str() == path {
+                    let kind = format!("{:?}", update.kind);
+                    noting.lock().unwrap().push((Instant::now(), kind, update.route.cost.warm, update.route.hops.len()));
+                }
+            }
+        }));
+        (watching, heard)
+    }
+
+    fn kinds(heard: &Heard, from: Instant) -> Vec<String> {
+        heard.lock().unwrap().iter().filter(|(at, ..)| *at >= from).map(|(_, kind, cost, hops)| format!("{kind}@{cost}/{hops}")).collect()
+    }
+
+    /// Bytes a second a connection receives, measured over `over`.
+    async fn got(connection: &moq_tokio::Connection, over: Duration) -> u64 {
+        let monitor = connection.monitor();
+        rate(over, || monitor.stats().and_then(|stats| stats.bytes_received).unwrap_or(0)).await
+    }
+
+    /// Received and sent, in bytes a second, by each of `connections` over
+    /// the same `over`.
+    async fn traffic(connections: &[&moq_tokio::Connection], over: Duration) -> Vec<(u64, u64)> {
+        let measured = connections.iter().map(|connection| async move { tokio::join!(got(connection, over), sent(connection, over)) });
+        futures_util::future::join_all(measured).await
+    }
+
+    /// Waits for every connection to be up.
+    async fn connected(connections: &[&moq_tokio::Connection]) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !connections.iter().all(|connection| connection.connected()) {
+            assert!(Instant::now() < deadline, "a session never came up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// One publisher offering through both relays, at the carrier's and the
+    /// spare's prices, and a viewer listening on both: one broadcast, every
+    /// frame once, carried by the cheaper relay alone. Then the carrying
+    /// relay stops (`freeze`: frozen instead, then thawed) and comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_one_publisher_offering_on_both_is_one_broadcast_carried_once() {
+        on_two_real_relays_one_publisher(false).await;
+    }
+
+    /// The same with the carrying relay frozen rather than stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_one_publisher_offering_on_both_when_the_carrier_freezes() {
+        on_two_real_relays_one_publisher(true).await;
+    }
+
+    async fn on_two_real_relays_one_publisher(freeze: bool) {
+        let Some(((a, pa), (b, pb))) = two_relays().await else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        let m = node("m", &[(pa, Some(0)), (pb, Some(SPARE_COST))]);
+        let v = node("v", &[(pa, None), (pb, None)]);
+        let (_watching, heard) = announcements(&v.inbound, &camera_path("m"));
+        let (_reading, tally) = tally(&v.inbound, "m");
+        connected(&[&m.connections[0], &m.connections[1], &v.connections[0], &v.connections[1]]).await;
+        let versions: Vec<_> = v.connections.iter().chain(&m.connections).map(|connection| connection.version()).collect();
+        eprintln!("versions (v→A, v→B, m→A, m→B): {versions:?}");
+        tally.more(100, "the viewer never got m").await;
+        let steady = Instant::now();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let route = route_within(&v.inbound, &camera_path("m")).await;
+        let used = traffic(&[&v.connections[0], &v.connections[1], &m.connections[0], &m.connections[1]], Duration::from_secs(3)).await;
+        eprintln!("steady: announcements {:?}", kinds(&heard, Instant::now() - Duration::from_secs(60)));
+        eprintln!("steady: best route {route:?}");
+        eprintln!("steady: (received, sent) B/s v→A {:?} v→B {:?} m→A {:?} m→B {:?}", used[0], used[1], used[2], used[3]);
+        eprintln!(
+            "steady: {} frames, {} doubled, {} skipped, {} reads",
+            tally.count(),
+            tally.doubled(steady),
+            tally.skipped(steady),
+            tally.reads()
+        );
+        let active = heard.lock().unwrap().iter().filter(|(_, kind, ..)| kind.as_str() == "Announced").count();
+        assert_eq!(active, 1, "m was announced more than once with both relays up: {:?}", kinds(&heard, steady - Duration::from_secs(60)));
+        assert_eq!(tally.doubled(steady), 0, "a frame arrived twice");
+        assert!(used[0].0 > 50_000 && used[1].0 < 10_000, "the spare relay carried m: {used:?}");
+
+        let reads = tally.reads();
+        let cut = Instant::now();
+        let a = if freeze {
+            a.freeze();
+            Some(a)
+        } else {
+            a.stop();
+            None
+        };
+        tally.more(100, "the viewer lost m when A went").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let used = traffic(&[&v.connections[1], &m.connections[1]], Duration::from_secs(2)).await;
+        eprintln!(
+            "A {}: longest gap {:?}, {} doubled, {} skipped, {} more reads, announcements {:?}",
+            if freeze { "frozen" } else { "stopped" },
+            tally.longest_gap(cut),
+            tally.doubled(cut),
+            tally.skipped(cut),
+            tally.reads() - reads,
+            kinds(&heard, cut)
+        );
+        eprintln!("A gone: (received, sent) B/s v→B {:?} m→B {:?}", used[0], used[1]);
+
+        // A comes back. Frozen for longer than a session's idle timeout, a
+        // thawed relay's sessions are already gone; stopped, a new process.
+        let a = match a {
+            Some(a) => {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                a.thaw();
+                a
+            }
+            None => Process::start(pa).expect("A again"),
+        };
+        let back = Instant::now();
+        let reads = tally.reads();
+        let deadline = back + Duration::from_secs(40);
+        let mut returned = None;
+        while Instant::now() < deadline {
+            let used = traffic(&[&v.connections[0]], Duration::from_secs(1)).await;
+            if used[0].0 > 50_000 {
+                returned = Some(back.elapsed());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let used = traffic(&[&v.connections[0], &v.connections[1], &m.connections[0], &m.connections[1]], Duration::from_secs(2)).await;
+        eprintln!(
+            "A back: carrying again after {returned:?}; longest gap {:?}, {} doubled, {} skipped, {} more reads, announcements {:?}",
+            tally.longest_gap(back),
+            tally.doubled(back),
+            tally.skipped(back),
+            tally.reads() - reads,
+            kinds(&heard, back)
+        );
+        eprintln!("A back: (received, sent) B/s v→A {:?} v→B {:?} m→A {:?} m→B {:?}", used[0], used[1], used[2], used[3]);
+        drop((a, b));
+    }
+
+    /// The call's own join with the second relay given to it as a host would
+    /// be (`HOST_COST`, ranked after the relay, never judged quiet): a
+    /// member with a camera and a viewer, both on both, and the first relay
+    /// stopped or frozen, then back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_stops() {
+        on_two_real_relays_a_join(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_freezes() {
+        on_two_real_relays_a_join(true).await;
+    }
+
+    async fn on_two_real_relays_a_join(freeze: bool) {
+        use super::super::super::arrival::Sending;
+        let Some(((a, pa), (b, pb))) = two_relays().await else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        let targets = || vec![relay_at(at(pa)), host_at('b', at(pb))];
+        let local = Arc::new(PeerStats::default());
+        let outbound = moq_tokio::origin::spawn();
+        let mut camera = camera("m", &outbound);
+        let _m = joined_asking("m", targets(), patient_client(), local.clone(), outbound, camera.keyframe.clone());
+        camera.turn_on();
+        let v = member_with("v", targets(), patient_client());
+        let (_reading, _tiles, arrivals) = viewing_of("v", &v.inbound, Some("m"));
+        arrivals.more(60, "the viewer never saw m").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let cut = Instant::now();
+        let a = if freeze {
+            a.freeze();
+            Some(a)
+        } else {
+            a.stop();
+            None
+        };
+        arrivals.more(60, "the viewer lost m when A went").await;
+        eprintln!(
+            "A {}: longest gap {:?}, tiles taken down {}, m sending {:?}",
+            if freeze { "frozen" } else { "stopped" },
+            arrivals.longest_gap(cut),
+            arrivals.left(),
+            local.sending()
+        );
+        let a = match a {
+            Some(a) => {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                a.thaw();
+                a
+            }
+            None => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Process::start(pa).expect("A again")
+            }
+        };
+        let back = Instant::now();
+        let deadline = back + Duration::from_secs(40);
+        while local.sending() != Some(Sending::Relay) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let returned = (local.sending() == Some(Sending::Relay)).then(|| back.elapsed());
+        tokio::time::sleep(MOVE_OVERLAP + Duration::from_secs(3)).await;
+        arrivals.more(30, "the viewer lost m when A came back").await;
+        eprintln!(
+            "A back: m's media on A after {returned:?}; longest gap {:?}, tiles taken down {}",
+            arrivals.longest_gap(back),
+            arrivals.left()
+        );
+        assert_eq!(arrivals.left(), 0, "m's tile was taken down");
+        drop((a, b));
+    }
+
+    /// Three members who hold different relays: x both, y only B, z only A.
+    /// Who sees whom, and whether anything runs away; then a member offering
+    /// its whole origin on both, as a host does, and what bridging costs it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_members_on_one_each_meet_only_through_a_bridge() {
+        let Some(((a, pa), (b, pb))) = two_relays().await else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        let x = node("x", &[(pa, Some(0)), (pb, Some(SPARE_COST))]);
+        let y = node("y", &[(pb, Some(0))]);
+        let z = node("z", &[(pa, Some(0))]);
+        let members = [("x", &x), ("y", &y), ("z", &z)];
+        let mut tallies = Vec::new();
+        for (viewer, at) in members {
+            for (who, _) in members {
+                if who != viewer {
+                    let (reading, tally) = tally(&at.inbound, who);
+                    tallies.push((viewer, who, reading, tally));
+                }
+            }
+        }
+        let all: Vec<&moq_tokio::Connection> = members.iter().flat_map(|(_, node)| node.connections.iter()).collect();
+        connected(&all).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sees = |tallies: &[(&str, &str, Abort, Tally)]| {
+            tallies.iter().map(|(viewer, who, _, tally)| format!("{viewer}←{who}:{}", tally.count())).collect::<Vec<_>>()
+        };
+        eprintln!("split: frames seen {:?}", sees(&tallies));
+        let seen = |tallies: &[(&str, &str, Abort, Tally)], viewer: &str, who: &str| {
+            tallies.iter().find(|(v, w, ..)| *v == viewer && *w == who).is_some_and(|(.., tally)| tally.count() > 0)
+        };
+        assert!(seen(&tallies, "x", "y") && seen(&tallies, "x", "z") && seen(&tallies, "y", "x") && seen(&tallies, "z", "x"));
+        assert!(!seen(&tallies, "y", "z") && !seen(&tallies, "z", "y"), "y and z met with nobody bridging them");
+        let used = traffic(&all, Duration::from_secs(20)).await;
+        eprintln!("split over 20 s: (received, sent) B/s x→A, x→B, y→B, z→A {used:?}");
+
+        let h = bridge(&[pa, pb]);
+        connected(&h.connections.iter().collect::<Vec<_>>()).await;
+        let bridged = Instant::now();
+        let deadline = bridged + Duration::from_secs(15);
+        while !(seen(&tallies, "y", "z") && seen(&tallies, "z", "y")) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!("bridged: y and z meet after {:?}", bridged.elapsed());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let counts: Vec<usize> = tallies.iter().map(|(.., tally)| tally.count()).collect();
+        let mut watched: Vec<&moq_tokio::Connection> = all.clone();
+        watched.extend(h.connections.iter());
+        let used = traffic(&watched, Duration::from_secs(20)).await;
+        let frames: Vec<String> = tallies
+            .iter()
+            .zip(&counts)
+            .map(|((viewer, who, _, tally), from)| format!("{viewer}←{who}:{}/s", (tally.count() - from) / 20))
+            .collect();
+        eprintln!("bridged over 20 s: frames {frames:?}");
+        eprintln!("bridged over 20 s: (received, sent) B/s x→A, x→B, y→B, z→A, h→A, h→B {used:?}");
+        let doubled: Vec<usize> = tallies.iter().map(|(.., tally)| tally.doubled(bridged)).collect();
+        eprintln!("bridged: doubled frames per pair {doubled:?}");
+        assert!(seen(&tallies, "y", "z") && seen(&tallies, "z", "y"), "the bridge did not join y and z");
+        drop((a, b));
     }
 }

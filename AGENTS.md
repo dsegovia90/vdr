@@ -659,7 +659,7 @@ focus.
 | `tools/server.rs` | the tool socket: `Tools` (the switch, served while transcription runs, the lock file and a stale socket, the peer check), the hub every line and post is offered to, each connection's hello, request and answer, the tab's `View` |
 | `tools/cli.rs` | `vdr --follow` and `vdr --post`: their strict command line and durations (pure), the blocking client, exit codes |
 | `transcript.rs` | the transcript panel's entries, lines and programs' posts (by when said or arrived, capped), the marked range, the copy text, whether the pane is at its bottom, each speaker's name colour (one of eight, in the order peers first speak, per join; ours stays blue) (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
-| `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, `rooms.json` (owner-only, holds room tokens: never display or log a stored link) |
+| `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, its hosts and backup relays (`backups`, `dropped_backups`) and the invite that carries them, `rooms.json` (owner-only, holds room tokens and every backup's: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
 | `transcribe/models.rs` | the speech models on offer: the pinned table (URL by revision, size, SHA-256, licence, attribution line), `BASE` (the one place naming the host), file names, resume-or-restart and the server's range answer, progress throttling, the hidden `--model-list`/`--model-fetch` command line (pure) |
@@ -680,6 +680,7 @@ focus.
 | `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports and every health verdict included) |
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure) |
+| `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links, not yet dialled: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link, the order of ways in (`Way`), newest heard wins, expiry, removed ones staying removed, caps (pure) |
 | `net/audio.rs` | the audio half: Opus out, each peer's voice in, echo cancelled |
 | `net/share.rs` | screen sharing: capture and its own broadcast |
 | `net/loopback.rs` | the in-process H.264 round trip |
@@ -692,5 +693,5 @@ Frames never touch the DOM:
 
 `cargo test` runs the unit tests; the pure modules (`hotkeys.rs`, `name.rs`, `subrooms.rs`, `recent.rs`, `rates.rs`, `net/quality.rs`, `net/health.rs`,
 `camera/paint/fit.rs`, `audio/boost.rs`, `audio/catchup.rs`, `audio/voice.rs`, `audio/segment.rs`, `components/layout.rs`,
-`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `tools/wire.rs`, `tools/backlog.rs`, `tools/cli.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcribe/doubt.rs`, `transcript.rs`) are where
+`update/release.rs`, `update/verify.rs`, `net/door.rs`, `net/backup.rs`, `net/moves.rs`, `net/arrival.rs`, `net/web.rs`, `net/grace.rs`, `web_layout.rs`, `who.rs`, `tools/wire.rs`, `tools/backlog.rs`, `tools/cli.rs`, `transcribe/cli.rs`, `transcribe/models.rs`, `transcribe/queue.rs`, `transcribe/doubt.rs`, `transcript.rs`) are where
 logic that can be tested without a window belongs.
