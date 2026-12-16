@@ -266,7 +266,7 @@ pub fn text(people: &[Person]) -> String {
 }
 
 /// The `--json` output: one object, one line. Its shape is documented in
-/// the README and scripted against, so a field is added, never renamed.
+/// `docs/who.md` and scripted against, so a field is added, never renamed.
 pub fn json(people: &[Person]) -> String {
     #[derive(serde::Serialize)]
     struct Roster<'a> {

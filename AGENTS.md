@@ -6,7 +6,7 @@ and the network path via the `moq` stack (`moq-net`/`moq-mux`/`moq-video`/
 `moq-audio`/`moq-tokio`) over iroh + MoQ. **No webview, no JavaScript engine.**
 
 This file is the things that cost time when you do not know them. The user
-guide is `README.md`; the renderer's quirks are in `app/README.md` under
+guide is `README.md`, with its reference pages in `docs/`; the renderer's quirks are in `app/README.md` under
 "Notes for future work". Read those bullets before touching layout or the
 paint path.
 
@@ -157,8 +157,7 @@ focus.
   Our `transcribing` in presence, and the mark on our tile, mean "running
   now", so a pause turns both off and a resume back on; nothing new is said
   for a pause. Turning the switch off clears it.
-- **The tool socket** (`tools/`; README, "The transcript, for another
-  program") is tested against a `--profile` instance, never an
+- **The tool socket** (`tools/`; `docs/tool-socket.md`) is tested against a `--profile` instance, never an
   `--ephemeral` one, whose data folder is named by its process id and so
   unreachable from `vdr --follow`/`--post`. `--tools` (testing only) turns
   it on for the run, as `--transcribe` does transcription, until the
