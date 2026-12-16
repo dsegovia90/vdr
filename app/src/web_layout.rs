@@ -56,6 +56,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use crate::net::arrival::Sending;
+use crate::net::health;
 use std::collections::BTreeMap;
 
 use crate::net::web::{self, Hop, Kind, Person, Relay, State, Web};
@@ -829,9 +830,86 @@ pub fn moving(web: &Web, shown: &Shown, selected: Option<usize>, on: bool) -> Ve
 /// hosts' media straight from them while sending elsewhere), a sender whose
 /// receivers see its media arrive through a host while it says the relay,
 /// a relay nobody names, and someone who receives one person not at all.
+///
+/// Its health has every verdict there is: the meeting place good, and the
+/// first three hosts held, sluggish and unknown, in turns that move with the
+/// media; any further host good. Like the media it changes only every few
+/// seconds, so a phase is one picture.
 pub fn fake(participants: usize, relays: usize, tick: u64) -> Web {
     let (people, servers, venue, reported) = fake_room(participants, relays, tick);
-    web::build_reported(&people, &servers, venue.as_deref(), &reported)
+    let web = web::build_reported(&people, &servers, venue.as_deref(), &reported);
+    match venue {
+        Some(venue) => {
+            let hosts: Vec<&str> = people.iter().filter(|person| person.can_host && !person.me).map(|person| person.id.as_str()).collect();
+            web::with_health(web, &venue, &fake_health(&hosts, tick))
+        }
+        None => web,
+    }
+}
+
+/// The made-up verdicts of [`fake`]: on the meeting place, then on `hosts`.
+fn fake_health(hosts: &[&str], tick: u64) -> Vec<health::Shown> {
+    use health::{Health, Node, Session, Shown, Why};
+    let phase = (tick / 4) as usize;
+    let session = |rtt_ms: u32, loss_pct: Option<u32>, carrier: bool| Session {
+        rtt_ms: Some(rtt_ms),
+        loss_pct,
+        idle: !carrier,
+        carrier,
+    };
+    let mut out = vec![Shown {
+        node: Node::Relay,
+        shown: Health::Good,
+        raw: Health::Good,
+        why: Why::OwnRtt,
+        session: Some(session(40, Some(0), true)),
+        views: 0,
+        bad: 0,
+    }];
+    for (k, host) in hosts.iter().enumerate() {
+        let node = Node::Host(host.to_string());
+        let turn = if k < 3 { (k + phase) % 3 } else { 3 };
+        out.push(match turn {
+            0 => Shown {
+                node,
+                shown: Health::Held,
+                // Every other phase it has just got better, and waits.
+                raw: if phase.is_multiple_of(2) { Health::Held } else { Health::Good },
+                why: Why::OwnRtt,
+                session: Some(session(280, None, false)),
+                views: 0,
+                bad: 0,
+            },
+            1 => Shown {
+                node,
+                shown: Health::Sluggish,
+                raw: Health::Sluggish,
+                why: Why::Reports,
+                session: None,
+                views: 12,
+                bad: 9,
+            },
+            2 => Shown {
+                node,
+                shown: Health::Unknown,
+                raw: Health::Unknown,
+                why: Why::None,
+                session: None,
+                views: 0,
+                bad: 0,
+            },
+            _ => Shown {
+                node,
+                shown: Health::Good,
+                raw: Health::Good,
+                why: Why::Reports,
+                session: Some(session(60, None, false)),
+                views: 6,
+                bad: 0,
+            },
+        });
+    }
+    out
 }
 
 /// A hop nobody claims: the relay the fake's fourth person goes through.
@@ -1315,12 +1393,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_fake_room_has_every_verdict_and_keeps_it_for_a_phase() {
+        use crate::net::health::Health;
+        let verdicts = |web: &Web| -> Vec<(String, Health)> {
+            web.nodes.iter().filter_map(|node| Some((node.id.clone(), node.health.as_ref()?.shown))).collect()
+        };
+        for tick in [0, 4, 8] {
+            let web = fake(12, 2, tick);
+            let all = verdicts(&web);
+            for health in [Health::Good, Health::Held, Health::Sluggish, Health::Unknown] {
+                assert!(all.iter().any(|(_, shown)| *shown == health), "{health:?} at {tick}: {all:?}");
+            }
+            // The meeting place and hosts only, never us.
+            assert!(web.nodes.iter().filter(|node| node.health.is_some()).all(|node| !node.me && (node.id == "relay-00" || node.can_host)));
+            assert_eq!(verdicts(&fake(12, 2, tick + 3)), all);
+        }
+        assert_ne!(verdicts(&fake(12, 2, 0)), verdicts(&fake(12, 2, 4)));
+        // Meeting at us: nothing on us.
+        assert!(fake(5, 0, 0).nodes.iter().all(|node| node.health.is_none() || !node.me));
+    }
+
     fn web_with(edges: Vec<Edge>, nodes: Vec<Node>) -> Web {
         Web { nodes, edges, flows: Vec::new() }
     }
 
     fn node(id: &str, me: bool) -> Node {
-        Node { kind: Kind::Participant, id: id.to_string(), name: None, can_host: false, me, says: None }
+        Node { kind: Kind::Participant, id: id.to_string(), name: None, can_host: false, me, says: None, health: None }
     }
 
     #[test]

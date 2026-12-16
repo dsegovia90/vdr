@@ -481,6 +481,20 @@ focus.
   mounted only then. Blitz-shell then redraws once per display refresh
   (`AutoVsync`), repainting the whole window each time. Over
   `web_layout::MOVING_MAX` carrying lines only the focus's paths move.
+- **The map shows how healthy the meeting place and each host look from
+  here** (`net/health.rs`'s verdicts): a badge at the node's top right on a
+  disc of the square's background, its colour the tiles' signal bars'
+  (`colour::GOOD`, `HELD`, `POOR`, `UNKNOWN`, the bars' classes converted
+  to sRGB, since the widget cannot take `oklch()`) and its shape a second
+  cue (disc, half disc, triangle, hollow ring). Selecting the node says the
+  verdict, why and the figures behind it. Nobody else gets a badge: never
+  us, never someone who does not host. **It costs nothing while the map is
+  closed**: the call writes `PeerStats::set_health` on its stats tick only
+  while `map_open` is set, and empties it once as the map closes. The
+  figures are rounded in `health::shown` (round trip to 10 ms, loss to a
+  whole percent) so the poller's compare sees no jitter, and the drawing
+  holds the verdict alone, so a figure that moves re-renders the words but
+  never rebuilds the scene.
 - **A post is the program's words, never ours, and never the room's.**
   It travels as `Event::Post` through the transcriber's listeners
   (`Transcriber::post`), so the panel, the transcript file and the socket's
@@ -630,7 +644,7 @@ focus.
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
-| `net/health.rs` | each node's health (the relay, each host), measured only: our sessions' round trip, loss on the way up and traffic over a few seconds, receivers' views credited to the node a sender goes through, a verdict (good, held, sluggish, unknown) that one person's network cannot make, and its log and `--stats` forms; nothing in presence, on screen or in routing (pure) |
+| `net/health.rs` | each node's health (the relay, each host), measured only: our sessions' round trip, loss on the way up and traffic over a few seconds, receivers' views credited to the node a sender goes through, a verdict (good, held, sluggish, unknown) that one person's network cannot make, its log and `--stats` forms, and `Shown`, the verdict rounded for the Topology tab's map, which gets it only while open; nothing in presence or in routing (pure) |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
 | `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines, posts and status, counts; `post` hands a program's post to the listeners and nothing else), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line unless the model doubted it (counted, `doubt.rs`); `--transcribe` |
 | `transcribe/doubt.rs` | which short lines are the model's invention: a word or two from under two seconds of audio whose least sure token is under a floor; only for a model that gives a confidence, which Parakeet does and Moonshine does not (0.62 unless the dial in that model's row of the Experimental tab says otherwise; `Model::confident` says which models have one, saved in hundredths as `transcribe_floor`; 0 drops nothing); the measurements behind it; the dial's steps (pure) |
@@ -662,8 +676,8 @@ focus.
 | `net/sessions.rs` | every join: the relay and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
 | `net/arrival.rs` | through whom each person's video arrives, read off its route's hop chain, and where ours goes, for the log and the host borders on tiles (`read` and `through` are pure) |
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
-| `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry, with each link's streams counted per direction and where a sender's word and its receivers part |
-| `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports included) |
+| `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry, with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
+| `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports and every health verdict included) |
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure) |
 | `net/audio.rs` | the audio half: Opus out, each peer's voice in, echo cancelled |
@@ -671,7 +685,7 @@ focus.
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |
 | `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included, compact view's switch), `layout.rs` (rows, share mode and compact view), `measure.rs` (the tile area's size, for compact view), `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
-| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it |
+| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it, a health badge on the meeting place and each host, and the readout of the selected node |
 
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.

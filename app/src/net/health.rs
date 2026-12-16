@@ -1,7 +1,8 @@
 //! How healthy each node of a call is (the relay, each host), as a measure
-//! only: nothing here prices a route, moves the call, says anything in
-//! presence or reaches the screen. It is logged and written to `--stats`, so
-//! real calls can show how often a node is slow before anything acts on it.
+//! only: nothing here prices a route, moves the call or says anything in
+//! presence. It is logged and written to `--stats`, so real calls can show
+//! how often a node is slow before anything acts on it, and shown on the
+//! Topology tab's map ([`Shown`]) while that is open, and only then.
 //!
 //! **Two kinds of evidence.** Our own session to each node (its round trip,
 //! its loss, what it carried), sampled once a second from the statistics the
@@ -633,6 +634,83 @@ pub(crate) fn summary(entries: &[Entry]) -> String {
     format!("link health: {}", parts.join("; "))
 }
 
+/// A node's verdict as the Topology tab's map shows it: the entry with its
+/// figures rounded to what is written, so that two ticks which read the same
+/// compare equal and the map's poller, which sends only a change, stays
+/// quiet. Round trips jitter by a few milliseconds every second; unrounded,
+/// every tick would wake the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) node: Node,
+    /// After hysteresis: what the map draws.
+    pub(crate) shown: Health,
+    /// Before it, so the readout can say when better is on its way.
+    pub(crate) raw: Health,
+    pub(crate) why: Why,
+    /// Our own session to it; `None` when we hold none.
+    pub(crate) session: Option<Session>,
+    /// Views through it, and how many of them count against it (poor for
+    /// sluggish, held or worse for held). Zero unless the verdict rests on
+    /// views, so a count that changes behind another reason changes nothing.
+    pub(crate) views: usize,
+    pub(crate) bad: usize,
+}
+
+/// Our own session to a node, rounded for the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Session {
+    /// To the nearest 10 ms.
+    pub(crate) rtt_ms: Option<u32>,
+    /// On the way up, in whole percent, rounded down so that 0 is "under
+    /// 1%"; `None` while we send too little on it for loss to mean anything.
+    pub(crate) loss_pct: Option<u32>,
+    pub(crate) idle: bool,
+    pub(crate) carrier: bool,
+}
+
+impl Health {
+    /// Better first; unknown is not on the scale, as for the judge.
+    fn rank(self) -> Option<u8> {
+        match self {
+            Health::Good => Some(0),
+            Health::Held => Some(1),
+            Health::Sluggish => Some(2),
+            Health::Unknown => None,
+        }
+    }
+}
+
+impl Shown {
+    /// Whether the raw verdict is better than the one shown: the judge is
+    /// waiting out [`HOLD`] before it takes it.
+    pub(crate) fn better_pending(&self) -> bool {
+        matches!((self.raw.rank(), self.shown.rank()), (Some(raw), Some(shown)) if raw < shown)
+    }
+}
+
+/// An entry as the map shows it.
+pub(crate) fn shown(entry: &Entry) -> Shown {
+    let (views, bad) = match (entry.raw.why, entry.raw.health) {
+        (Why::Reports, Health::Sluggish) => (entry.tally.views, entry.tally.poor),
+        (Why::Reports | Why::HereOnly, _) => (entry.tally.views, entry.tally.poor + entry.tally.held),
+        _ => (0, 0),
+    };
+    Shown {
+        node: entry.node.clone(),
+        shown: entry.shown,
+        raw: entry.raw.health,
+        why: entry.raw.why,
+        session: entry.own.as_ref().map(|own| Session {
+            rtt_ms: own.rtt_ms.map(|ms| ms.saturating_add(5) / 10 * 10),
+            loss_pct: own.loss.map(|tenths| tenths / 10),
+            idle: own.idle,
+            carrier: own.carrier,
+        }),
+        views,
+        bad,
+    }
+}
+
 /// One node's entry in a `--stats` line. Hosts by full id, as `peer` is.
 pub(crate) fn stats(entry: &Entry) -> serde_json::Value {
     let own = entry.own.as_ref();
@@ -902,6 +980,49 @@ mod tests {
         let views = vec![view('a', 'b', &me, Quality::Poor)];
         let (entries, _) = Nodes::default().tick(Instant::now(), &me, &[], &views);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn what_the_map_shows_is_rounded_before_it_is_compared() {
+        let me = id('m');
+        let entry = |rtt: u32, loss: Option<u32>| {
+            let mut relay = own(Node::Relay, rtt);
+            relay.loss = loss;
+            relay.carrier = true;
+            Nodes::default().tick(Instant::now(), &me, &[relay], &[]).0.remove(0)
+        };
+        assert_eq!(shown(&entry(41, Some(3))), shown(&entry(44, Some(9))), "both about 40 ms, both under 1%");
+        assert_ne!(shown(&entry(41, None)), shown(&entry(56, None)));
+        let at = shown(&entry(56, Some(17)));
+        assert_eq!(at.session, Some(Session { rtt_ms: Some(60), loss_pct: Some(1), idle: false, carrier: true }));
+        assert_eq!((at.shown, at.raw, at.why, at.views, at.bad), (Health::Good, Health::Good, Why::OwnRtt, 0, 0));
+        assert!(!at.better_pending());
+    }
+
+    #[test]
+    fn the_views_behind_a_verdict_are_counted_only_when_it_rests_on_them() {
+        let poor = Nodes::default().tick(Instant::now(), &id('m'), &[], &room(&['a', 'b', 'c'], |_, _| Quality::Poor)).0;
+        let at = shown(&poor[0]);
+        assert_eq!((at.shown, at.why, at.views, at.bad, at.session), (Health::Sluggish, Why::Reports, 6, 6, None));
+        let held = room(&['a', 'b', 'c'], |s, _| if s == 'a' { Quality::Poor } else { Quality::Held });
+        let at = shown(&Nodes::default().tick(Instant::now(), &id('m'), &[], &held).0[0]);
+        assert_eq!((at.shown, at.views, at.bad), (Health::Held, 6, 6));
+        // Our own round trip decides: the views are not the reason.
+        let fine = room(&['a', 'b', 'c'], |_, _| Quality::Good);
+        let at = shown(&Nodes::default().tick(Instant::now(), &id('m'), &[own(Node::Relay, 300)], &fine).0[0]);
+        assert_eq!((at.shown, at.why, at.views), (Health::Held, Why::OwnRtt, 0));
+    }
+
+    #[test]
+    fn better_is_pending_while_the_hold_runs() {
+        let start = Instant::now();
+        let mut nodes = Nodes::default();
+        let me = id('m');
+        nodes.tick(start, &me, &[own(Node::Relay, 600), own(host('h'), 40)], &[]);
+        let (entries, _) = nodes.tick(start + Duration::from_secs(1), &me, &[own(Node::Relay, 40), own(host('h'), 40)], &[]);
+        let at = shown(&entries[0]);
+        assert_eq!((at.shown, at.raw), (Health::Sluggish, Health::Good));
+        assert!(at.better_pending());
     }
 
     #[test]
