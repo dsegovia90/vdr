@@ -181,8 +181,14 @@ focus.
   listens on 4443, self-signed, anonymous. Join with
   `--relay http://localhost:4443/<room>` (`http` fetches and pins the
   self-signed certificate; the path is the room), or `just local <room>`.
-  README, "Running your own relay", covers certificates, tokens and iroh.
-- **A refused token takes about 30 seconds to fail.** That is not a hang.
+  That relay is whatever version the checkout is at, with the checkout's own
+  `demo/relay/localhost.toml`, not the release the app is tested against
+  (moq-relay 0.17.19 with `moq auth serve` from moq-cli 0.14.19). README,
+  "Running your own relay", covers that pairing, certificates, tokens and
+  iroh.
+- **A refused token fails at once on moq-relay 0.17** (tens of
+  milliseconds over `http(s)`; over iroh the app redials for a few seconds).
+  On 0.14 it takes about 30 seconds, which is not a hang.
 - **Measure on `--release`, always.** A debug build encodes 1080p at about
   6 fps against 30 in release, so any comparison of size, bitrate or frame rate
   made in debug measures the encoder. Debug is still the better build for
@@ -262,6 +268,8 @@ focus.
   (the software fallback) everywhere. The video encoder is not `Send`: it is
   built and flushed on the encode thread. moq-tokio refuses an iroh key file
   others can read, so `settings::identity_path` makes it 0600 first.
+  The relay the app is tested against is moq-relay 0.17.19, with which it
+  negotiates moq-lite-06; 0.22 and later have no iroh transport.
 - **`wgpu` is 30**, fixed by the blitz tag. Our textures are handed to the
   renderer, so the versions must match. Run `cargo tree -i wgpu` before
   touching any renderer dependency. (`Cargo.lock` also has a wgpu 29; it is
@@ -363,8 +371,8 @@ focus.
   (`follow::STALLED`). A read can be left on a copy that went quiet without
   ending and without a bounce: seen on a second host's reads of guests after
   stock moq-relay 0.14 came back and the guests moved their media back to it
-  (frozen for good before; on master too). Why that read strands is not
-  established; `sessions.rs` has the test, ignored unless
+  (frozen for good before; on master too). That was seen on 0.14 and has not
+  been tried on 0.17. Why that read strands is not established; `sessions.rs` has the test, ignored unless
   `VDR_TEST_RELAY_BIN` names a moq-relay binary.
 - **A person's volume above 100% is applied to the samples in our code**
   (`audio/boost.rs`, behind a limiter), not through the sink: moq-audio's

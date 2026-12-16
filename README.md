@@ -296,60 +296,103 @@ vdr --post 'Checked: the build is green.' --as kepler
 ## Running your own relay
 
 Rooms use the stock `moq-relay` from <https://github.com/moq-dev/moq>. Install
-the release this app is tested against; newer relays (and moq `main` since
-2026-11) have dropped the iroh transport, so a newer one serves `https://`
-rooms only:
+the releases this app is tested against:
 
 ```sh
-cargo install moq-relay --version 0.14.15 --locked
-cargo install moq-token-cli --version 0.5.46 --locked
-moq-relay relay.toml
+cargo install moq-relay --version 0.17.19 --locked
+cargo install moq-cli --version 0.14.19 --locked        # `moq auth serve`, for tokens
+cargo install moq-token-cli --version 0.5.46 --locked   # `moq-token`, to make them
 ```
+
+moq-relay 0.22 and later have no iroh transport and serve `https://` rooms
+only, so 0.17.19 with these two tools is the pairing the app is tested
+against. With it the app speaks moq-lite-06, which carries the route prices
+*Keep a spare route* relies on. moq-relay 0.14 read a different config file
+(`[server]` where 0.17 has `[listen]`, and tokens checked by the relay
+itself), and each version refuses the other's.
 
 A minimal `relay.toml`:
 
 ```toml
-[server]
-bind = "[::]:4443"              # UDP: QUIC only
-
-[server.tls]
-cert = "/path/to/fullchain.pem"   # a certificate for the relay's hostname
-key = "/path/to/privkey.pem"
+[listen]
+bind = "[::]:4443"                  # UDP: QUIC only
+tls.cert = "/path/to/fullchain.pem" # a certificate for the relay's hostname
+tls.key = "/path/to/privkey.pem"
 
 [auth]
-public = ""                     # anyone may join any room; see below for tokens
+public = "**"                       # anyone may join any room; see below for tokens
 
 [iroh]
 enabled = true                  # also accept iroh:// rooms
-secret = "iroh-secret.key"      # created on first run (pre-create it as 64 hex
-                                # chars if the config dir is read-only); keeps
-                                # the relay's endpoint id stable
+secret = "iroh-secret.key"      # created on first run; keeps the relay's
+                                # endpoint id stable. To pre-create it, write
+                                # 64 hex chars with no newline at the end
+                                # (printf, not echo), readable only by you
 bind_v4 = "0.0.0.0:4444"        # optional: a fixed UDP port you can forward, so
                                 # peers reach the relay directly without hole punching
 ```
 
-The relay logs its iroh key at startup (`iroh listening endpoint_id=…`); that is
-the `<relay-endpoint-id>` in an `iroh://` room URL. For a quick local relay
-with a self-signed certificate, `just relay` builds a moq checkout and runs its
-`demo/relay/localhost.toml`; join it with `http://localhost:4443/<room>`.
+```sh
+moq-relay relay.toml
+```
 
-**Tokens.** To keep a relay private, give it a signing key and drop the
-`public` line, so a connection without a valid token is refused. The token tool
-is `moq-token` (installed above):
+`public` takes room patterns, and `**` is every room. An empty `public = ""`,
+which 0.14 read as "everything", stops 0.17 at startup, and so does a
+relay with no `[auth]` at all.
+
+The relay logs its iroh key at startup (`iroh listening endpoint_id=…`); that is
+the `<relay-endpoint-id>` in an `iroh://` room URL.
+
+For a quick local relay with a self-signed certificate, swap the two `tls`
+lines for `tls.generate = ["localhost"]` and add the web listener the app
+fetches the certificate's fingerprint from; join it with
+`http://localhost:4443/<room>`:
+
+```toml
+[web.http]
+listen = "[::]:4443"                # TCP, beside QUIC's UDP on the same port
+```
+
+`just relay` is another quick local relay, but it builds whatever moq
+checkout you have and runs its own `demo/relay/localhost.toml`, which need not
+be the version above.
+
+**Tokens.** To keep a relay private, replace `public` with the address of an
+auth service, which checks each connection's token for the relay. The
+service is `moq auth serve`, and the token tool is `moq-token` (both
+installed above):
 
 ```sh
 moq-token generate --out root.jwk                 # once; keep it secret
-moq-token sign --key root.jwk --root <room> --publish "" --subscribe "" \
-  --expires $(( $(date +%s) + 7 * 86400 ))        # a week in <room>
+moq auth serve --listen 127.0.0.1:4440 --key root.jwk
 ```
 
 ```toml
 [auth]
-key = "root.jwk"
+url = "http://127.0.0.1:4440"
+```
+
+The auth service has no authentication of its own, so keep it on loopback:
+it refuses another address unless given `--listen-public`, and the relay
+takes an `http://` auth address only on a loopback host. Two terminals, one
+for each of `moq auth serve` and `moq-relay relay.toml`, are enough to try it
+out; a real deployment runs both as services.
+
+Make a token for a room:
+
+```sh
+moq-token sign --key root.jwk --root <room> --publish "" --subscribe "" \
+  --expires $(( $(date +%s) + 7 * 86400 ))        # a week in <room>
 ```
 
 Join with `https://relay.example.com:4443/<room>?jwt=<token>`. Anyone holding
-that URL can join the room until the token expires.
+that URL can join the room until the token expires. A connection without a
+valid token is refused at once over `https://` (on 0.14 it took about 30
+seconds); over `iroh://` the app tries again for a few seconds first.
+
+Make tokens with `moq-token`, not `moq auth sign`: given the same
+`--publish "" --subscribe ""`, its token joins but can neither send nor see
+anyone.
 
 ## Platforms
 
