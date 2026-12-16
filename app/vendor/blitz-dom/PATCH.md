@@ -28,6 +28,33 @@ All three now skip an id the tree no longer has. A node that is gone cannot be h
 and the next layout refreshes the caches. vid's own workaround for the menu
 (kept mounted, hidden) stays; it is harmless.
 
+## A form control added and dropped in one batch panicked
+
+`DocumentMutator` notes the `<title>`, `<style>` and form controls
+(`button`, `input`, `select`, …) added while it applies a batch, and when it
+is dropped `flush` updates them: the window title, the stylesheet, the form
+owner. It indexed the tree with each noted id, and one batch can drop a node
+it added. dioxus-native applies a whole `render_immediate` through one
+mutator, and Dioxus polls tasks between the components it re-renders there
+(read in dioxus-core 0.7.10's `render_immediate` and `pop_work`), so a task
+that sets a signal twice re-renders the same component twice in one batch.
+`form.rs:38` (`reset_form_owner`) then panicked with "invalid SlotMap key
+used".
+
+Seen joining a room whose relay accepted the session and severed it at
+once, on a redial loop (stock moq-relay 0.14 refusing a token): the status
+went from in the room to reconnecting a millisecond or two apart, the
+control bar mounted the buttons it shows only in a room and dropped them in
+the same batch. With no user input at all, joining with no token: six runs
+of six panicked before the fix (backtrace: `flush` on the dropped mutator
+of dioxus-native's `poll`), none of six (12 s each) or two (45 s, through
+"call failed") after it. Which button and which pair of statuses is
+inferred from the bar's code and the log's timings, not traced.
+
+`flush` now skips an id the tree no longer has, for all three lists, as its
+autofocus step already did. A dropped node has nothing to update. Not
+checked against upstream `main`.
+
 ## A scrolled container took clicks meant for what is above it
 
 `Node::hit_inner` adds the scroll offset to the point and then tests it

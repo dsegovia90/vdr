@@ -881,18 +881,31 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.has_canvas = self.doc.compute_has_canvas();
         }
 
-        if let Some(id) = self.title_node {
-            let title = self.doc.nodes[id].text_content();
+        // vid patch: the ids below were recorded as nodes were added during
+        // this batch, and one batch can also drop them again: Dioxus polls
+        // tasks between the components it re-renders, so a button mounted by
+        // one render and unmounted by a later one in the same batch left its
+        // id here, and indexing the tree with it panicked. A node that is gone
+        // has no title, stylesheet or form owner to update, so skip it, as the
+        // autofocus step below already does.
+        if let Some(id) = self.title_node
+            && let Some(node) = self.doc.get_node(id)
+        {
+            let title = node.text_content();
             self.doc.shell_provider.set_window_title(title);
         }
 
         // Add/Update inline stylesheets (<style> elements)
         for id in self.style_nodes.drain() {
-            self.doc.process_style_element(id);
+            if self.doc.get_node(id).is_some() {
+                self.doc.process_style_element(id);
+            }
         }
 
         for id in self.form_nodes.drain() {
-            self.doc.reset_form_owner(id);
+            if self.doc.get_node(id).is_some() {
+                self.doc.reset_form_owner(id);
+            }
         }
 
         #[cfg(feature = "autofocus")]
@@ -1553,6 +1566,37 @@ mod test {
             mutator.remove_node(first_id);
         }
         assert_eq!(document.get_element_by_id("dup"), Some(second_id));
+    }
+
+    // vid patch: a batch that adds a node and drops it again must end
+    // without touching it (a call status flipping twice in one render did
+    // this to a button and panicked in `reset_form_owner`).
+    #[test]
+    fn mutator_flush_skips_nodes_dropped_in_the_same_batch() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let root_id = document.root_node().id;
+
+        let (form_id, kept_id) = {
+            let mut mutator = document.mutate();
+            let form_id = mutator.create_element(qual_name!("form"), vec![]);
+            mutator.append_children(root_id, &[form_id]);
+
+            for tag in [qual_name!("button"), qual_name!("style"), qual_name!("title")] {
+                let id = mutator.create_element(tag, vec![]);
+                mutator.append_children(form_id, &[id]);
+                mutator.remove_and_drop_node(id);
+                assert!(mutator.doc.get_node(id).is_none());
+            }
+
+            let kept_id = mutator.create_element(qual_name!("button"), vec![]);
+            mutator.append_children(form_id, &[kept_id]);
+            (form_id, kept_id)
+            // Dropping the mutator flushes, which panicked here before.
+        };
+
+        // The control that stayed still gets its form owner.
+        assert_eq!(document.controls_to_form.get(&kept_id), Some(&form_id));
+        assert_eq!(document.controls_to_form.len(), 1);
     }
 
     #[derive(Default)]

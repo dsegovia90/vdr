@@ -244,7 +244,9 @@ focus.
     open, so a second share silently got the first one's screen;
     `capture::forget_screen_grant` lets `net/share.rs` ask afresh when a
     person asks, and only then.
-  - `blitz-dom`: hit-testing a node that was just removed panicked. It also keeps
+  - `blitz-dom`: hit-testing a node that was just removed panicked. So did a
+    button mounted and unmounted within one batch of DOM changes (a call
+    status flipping twice in a millisecond), when the batch ended. It also keeps
     scrollbar thumbs visible wherever content overflows (blitz fades them out
     until a scroll); the `scrollbars` feature on `dioxus-native` turns them on.
     (A `scrollbar-color` with two colours painting the track is upstream's
