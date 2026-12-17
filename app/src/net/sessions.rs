@@ -33,6 +33,14 @@
 //! the main relay only: with it down, nothing carries between it and the
 //! rest, as with a host nobody else reaches.
 //!
+//! **Backups come and go during a call too** ([`Backups`],
+//! [`reconcile_backups`]): the interface hands the join the whole set it
+//! should hold whenever it changes (a backup added or removed on the
+//! Topology tab), and the join dials the new ones and lets go of the rest,
+//! by the same make-before-break as a host it no longer wants. The
+//! interface alone decides what is in the set, so whatever later adds to it
+//! (the room's presence) goes through it and never comes here directly.
+//!
 //! **Moving is make-before-break**: the new offer is made before the old one
 //! is withdrawn, so a viewer has a route to ask through again the moment the
 //! path is bounced. A withdrawal with
@@ -274,15 +282,7 @@ impl Target {
 /// **A backup is dialled with its own link and nothing else**: its token goes
 /// to it alone, as the main relay's goes to the main relay.
 pub(super) fn targets(relay: &url::Url, backups: &[url::Url], hosts: &[door::Known], me: &str, hosting: bool) -> Vec<Target> {
-    let main = backup::identity(relay);
-    let mut relays: Vec<Target> = backups
-        .iter()
-        .filter(|url| backup::identity(url) != main)
-        .map(|url| Target::backup(url.clone()))
-        .collect();
-    relays.sort_by(|a, b| a.way.cmp(&b.way));
-    relays.dedup_by(|a, b| a.way == b.way);
-    relays.truncate(backup::BACKUPS_KEPT);
+    let relays = backup_targets(relay, backups);
     let mut ids: Vec<&door::Known> = hosts
         .iter()
         .filter(|host| dials(&host.id, relay, me, hosting))
@@ -297,6 +297,23 @@ pub(super) fn targets(relay: &url::Url, backups: &[url::Url], hosts: &[door::Kno
     targets.extend(relays);
     targets.extend(ids.into_iter().filter_map(|host| target(relay, host)).take(HOSTS_DIALLED));
     targets
+}
+
+/// The backup relays of [`targets`], alone: by tag, none that is the main
+/// relay `relay`, one link per relay (the first given), at most
+/// `backup::BACKUPS_KEPT`. What a join holds sessions to, at the start and
+/// each time the set it is handed changes.
+pub(super) fn backup_targets(relay: &url::Url, backups: &[url::Url]) -> Vec<Target> {
+    let main = backup::identity(relay);
+    let mut relays: Vec<Target> = backups
+        .iter()
+        .filter(|url| backup::identity(url) != main)
+        .map(|url| Target::backup(url.clone()))
+        .collect();
+    relays.sort_by(|a, b| a.way.cmp(&b.way));
+    relays.dedup_by(|a, b| a.way == b.way);
+    relays.truncate(backup::BACKUPS_KEPT);
+    relays
 }
 
 /// Whether a join dials the host `id`: never ourselves or the relay we were
@@ -441,6 +458,93 @@ impl Hosts {
     }
 
     /// Every host wanted, by id; [`kept`] says which to hold.
+    pub(super) fn want(&self) -> Vec<&Target> {
+        self.wanted.values().collect()
+    }
+}
+
+/// The backup relays a join wants a session to: those it started with,
+/// then whatever set the interface hands it from then on (the Topology tab
+/// adding or removing one, later what the room announces). The interface
+/// decides what is in the set; this only follows it.
+///
+/// **One no longer in the set is let go at once**: it was removed here, and
+/// a removal is never a guess. **A new link for one in the set is acted on
+/// at most once per [`DOOR_SETTLE`]**, the latest winning, as a host's door
+/// is: each can mean a dial.
+#[derive(Debug, Default)]
+pub(super) struct Backups {
+    wanted: std::collections::BTreeMap<String, Target>,
+    /// A link given while the last one acted on was still settling.
+    pending: std::collections::BTreeMap<String, Target>,
+    /// When each backup's link was last acted on.
+    changed: std::collections::BTreeMap<String, Instant>,
+}
+
+impl Backups {
+    pub(super) fn new(known: impl IntoIterator<Item = Target>) -> Self {
+        let mut backups = Self::default();
+        for target in known {
+            if let Way::Backup(tag) = &target.way {
+                backups.wanted.insert(tag.clone(), target);
+            }
+        }
+        backups
+    }
+
+    /// Takes in the whole set the join should now hold, as links, beside
+    /// the main relay `relay`. Whether it changed what is wanted; a link
+    /// changed too soon after the last waits for [`Self::settle`].
+    pub(super) fn set(&mut self, relay: &url::Url, urls: &[url::Url], now: Instant) -> bool {
+        let given: std::collections::BTreeMap<String, Target> = backup_targets(relay, urls)
+            .into_iter()
+            .filter_map(|target| match &target.way {
+                Way::Backup(tag) => Some((tag.clone(), target)),
+                _ => None,
+            })
+            .collect();
+        let gone: Vec<String> = self.wanted.keys().filter(|tag| !given.contains_key(*tag)).cloned().collect();
+        let mut changed = !gone.is_empty();
+        for tag in gone {
+            self.wanted.remove(&tag);
+            self.pending.remove(&tag);
+            self.changed.remove(&tag);
+        }
+        for (tag, target) in given {
+            self.pending.remove(&tag);
+            match self.wanted.get(&tag) {
+                Some(had) if *had == target => {}
+                Some(_) if self.changed.get(&tag).is_some_and(|at| now.duration_since(*at) < DOOR_SETTLE) => {
+                    self.pending.insert(tag, target);
+                }
+                _ => {
+                    self.changed.insert(tag.clone(), now);
+                    self.wanted.insert(tag, target);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Acts on each link that waited out [`DOOR_SETTLE`]. Whether any did.
+    pub(super) fn settle(&mut self, now: Instant) -> bool {
+        let due: Vec<String> = self
+            .pending
+            .keys()
+            .filter(|tag| self.changed.get(*tag).is_none_or(|at| now.duration_since(*at) >= DOOR_SETTLE))
+            .cloned()
+            .collect();
+        for tag in &due {
+            if let Some(target) = self.pending.remove(tag) {
+                self.changed.insert(tag.clone(), now);
+                self.wanted.insert(tag.clone(), target);
+            }
+        }
+        !due.is_empty()
+    }
+
+    /// Every backup wanted, by tag.
     pub(super) fn want(&self) -> Vec<&Target> {
         self.wanted.values().collect()
     }
@@ -845,6 +949,12 @@ pub(super) struct Join {
     /// one known at join. Not `hosting`: a join wired to host whose door
     /// failed to open is no host to anyone, and dials every host.
     pub(super) dials_below: bool,
+    /// The backup relays the interface wants held from now on, as links.
+    /// What it holds now is read off `targets`; only a change is acted on.
+    pub(super) backups: tokio::sync::watch::Receiver<Vec<url::Url>>,
+    /// Told a backup's tag each time its session comes up, so the room's
+    /// record of it is refreshed.
+    pub(super) reached: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 /// One session of the set.
@@ -987,7 +1097,8 @@ fn reconcile(
         if member.state == State::Retired {
             continue;
         }
-        // Only hosts come and go during a call; the relays are the join's.
+        // Hosts only: backups are `reconcile_backups`', and the main relay
+        // is the join's for its whole life.
         let Some(id) = member.target.host().map(str::to_string) else { continue };
         match want.iter().find(|target| target.host() == Some(id.as_str())) {
             None => {
@@ -1058,6 +1169,98 @@ fn reconcile(
     changed
 }
 
+/// Holds a session to every backup relay `backups` wants and to no other,
+/// as [`reconcile`] does for hosts: retires the rest (kept a moment, so one
+/// carrying our media is replaced before it is cut), and dials each one
+/// wanted that has none, in a retired slot when one is free. A new link for
+/// a backup whose session is up is kept for its next dial, as a host's new
+/// door is: the session it has works. Whether any session was added or
+/// retired, so our gates are said again.
+fn reconcile_backups(
+    members: &mut Vec<Member>,
+    backups: &mut Backups,
+    now: Instant,
+    new: &dyn Fn(Target) -> Member,
+    quiet: &mut Quiet,
+    dial: &mut dyn FnMut(usize, &Member, bool) -> Session,
+) -> bool {
+    backups.settle(now);
+    let want: Vec<Target> = backups.want().into_iter().cloned().collect();
+    let mut changed = false;
+    for (index, member) in members.iter_mut().enumerate() {
+        if member.state == State::Retired || !matches!(member.target.way, Way::Backup(_)) {
+            continue;
+        }
+        match want.iter().find(|target| target.way == member.target.way) {
+            None => {
+                tracing::info!("hanging up {}: removed here", spoken(member));
+                member.retire(now);
+                changed = true;
+            }
+            Some(target) if *target == member.target => {}
+            Some(_) if member.state.up() => {
+                if !std::mem::replace(&mut member.door_noted, true) {
+                    tracing::info!("{} has a new link; keeping the session it has until it next drops", spoken(member));
+                }
+            }
+            Some(target) => {
+                tracing::info!("dialling {} again, at its new link", spoken(member));
+                if let Some(old) = member.session.take() {
+                    old.connection.abort(moq_net::Error::Cancel);
+                }
+                member.target = target.clone();
+                member.generation += 1;
+                member.state = State::Dialing;
+                member.error = None;
+                member.redialled = false;
+                member.door_noted = false;
+                member.session = Some(dial(index, member, false));
+            }
+        }
+    }
+    for target in want {
+        if members
+            .iter()
+            .any(|member| member.state != State::Retired && member.target.way == target.way)
+        {
+            continue;
+        }
+        let mut member = new(target);
+        let index = match members.iter().position(|slot| slot.free(now)) {
+            Some(at) => {
+                member.generation = members[at].generation + 1;
+                at
+            }
+            None => members.len(),
+        };
+        tracing::info!("dialling {}, added here", spoken(&member));
+        member.session = Some(dial(index, &member, false));
+        // A slot new to this relay: what it heard before is not this
+        // session's.
+        quiet.forget(index);
+        if index == members.len() {
+            members.push(member);
+        } else {
+            members[index] = member;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// How a session to a backup relay is doing, for the Topology tab; `None`
+/// for one let go.
+fn reach(state: State) -> Option<backup::Reach> {
+    match state {
+        State::Dialing => Some(backup::Reach::Dialling),
+        State::Live(_) => Some(backup::Reach::Up),
+        State::Draining => Some(backup::Reach::Draining),
+        State::Redialling | State::Resting(_) => Some(backup::Reach::Retrying),
+        State::Refused => Some(backup::Reach::TurnedAway),
+        State::Retired => None,
+    }
+}
+
 /// How the log names a session: the main relay by its redacted address, a
 /// backup by its tag alone (its link is a secret, and names a relay the room
 /// may not want named), a host by its id.
@@ -1124,10 +1327,17 @@ pub(super) fn join(args: Join) -> Peer {
         bounce,
         learned,
         dials_below,
+        backups: mut backup_news,
+        reached,
     } = args;
     let mut learned = Some(learned);
     let relay_url = targets[0].url.clone();
     let mut hosts_wanted = Hosts::new(targets.iter().cloned());
+    // What we start with is `targets`; the watch's present value is that
+    // same set, so only what changes after this is news.
+    backup_news.borrow_and_update();
+    let mut backup_news = Some(backup_news);
+    let mut backups_wanted = Backups::new(targets.iter().cloned());
     let (events, mut heard) = futures_channel::mpsc::unbounded::<(usize, u64, Event)>();
     let dial = {
         let inbound = inbound.clone();
@@ -1289,6 +1499,9 @@ pub(super) fn join(args: Join) -> Peer {
                                 if !priced && member.gate.is_some() && local.spare_route() {
                                     tracing::info!("{} carries no route price, so it holds no spare offer of ours", name(member));
                                 }
+                                if let Way::Backup(tag) = &member.target.way {
+                                    reached(tag);
+                                }
                                 match (&member.target.way, member.joined) {
                                     (Way::Main, false) => tracing::info!("joined {relay_label}"),
                                     (Way::Backup(_) | Way::Host(_), false) => tracing::info!("joined {path} through {}", spoken(member)),
@@ -1350,6 +1563,18 @@ pub(super) fn join(args: Join) -> Peer {
                             hosts_wanted.learn(news, Instant::now());
                         }
                     },
+                    changed = async {
+                        match backup_news.as_mut() {
+                            Some(news) => news.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match (changed, backup_news.as_mut()) {
+                        (Ok(()), Some(news)) => {
+                            let urls = news.borrow_and_update().clone();
+                            backups_wanted.set(&relay_url, &urls, Instant::now());
+                        }
+                        _ => backup_news = None,
+                    },
                     _ = ticker.tick() => {}
                 }
 
@@ -1362,6 +1587,21 @@ pub(super) fn join(args: Join) -> Peer {
                 }) {
                     local.set_gates(gates(&members));
                 }
+                // The backup relays added or removed since, the same way.
+                if reconcile_backups(&mut members, &mut backups_wanted, Instant::now(), &new, &mut quiet, &mut |index, member, chosen| {
+                    dial(index, member, chosen)
+                }) {
+                    local.set_gates(gates(&members));
+                }
+                local.set_backup_reach(
+                    members
+                        .iter()
+                        .filter_map(|member| match &member.target.way {
+                            Way::Backup(tag) => reach(member.state).map(|reach| (tag.clone(), reach)),
+                            _ => None,
+                        })
+                        .collect(),
+                );
                 let guests_at = members.len();
 
                 let now = Instant::now();
@@ -1904,6 +2144,77 @@ mod tests {
         assert!(!format!("{found:?}").contains("example.com"), "a target never shows its link");
     }
 
+    /// What a join holds of the backups mid-call is what it would hold had
+    /// it joined with them.
+    #[test]
+    fn the_backups_alone_are_the_backups_a_join_starts_with() {
+        let backup = |text: &str| -> url::Url { text.parse().unwrap() };
+        let listed: Vec<url::Url> = [
+            "https://c.example.com/team?jwt=one",
+            "https://relay.example.com/team?jwt=main",
+            "https://c.example.com:443/team?jwt=two",
+            "https://d.example.com/team",
+        ]
+        .into_iter()
+        .map(backup)
+        .chain((0..6).map(|n| backup(&format!("https://b{n}.example.com/team"))))
+        .collect();
+        let alone = backup_targets(&relay(), &listed);
+        let joined: Vec<Target> = targets(&relay(), &listed, &[known('a')], &id('f'), false)
+            .into_iter()
+            .filter(|target| matches!(target.way, Way::Backup(_)))
+            .collect();
+        assert_eq!(alone, joined);
+        assert_eq!(alone.len(), backup::BACKUPS_KEPT);
+    }
+
+    fn tagged(text: &str) -> String {
+        backup::tag(&backup::identity(&text.parse().unwrap()))
+    }
+
+    fn wanted_links(backups: &Backups) -> Vec<String> {
+        backups.want().into_iter().map(|target| target.url.to_string()).collect()
+    }
+
+    /// The set handed mid-call: one removed goes at once, one added comes at
+    /// once, and a burst of links for one relay is acted on once per settle,
+    /// the latest winning.
+    #[test]
+    fn backups_follow_the_set_the_interface_hands_and_a_burst_of_links_settles() {
+        let url = |text: &str| -> url::Url { text.parse().unwrap() };
+        let start = Instant::now();
+        let b = "https://b.example.com/team?jwt=one";
+        let mut backups = Backups::new(targets(&relay(), &[url(b)], &[known('a')], &id('f'), false));
+        assert_eq!(wanted_links(&backups), [b], "hosts and the main relay are not backups");
+        assert!(!backups.set(&relay(), &[url(b)], start), "the same set again");
+
+        let c = "https://c.example.com/team";
+        assert!(backups.set(&relay(), &[url(b), url(c)], start), "one added");
+        let mut want = vec![b.to_string(), c.to_string()];
+        want.sort_by_key(|link| tagged(link));
+        assert_eq!(wanted_links(&backups), want);
+
+        assert!(backups.set(&relay(), &[url(c)], start), "one removed");
+        assert_eq!(wanted_links(&backups), [c]);
+
+        // c was acted on at `start`: a new link within the settle waits.
+        let soon = start + Duration::from_secs(1);
+        assert!(!backups.set(&relay(), &[url("https://c.example.com/team?jwt=two")], soon));
+        assert!(!backups.set(&relay(), &[url("https://c.example.com/team?jwt=three")], soon));
+        assert_eq!(wanted_links(&backups), [c]);
+        assert!(!backups.settle(soon));
+        assert!(backups.settle(start + DOOR_SETTLE));
+        assert_eq!(wanted_links(&backups), ["https://c.example.com/team?jwt=three"], "the latest of the burst");
+
+        // A link waiting to settle goes with its relay.
+        let later = start + DOOR_SETTLE + Duration::from_secs(1);
+        assert!(!backups.set(&relay(), &[url("https://c.example.com/team?jwt=four")], later));
+        assert!(backups.set(&relay(), &[], later));
+        assert!(backups.want().is_empty());
+        assert!(!backups.settle(later + DOOR_SETTLE * 2), "nothing was left to settle");
+        assert!(backups.want().is_empty());
+    }
+
     /// With a backup the spare goes to it, the first priced live session
     /// after the main relay; with the main relay down the backup carries and
     /// the spare is the next one.
@@ -2289,6 +2600,10 @@ mod socket_tests {
         _joined: Abort,
         /// What its presence readers would tell it of the room's hosts.
         learn: futures_channel::mpsc::UnboundedSender<Learned>,
+        /// The backup relays the interface would hand it, from now on.
+        backups: tokio::sync::watch::Sender<Vec<url::Url>>,
+        /// The tags of the backups whose session came up, as told.
+        reached: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     fn member(me: &str, targets: Vec<Target>) -> Member {
@@ -2382,6 +2697,9 @@ mod socket_tests {
         let inbound = moq_tokio::origin::spawn();
         let (status, statuses) = futures_channel::mpsc::unbounded();
         let (learn, learned) = futures_channel::mpsc::unbounded();
+        let (backups, watched) = tokio::sync::watch::channel(Vec::new());
+        let reached: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let told = reached.clone();
         let peer = join(Join {
             client,
             me: me.to_string(),
@@ -2400,6 +2718,8 @@ mod socket_tests {
             bounce: None,
             learned,
             dials_below: false,
+            backups: watched,
+            reached: Box::new(move |tag| told.lock().unwrap().push(tag.to_string())),
         });
         let (end, ended) = tokio::sync::oneshot::channel();
         let joined = Abort(tokio::spawn(async move {
@@ -2413,6 +2733,8 @@ mod socket_tests {
             _writing: None,
             _joined: joined,
             learn,
+            backups,
+            reached,
         }
     }
 
@@ -3799,6 +4121,8 @@ mod socket_tests {
             bounce: None,
             learned,
             dials_below: true,
+            backups: tokio::sync::watch::channel(Vec::new()).1,
+            reached: Box::new(|_| {}),
         });
         let joined = Abort(tokio::spawn(async move {
             let _ = host.closed.await;
@@ -4879,6 +5203,94 @@ mod socket_tests {
         assert_eq!(dials.get(), before + 2, "the latest door of the burst was never dialled");
     }
 
+    /// Backups added and removed mid-call, with dials counted: an added one
+    /// is dialled once, a removed one is retired and its slot not reused
+    /// before the overlap, a new link while up keeps the session and one
+    /// while down is dialled, and more than the cap are never held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backups_added_and_removed_mid_call_are_dialled_and_let_go_once() {
+        let down = Reserved::new();
+        let outbound = moq_tokio::origin::spawn();
+        let new = |target| super::Member::new(target, false, &outbound);
+        let main = down.url();
+        let mut members = vec![new(relay_at(main.clone()))];
+        let mut backups = Backups::new(members.iter().map(|member| member.target.clone()));
+        let mut quiet = Quiet::default();
+        let dials = std::cell::Cell::new(0usize);
+        let mut dial = |_: usize, _: &super::Member, _: bool| {
+            dials.set(dials.get() + 1);
+            nowhere(&down)
+        };
+        let link = |host: &str, token: &str| -> url::Url { format!("https://{host}/team?jwt={token}").parse().unwrap() };
+        let tagged = |text: &str| backup::tag(&backup::identity(&text.parse().unwrap()));
+        let held = |members: &[super::Member]| -> Vec<String> {
+            let mut tags: Vec<String> = members
+                .iter()
+                .filter(|member| member.state != State::Retired)
+                .filter_map(|member| match &member.target.way {
+                    Way::Backup(tag) => Some(tag.clone()),
+                    _ => None,
+                })
+                .collect();
+            tags.sort();
+            tags
+        };
+        let start = Instant::now();
+        let mut pass = |members: &mut Vec<super::Member>, backups: &mut Backups, now: Instant| {
+            reconcile_backups(members, backups, now, &new, &mut quiet, &mut dial)
+        };
+
+        backups.set(&main, &[link("b.example.com", "one")], start);
+        assert!(pass(&mut members, &mut backups, start), "a backup added is a change");
+        assert_eq!(dials.get(), 1);
+        assert_eq!(held(&members), [tagged("https://b.example.com/team")]);
+        assert!(!pass(&mut members, &mut backups, start), "and dialled once");
+        assert_eq!(dials.get(), 1);
+
+        backups.set(&main, &[], start);
+        assert!(pass(&mut members, &mut backups, start), "a backup removed is a change");
+        assert!(held(&members).is_empty());
+        assert_eq!(members[1].state, State::Retired);
+
+        // Added again within the overlap: a slot of its own, since the old
+        // one still holds what it kept for the overlap.
+        backups.set(&main, &[link("c.example.com", "one")], start);
+        pass(&mut members, &mut backups, start);
+        assert_eq!(members.len(), 3, "a retired slot was reused before its overlap");
+        assert_eq!(dials.get(), 2);
+        // Past the overlap, a retired slot is free for the next.
+        let later = start + MOVE_OVERLAP;
+        backups.set(&main, &[link("c.example.com", "one"), link("d.example.com", "one")], later);
+        pass(&mut members, &mut backups, later);
+        assert_eq!(members.len(), 3, "the free slot was not reused");
+        assert_eq!(dials.get(), 3);
+
+        // A new link for one whose session is up is kept for its next dial.
+        let c = members.iter().position(|member| member.target.way == Way::Backup(tagged("https://c.example.com/team"))).unwrap();
+        members[c].state = State::Live(later);
+        let settled = later + DOOR_SETTLE;
+        backups.set(&main, &[link("c.example.com", "two"), link("d.example.com", "one")], settled);
+        pass(&mut members, &mut backups, settled);
+        assert_eq!(dials.get(), 3, "a session that works was hung up for a new link");
+        assert!(members[c].target.url.as_str().ends_with("jwt=one"));
+        // Once it is down, the new link is dialled.
+        members[c].state = State::Redialling;
+        pass(&mut members, &mut backups, settled);
+        assert_eq!(dials.get(), 4);
+        assert!(members[c].target.url.as_str().ends_with("jwt=two"));
+        assert_eq!(members[c].state, State::Dialing);
+
+        // Never more than the cap, whatever is handed.
+        let many: Vec<url::Url> = (0..9).map(|n| link(&format!("e{n}.example.com"), "x")).collect();
+        backups.set(&main, &many, settled);
+        pass(&mut members, &mut backups, settled);
+        assert_eq!(held(&members).len(), backup::BACKUPS_KEPT);
+        assert_eq!(members[0].target.way, Way::Main, "the main relay stays first and is never let go");
+        assert_ne!(members[0].state, State::Retired);
+        let tags = held(&members).join(" ");
+        assert!(!tags.contains("example.com"));
+    }
+
     /// The host carrying our media, with the relay gone, says a new door.
     /// The session it let us in with stays good, so it is kept: nobody there
     /// loses our media, and the new door waits for the next dial. This host
@@ -5328,6 +5740,71 @@ mod socket_tests {
         until("n's media never moved to the backup", || new.local.sending() == Some(backup_sending(&b.url()))).await;
         past_the_grace(Instant::now()).await;
         assert!(!heard_within(&new.member.inbound, &camera_path("o"), Duration::from_secs(2)).await, "o reached n with no way to the backup");
+    }
+
+    /// A backup added during the call, by both members: dialled, told as
+    /// reached, holding a spare of ours; then the main relay stops and the
+    /// call goes on on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_added_mid_call_is_dialled_and_carries_the_call_when_the_main_relay_stops() {
+        let a = Meeting::start().await;
+        let b = Meeting::start().await;
+        let tag = backup::tag(&backup::identity(&b.url()));
+        let m = on_both("m", vec![relay_at(a.url())], &["v"]);
+        let v = on_both("v", vec![relay_at(a.url())], &["m"]);
+        m.sees_everyone(20, "m never saw v on the main relay").await;
+        v.sees_everyone(20, "v never saw m on the main relay").await;
+        assert!(m.local.backup_reach().is_empty(), "no backup yet");
+        for member in [&m, &v] {
+            member.member.backups.send_replace(vec![b.url()]);
+        }
+        until("m never held the backup added", || m.local.held().contains(&tag)).await;
+        until("m never said the backup is up", || m.local.backup_reach().get(&tag) == Some(&backup::Reach::Up)).await;
+        assert_eq!(*m.member.reached.lock().unwrap(), [tag.clone()], "told once that it came up");
+        assert!(heard_within(&b.origin, &camera_path("m"), WITHIN).await, "the backup never held m's spare");
+        until("v never held the backup added", || v.local.held().contains(&tag)).await;
+
+        a.stop().await;
+        until("someone's media never moved to the backup added", || {
+            [&m, &v].iter().all(|member| member.local.sending() == Some(backup_sending(&b.url())))
+        })
+        .await;
+        m.sees_everyone(50, "m lost v when the main relay stopped").await;
+        v.sees_everyone(50, "v lost m when the main relay stopped").await;
+    }
+
+    /// The backup carrying m's media while the main relay was down is
+    /// removed as the main relay comes back, before m's media would have
+    /// moved back on its own: it moves back at once, the backup is hung
+    /// up, and v still sees m.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_the_backup_carrying_the_call_moves_our_media_to_the_main_relay_and_hangs_it_up() {
+        let a = Meeting::start().await;
+        let port = a.port;
+        let b = Meeting::start().await;
+        let tag = backup::tag(&backup::identity(&b.url()));
+        let targets = || vec![relay_at(at(port)), backup_at(b.url())];
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        let relay = super::super::super::arrival::Sending::Relay;
+        until("m's media never went to the main relay", || m.local.sending() == Some(relay.clone())).await;
+        a.stop().await;
+        until("m's media never moved to the backup", || m.local.sending() == Some(backup_sending(&b.url()))).await;
+        v.sees_everyone(30, "v lost m on the backup").await;
+
+        let _a_again = relay_again(port).await;
+        let back = super::super::super::web::HELD_RELAY.to_string();
+        until("m never held the main relay again", || m.local.held().contains(&back)).await;
+        assert_eq!(m.local.sending(), Some(backup_sending(&b.url())), "m's media moved back before the backup could be removed");
+        m.member.backups.send_replace(Vec::new());
+        until("m's media never moved back once its backup was removed", || m.local.sending() == Some(relay.clone())).await;
+        until("m never hung up the backup", || !m.local.held().contains(&tag)).await;
+        until("m still says it has a backup", || m.local.backup_reach().is_empty()).await;
+        v.sees_everyone(50, "v lost m when m's backup was removed").await;
+        let deadline = Instant::now() + CEILING;
+        while heard_within(&b.origin, &camera_path("m"), Duration::from_millis(500)).await {
+            assert!(Instant::now() < deadline, "the backup still offers m");
+        }
     }
 
     // A room that meets on two independent relays: what the library and two

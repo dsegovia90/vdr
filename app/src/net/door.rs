@@ -219,12 +219,15 @@ pub(crate) fn lenient_offer<'de, D: serde::Deserializer<'de>>(deserializer: D) -
 /// keeps for it and the ones its invite listed, put here by the interface
 /// with the decision, so a join can dial them beside the relay without the
 /// call ever reading the file. **And its backup relays**, each a cleaned link
-/// with its own token.
+/// with its own token: as a watch, because the Topology tab adds and removes
+/// them while the join runs. The interface puts the whole set the join should
+/// use each time ([`Doors::set_backups`]), and the join holds a session to
+/// each of them and to no other ([`Doors::watch_backups`]).
 #[derive(Default)]
 pub(crate) struct Doors {
     ours: std::sync::Mutex<std::collections::HashMap<String, String>>,
     hosts: std::sync::Mutex<std::collections::HashMap<String, Vec<Known>>>,
-    backups: std::sync::Mutex<std::collections::HashMap<String, Vec<url::Url>>>,
+    backups: std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<Vec<url::Url>>>>,
 }
 
 /// A host the room can meet at: its endpoint id and the door to present.
@@ -279,16 +282,33 @@ impl Doors {
         self.hosts.lock().ok().and_then(|known| known.get(room).cloned()).unwrap_or_default()
     }
 
-    /// Replaces the room's backup relays, for the join about to start.
+    /// Replaces the room's backup relays: for the join about to start, and
+    /// for one already running, which follows the change.
     pub(crate) fn set_backups(&self, room: String, backups: Vec<url::Url>) {
         if let Ok(mut known) = self.backups.lock() {
-            known.insert(room, backups);
+            known
+                .entry(room)
+                .or_insert_with(|| tokio::sync::watch::channel(Vec::new()).0)
+                .send_replace(backups);
         }
     }
 
     /// The room's backup relays, as the interface last put them here.
+    #[cfg(test)]
     pub(crate) fn backups(&self, room: &str) -> Vec<url::Url> {
-        self.backups.lock().ok().and_then(|known| known.get(room).cloned()).unwrap_or_default()
+        self.backups.lock().ok().and_then(|known| known.get(room).map(|sender| sender.borrow().clone())).unwrap_or_default()
+    }
+
+    /// The room's backup relays as they are now and as they change. A
+    /// mutex that cannot be locked gives a set that never changes: empty.
+    pub(crate) fn watch_backups(&self, room: &str) -> tokio::sync::watch::Receiver<Vec<url::Url>> {
+        match self.backups.lock() {
+            Ok(mut known) => known
+                .entry(room.to_string())
+                .or_insert_with(|| tokio::sync::watch::channel(Vec::new()).0)
+                .subscribe(),
+            Err(_) => tokio::sync::watch::channel(Vec::new()).1,
+        }
     }
 }
 
@@ -427,6 +447,26 @@ mod tests {
         assert!(!format!("{doors:?}").contains(DOOR));
         doors.withdraw("room");
         assert_eq!(doors.get("room"), None);
+    }
+
+    #[test]
+    fn a_join_watching_the_backups_sees_every_set_put_after_it_started() {
+        let doors = Doors::default();
+        let first: url::Url = "https://b.example.com/team?jwt=one".parse().unwrap();
+        let second: url::Url = "https://c.example.com/team".parse().unwrap();
+        doors.set_backups("room".to_string(), vec![first.clone()]);
+        let mut watching = doors.watch_backups("room");
+        assert_eq!(*watching.borrow_and_update(), vec![first.clone()], "what was put before it watched");
+        assert!(!watching.has_changed().unwrap());
+        doors.set_backups("room".to_string(), vec![first.clone(), second.clone()]);
+        assert!(watching.has_changed().unwrap());
+        assert_eq!(*watching.borrow_and_update(), vec![first.clone(), second.clone()]);
+        assert_eq!(doors.backups("room"), [first, second]);
+        let mut early = doors.watch_backups("later");
+        assert!(early.borrow_and_update().is_empty(), "a room nothing was put for has none");
+        doors.set_backups("later".to_string(), Vec::new());
+        assert!(early.has_changed().unwrap(), "a set put after watching is seen");
+        assert!(!format!("{doors:?}").contains("jwt"));
     }
 
     #[test]
