@@ -196,6 +196,9 @@ pub(crate) struct Backups {
     /// Adds or removes one, for the room in `room`, and hands the join the
     /// new set at once.
     pub(crate) edit: Callback<BackupEdit, Result<BackupDone, backup::Refused>>,
+    /// Turns the use of backups others announce on or off: saved, and the
+    /// running join handed the new set at once.
+    pub(crate) announced: Callback<bool>,
 }
 
 /// A change to the room's backup relays, asked for on the Topology tab.
@@ -239,6 +242,9 @@ pub(crate) fn refresh_backups(
     used
 }
 
+/// Takes in a backup announced for a room, by its key.
+type TakeAnnounced = dyn Fn(&str, backup::Backup);
+
 /// Starts whichever remote path the command line asked for.
 ///
 /// One hook and one tile for both, because the difference is a matter of where
@@ -278,6 +284,12 @@ pub fn use_remote() -> Remote {
     // here rather than with the rest, so the backups' refresh below can read
     // its switch.
     let local = use_hook(|| Arc::new(PeerStats::default()));
+    // Every backup announced to this join, in memory only and only until
+    // the next decision, whatever the switch says: what turning the switch
+    // on during the call takes in at once, since the call passes each link
+    // on once a join. Nothing here is kept in `rooms.json` or dialled while
+    // the switch is off.
+    let announced: Rc<RefCell<Vec<(String, backup::Backup)>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let mut room = use_signal(|| Option::<String>::None);
     let listed = use_signal(Vec::<backup::Backup>::new);
     // Hands the join the backups it should hold now, and lists them, for
@@ -292,6 +304,58 @@ pub fn use_remote() -> Remote {
             if room.peek().as_deref() == Some(key) && *listed.peek() != used {
                 listed.set(used);
             }
+        }
+    });
+    // Takes in a backup someone announced for the room `key`, by the rules
+    // in `backup`: only with the switch on, only into a free place, and
+    // never one removed here; kept with the room, or with what waits to be
+    // kept, then handed to the join.
+    let take_announced: Rc<TakeAnnounced> = Rc::new({
+        let waiting_backups = waiting_backups.clone();
+        let refresh = refresh.clone();
+        let local = local.clone();
+        move |key: &str, heard: backup::Backup| {
+            if !backup::usable(heard.told_by(), local.announced_backups()) {
+                return;
+            }
+            let now = crate::recent::now();
+            let tag = heard.tag();
+            let by = heard.told_by().map(crate::name::short).unwrap_or_default();
+            // Removed here: it stays removed, whoever announces it.
+            if recent.peek().dropped_backup(key, &heard.identity()) {
+                return;
+            }
+            let used = {
+                let waiting = waiting_backups.borrow();
+                let invited = waiting.iter().filter(|(room, _)| room == key).map(|(_, backup)| backup);
+                backup::in_use(invited, &recent.peek().backups_for(key, now), true)
+            };
+            let named = heard.identity();
+            let new = !used.iter().any(|backup| backup.identity() == named);
+            if !backup::takes(&used, &heard) {
+                tracing::info!("not using {} announced by {by}: this room has {} backup relays already", backup::spoken(&tag), backup::BACKUPS_KEPT);
+                return;
+            }
+            let known = recent.peek().rooms().iter().any(|entry| entry.key() == key);
+            if known {
+                let mut recent = recent;
+                crate::recent::change(&mut recent, |list| {
+                    list.heard_backup(key, heard, now);
+                });
+            } else {
+                let mut waiting = waiting_backups.borrow_mut();
+                let (ours, rest): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(room, _)| room == key);
+                let mut ours: Vec<backup::Backup> = ours.into_iter().map(|(_, backup)| backup).collect();
+                backup::heard(&mut ours, &mut backup::Dropped::new(), heard, now);
+                *waiting = rest;
+                waiting.extend(ours.into_iter().map(|backup| (key.to_string(), backup)));
+            }
+            // A link for one already used is kept only if its token outlasts
+            // ours (`backup::heard`), which is not worth a line of its own.
+            if new {
+                tracing::info!("using {} announced by {by}", backup::spoken(&tag));
+            }
+            refresh(key);
         }
     });
     let settled = use_channel({
@@ -350,6 +414,8 @@ pub fn use_remote() -> Remote {
     let heard = use_channel({
         let waiting = waiting.clone();
         let refresh = refresh.clone();
+        let announced = announced.clone();
+        let take_announced = take_announced.clone();
         move |news: HostNews| match news {
             HostNews::Heard { room, id, door, told_by } => {
                 let now = crate::recent::now();
@@ -380,6 +446,22 @@ pub fn use_remote() -> Remote {
                     });
                     refresh(&room);
                 }
+            }
+            // Remembered for the switch whatever it says, then taken in
+            // if it says so.
+            HostNews::Backup { room, link, told_by } => {
+                let Ok(main) = url::Url::parse(&room) else { return };
+                let now = crate::recent::now();
+                let Some(heard) = backup::Backup::new(&link, &main, Some(&told_by), now) else { return };
+                {
+                    let mut announced = announced.borrow_mut();
+                    let (ours, rest): (Vec<_>, Vec<_>) = announced.drain(..).partition(|(key, _)| *key == room);
+                    let mut ours: Vec<backup::Backup> = ours.into_iter().map(|(_, backup)| backup).collect();
+                    backup::heard(&mut ours, &mut backup::Dropped::new(), heard.clone(), now);
+                    *announced = rest;
+                    announced.extend(ours.into_iter().map(|backup| (room.clone(), backup)));
+                }
+                take_announced(&room, heard);
             }
         }
     });
@@ -495,10 +577,14 @@ pub fn use_remote() -> Remote {
             let doors = doors.clone();
             let waiting = waiting.clone();
             let waiting_backups = waiting_backups.clone();
+            let announced = announced.clone();
             let local = local.clone();
             let refresh = refresh.clone();
             move |peering: Peering| -> Peering {
                 let mut room = room;
+                // A new decision: what was announced to the last join is
+                // no news for this one.
+                announced.borrow_mut().clear();
                 let Peering::Join(url) = peering else {
                     room.set(None);
                     return peering;
@@ -724,6 +810,31 @@ pub fn use_remote() -> Remote {
             }
         });
 
+        // The Topology tab's switch for backups others announce: saved, and
+        // the running join handed the new set at once. Turned on, what was
+        // announced to this join meanwhile is taken in now; turned off, the
+        // join lets go of every announced backup and stops passing them on.
+        let announced_switch = Callback::new({
+            let local = local.clone();
+            let refresh = refresh.clone();
+            let announced = announced.clone();
+            let take_announced = take_announced.clone();
+            move |on: bool| {
+                local.set_announced_backups(on);
+                crate::settings::Settings::update(move |settings| settings.announced_backups = Some(on));
+                tracing::info!("backup relays announced by others {}", if on { "used" } else { "not used" });
+                let Some(key) = room.peek().clone() else { return };
+                if on {
+                    let heard: Vec<backup::Backup> =
+                        announced.borrow().iter().filter(|(room, _)| *room == key).map(|(_, backup)| backup.clone()).collect();
+                    for backup in heard {
+                        take_announced(&key, backup);
+                    }
+                }
+                refresh(&key);
+            }
+        });
+
         Remote {
             tap,
             participants,
@@ -740,7 +851,12 @@ pub fn use_remote() -> Remote {
             transcripts,
             transcription,
             tools,
-            backups: Backups { room, listed, edit },
+            backups: Backups {
+                room,
+                listed,
+                edit,
+                announced: announced_switch,
+            },
         }
     })
 }

@@ -52,6 +52,7 @@ pub(crate) mod roster;
 
 use super::adapt;
 use super::arrival;
+use super::backup;
 use super::audio;
 use super::quiet;
 use super::door;
@@ -878,6 +879,15 @@ struct Presence {
     /// but `true` is not transcribing, never a failed document.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient_true")]
     transcribing: bool,
+    /// The backup relays they hold that work for them, as full links with
+    /// their tokens (`backup::Announced`), so that whoever joined without
+    /// them can use them too. Absent when empty, so a document from someone
+    /// holding none is byte-for-byte what a build without backups sends, and
+    /// such a build ignores the field. **Read so that it cannot fail**
+    /// (`backup::lenient_announced`): a parse error's text would quote the
+    /// field into the log. A secret: its `Debug` gives tags only.
+    #[serde(default, skip_serializing_if = "backup::Announced::is_empty", deserialize_with = "backup::lenient_announced")]
+    backups: backup::Announced,
 }
 
 /// `true` only when it says exactly that: one bad flag must not end
@@ -905,6 +915,7 @@ impl Default for Presence {
             via: None,
             held: Vec::new(),
             transcribing: false,
+            backups: backup::Announced::default(),
         }
     }
 }
@@ -942,6 +953,8 @@ impl Presence {
             held: super::web::clean_held(local.held(), ""),
             // Ours is set by the transcriber, from loading until off.
             transcribing: local.transcribing(),
+            // Set by the join, cleaned on the way out too.
+            backups: backup::Announced::said(local.backups_said()),
         }
     }
 }
@@ -1470,6 +1483,9 @@ async fn run(
             Peering::Join(url) => Some(RoomNews {
                 room: crate::recent::identity(url),
                 to: hosts.clone(),
+                main: url.clone(),
+                me: me.to_string(),
+                passed: Arc::default(),
                 dial: several.then(|| {
                     let relay = url.clone();
                     Dial {
@@ -2122,6 +2138,7 @@ async fn run(
         local.set_sending(None);
         local.set_held(Vec::new());
         local.set_backup_reach(std::collections::BTreeMap::new());
+        local.set_backups_said(Vec::new());
         local.set_meets_at(None);
         // Aborting the loop above stops the per-participant tasks with it, but
         // the tiles are the interface's and have to be taken down by name.
@@ -3045,6 +3062,8 @@ async fn announce(
         // Where our media goes and which hosts we hold go at once too: the
         // room's map would otherwise show a move for up to the clock refresh.
         // Transcribing goes at once too: the mark is how the room knows.
+        // So do the backups we hold: someone who joined without them may be
+        // about to need one.
         let changed = (
             now.camera,
             now.mic,
@@ -3071,7 +3090,7 @@ async fn announce(
             &said.via,
             &said.held,
             said.transcribing,
-        );
+        ) || now.backups != said.backups;
         if changed {
             let asking = match now.requests.len() {
                 0 => String::new(),
@@ -3091,8 +3110,13 @@ async fn announce(
             };
             let held = held_said(&now.held);
             let transcribing = if now.transcribing { ", transcribing" } else { "" };
+            // How many, never which: each is a link with a token.
+            let backups = match now.backups.links().len() {
+                0 => String::new(),
+                n => format!(", announcing {n} backup relay(s)"),
+            };
             tracing::info!(
-                "now camera {}, mic {}, room {}{asking}{sharing}{named}{reporting}{hosting}{moved}{held}{transcribing}",
+                "now camera {}, mic {}, room {}{asking}{sharing}{named}{reporting}{hosting}{moved}{held}{transcribing}{backups}",
                 on_off(now.camera),
                 on_off(now.mic),
                 room_name(&now.room)
@@ -3486,6 +3510,7 @@ async fn listen(
                     via,
                     held,
                     transcribing,
+                    backups,
                 })) => {
                     let room = subroom(room);
                     if let Some(clock) = clock {
@@ -3523,6 +3548,7 @@ async fn listen(
                     stats.set_host_hop(host.clone().and_then(door::Offer::clean).map(|offer| offer.hop));
                     stats.set_heard();
                     heard_hosting(&id, state, host, &mut offered, news.as_ref());
+                    heard_backups(&id, &backups, news.as_ref());
                     followed(&asked.rooms.local, moved);
                     if std::mem::take(&mut lost) {
                         tracing::info!("{id}'s presence is back");
@@ -3556,6 +3582,13 @@ async fn listen(
     }
 }
 
+/// The largest presence document read, in bytes, before or after inflating;
+/// one larger ends that read as unreadable, and it is asked for again as
+/// any read that ends. Ours is a few kilobytes: `seen` and `held` are capped
+/// at sixteen entries each and `backups` at four links of at most
+/// `backup::LINK_MAX` bytes.
+const PRESENCE_BYTES: usize = 64 * 1024;
+
 /// Subscribes to a participant's presence track on `broadcast`.
 async fn subscribe_presence(
     broadcast: &moq_net::broadcast::Consumer,
@@ -3565,10 +3598,11 @@ async fn subscribe_presence(
     // and structural, and late it is worthless.
     let subscription = moq_net::track::Subscription::default().with_priority(CONTROL_PRIORITY);
     let track = track.subscribe(subscription).await.map_err(|error| format!("{error:#}"))?;
-    Ok(moq_json::snapshot::Consumer::<Presence>::new(
-        track,
-        moq_json::snapshot::consumer::Config::default(),
-    ))
+    // Bounded, so nobody can make everyone hold a document of megabytes:
+    // ours is a few kilobytes, with backups' links in it a few more.
+    let mut config = moq_json::snapshot::consumer::Config::default();
+    config.max_size = Some(PRESENCE_BYTES);
+    Ok(moq_json::snapshot::Consumer::<Presence>::new(track, config))
 }
 
 /// Whether a catalog read ended because the transport under it did -- the
@@ -3606,6 +3640,10 @@ pub(crate) enum HostNews {
     /// Our session to the backup relay tagged `tag` came up: it still
     /// works, so the room's record of it is refreshed. Never adds one.
     BackupUp { room: String, tag: String },
+    /// `told_by`'s presence names the backup relay at `link` (cleaned with
+    /// their id, never the main relay). Whether it is kept and dialled is
+    /// the interface's to say: the switch, removals and the cap live there.
+    Backup { room: String, link: String, told_by: String },
 }
 
 /// Where a presence reader reports the hosts it hears: the room's identity
@@ -3614,6 +3652,14 @@ pub(crate) enum HostNews {
 struct RoomNews {
     room: String,
     to: UnboundedSender<HostNews>,
+    /// The room's own relay, which no backup is.
+    main: url::Url,
+    /// Our endpoint id: no `iroh://` backup is us.
+    me: String,
+    /// The links of the backups passed to the interface this join, by
+    /// anyone's reader: everyone repeats what they hold every couple of
+    /// seconds, and twenty people announcing one link are one message.
+    passed: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// Where a join over several sessions takes in what is heard, to dial a
     /// host during the call rather than only at the next join.
     dial: Option<Dial>,
@@ -3686,6 +3732,30 @@ fn heard_hosting(
                 }
             }
         }
+    }
+}
+
+/// Passes on the backup relays one document names, each link once a join.
+///
+/// **Never decides anything**: the interface keeps, dials or ignores it.
+/// Nothing at all without `news`, which is how `--who` reads presence: it
+/// keeps, dials and prints no backup. A link missing from a later document
+/// is no withdrawal: what someone stops announcing they may only have lost
+/// for a moment.
+fn heard_backups(id: &str, backups: &backup::Announced, news: Option<&RoomNews>) {
+    let Some(news) = news else { return };
+    for link in backup::from_presence(backups, &news.main, id, &news.me) {
+        let new = news.passed.lock().is_ok_and(|mut passed| passed.insert(link.clone()));
+        if !new {
+            continue;
+        }
+        let tag = backup::Backup::new(&link, &news.main, Some(id), 0).map(|backup| backup.tag()).unwrap_or_default();
+        tracing::info!("{id} announces {}", backup::spoken(&tag));
+        let _ = news.to.unbounded_send(HostNews::Backup {
+            room: news.room.clone(),
+            link,
+            told_by: id.to_string(),
+        });
     }
 }
 
@@ -4471,6 +4541,7 @@ mod presence_tests {
             via: None,
             held: Vec::new(),
             transcribing: false,
+            backups: Default::default(),
         };
         let heard: Presence = serde_json::from_str(&serde_json::to_string(&said).unwrap()).unwrap();
         assert_eq!(heard, said);
@@ -5033,7 +5104,17 @@ mod presence_tests {
 
     fn news() -> (RoomNews, futures_channel::mpsc::UnboundedReceiver<HostNews>) {
         let (to, from) = futures_channel::mpsc::unbounded();
-        (RoomNews { room: "room".to_string(), to, dial: None }, from)
+        (
+            RoomNews {
+                room: "room".to_string(),
+                to,
+                main: "https://relay.example.com/team?jwt=main".parse().unwrap(),
+                me: id('m'),
+                passed: std::sync::Arc::default(),
+                dial: None,
+            },
+            from,
+        )
     }
 
     fn offer(door: &str) -> Option<door::Offer> {
@@ -5047,6 +5128,7 @@ mod presence_tests {
                 HostNews::Heard { door, .. } => ("heard", door),
                 HostNews::Stopped { .. } => ("stopped", String::new()),
                 HostNews::BackupUp { tag, .. } => ("backup up", tag),
+                HostNews::Backup { link, .. } => ("backup", link),
             })
             .collect()
     }
@@ -5099,6 +5181,196 @@ mod presence_tests {
             })
             .collect();
         assert_eq!(told, [format!("host true door={DOOR}"), format!("host true door={other}"), "stopped true".to_string()]);
+    }
+
+    const BACKUP_TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.presence-secret.sig";
+
+    /// `Presence` as the build before `backups` declared it, field for
+    /// field, both ways.
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct Unbacked {
+        state: State,
+        #[serde(default = "super::on")]
+        camera: bool,
+        #[serde(default = "super::on")]
+        mic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock: Option<Clock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requests: Vec<Request>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sharing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "quality::lenient_link")]
+        link: Option<Link>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "quality::lenient_seen")]
+        seen: std::collections::BTreeMap<String, Seen>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "door::lenient_offer")]
+        host: Option<door::Offer>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::net::moves::lenient")]
+        moved: Option<crate::net::moves::CallOn>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "crate::net::web::say_via",
+            deserialize_with = "crate::net::web::lenient_via"
+        )]
+        via: Option<crate::net::arrival::Sending>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::net::web::lenient_held")]
+        held: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "super::lenient_true")]
+        transcribing: bool,
+    }
+
+    /// The cap on a presence document, through the decoder our consumer
+    /// builds from the same configuration: our largest is read, one past the
+    /// cap is refused rather than held.
+    #[test]
+    fn a_presence_document_past_the_cap_is_refused_and_ours_is_well_under_it() {
+        let decoder = || {
+            let mut config = moq_json::snapshot::consumer::Config::default();
+            config.max_size = Some(super::PRESENCE_BYTES);
+            moq_json::snapshot::Decoder::<Presence>::new(config)
+        };
+        // The most we say: every capped field full.
+        let local = backed();
+        local.set_connection_report(true);
+        local.set_seen((0..40u32).map(|n| (format!("{n:064x}"), Seen::default())).collect());
+        local.set_held((0..40u32).map(|n| format!("{n:064x}")).collect());
+        local.set_backups_said(
+            (0..8)
+                .map(|n| format!("https://b{n}.example.com/team?jwt={}", "x".repeat(crate::net::backup::LINK_MAX - 40)))
+                .collect(),
+        );
+        let ours = serde_json::to_vec(&Presence::here(&local)).unwrap();
+        assert!(ours.len() * 4 < super::PRESENCE_BYTES, "{} bytes", ours.len());
+        let mut reading = decoder();
+        reading.snapshot(&ours).unwrap();
+        assert!(reading.decode().unwrap().is_some());
+
+        let huge = Presence { name: Some("x".repeat(super::PRESENCE_BYTES)), ..Presence::default() };
+        let mut reading = decoder();
+        assert!(reading.snapshot(&serde_json::to_vec(&huge).unwrap()).is_err());
+    }
+
+    /// Our own entry in a room holding two backups that work, as the join
+    /// sets it: one with a token, one without, out of order.
+    fn backed() -> crate::net::PeerStats {
+        let local = crate::net::PeerStats::default();
+        local.set_name(Some("Ada".into()));
+        local.set_held(vec![id('d')]);
+        local.set_backups_said(vec![
+            format!("https://b.example.com/team?jwt={BACKUP_TOKEN}"),
+            "http://localhost:4444/team".to_string(),
+        ]);
+        local
+    }
+
+    #[test]
+    fn the_backups_we_hold_are_said_sorted_and_survive_the_round_trip() {
+        let said = Presence::here(&backed());
+        assert_eq!(said.backups.links().len(), 2);
+        let json = serde_json::to_string(&said).unwrap();
+        assert!(json.contains(&format!("https://b.example.com/team?jwt={BACKUP_TOKEN}")), "the link goes whole");
+        let heard: Presence = serde_json::from_str(&json).unwrap();
+        assert_eq!(heard, said);
+        // Out of order in, sorted out, so the announcer sees no change where
+        // there is none.
+        let again = backed();
+        let mut reversed = again.backups_said();
+        reversed.reverse();
+        again.set_backups_said(reversed);
+        assert_eq!(Presence::here(&again).backups, said.backups);
+    }
+
+    #[test]
+    fn holding_no_backup_the_document_is_the_old_shape_byte_for_byte() {
+        let ours = serde_json::to_string(&Presence::here(&woven())).unwrap();
+        assert!(!ours.contains("backups"), "{ours}");
+        let old: Unbacked = serde_json::from_str(&ours).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), ours);
+    }
+
+    #[test]
+    fn an_older_peer_reads_a_document_with_backups_and_we_read_theirs() {
+        let json = serde_json::to_string(&Presence::here(&backed())).unwrap();
+        let older: Unbacked = serde_json::from_str(&json).unwrap();
+        assert_eq!(older.name.as_deref(), Some("Ada"));
+        assert_eq!(older.held, vec![id('d')]);
+        let theirs = serde_json::to_string(&older).unwrap();
+        let heard: Presence = serde_json::from_str(&theirs).unwrap();
+        assert!(heard.backups.is_empty());
+        assert_eq!(heard.name.as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn what_we_announce_never_reaches_debug() {
+        let said = Presence::here(&backed());
+        let shown = format!("{said:?}");
+        assert!(!shown.contains(BACKUP_TOKEN) && !shown.contains("presence-secret") && !shown.contains("b.example.com") && !shown.contains("4444"), "{shown}");
+        assert!(shown.contains("relay:"), "{shown}");
+    }
+
+    #[test]
+    fn garbage_in_backups_costs_only_itself_and_never_fails() {
+        let long = format!(r#""https://b.example.com/team?jwt={}""#, "x".repeat(4000));
+        let many = format!("[{}]", (0..200).map(|n| format!(r#""https://b{n}.example.com/team""#)).collect::<Vec<_>>().join(","));
+        for backups in [
+            "5".to_string(),
+            r#""https://b.example.com/team?jwt=secret""#.to_string(),
+            r#"{"a":"https://b.example.com/team"}"#.to_string(),
+            "null".to_string(),
+            r#"[1,null,{},[],"ftp://x","not a link",""]"#.to_string(),
+            format!("[{long}]"),
+            many,
+        ] {
+            let json = format!(r#"{{"state":"here","mic":false,"name":"Ada","backups":{backups},"sharing":true}}"#);
+            let heard: Presence = serde_json::from_str(&json).unwrap_or_else(|_| panic!("a document of {} bytes failed", json.len()));
+            assert!(heard.backups.links().len() <= crate::net::backup::BACKUPS_KEPT);
+            assert!(!heard.mic && heard.sharing);
+            assert_eq!(heard.name.as_deref(), Some("Ada"));
+        }
+    }
+
+    fn passed_on(from: &mut futures_channel::mpsc::UnboundedReceiver<HostNews>) -> Vec<(String, String)> {
+        std::iter::from_fn(|| from.try_recv().ok())
+            .filter_map(|news| match news {
+                HostNews::Backup { link, told_by, .. } => Some((link, told_by)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_backup_heard_is_passed_on_once_a_join_and_cleaned_with_the_senders_id() {
+        use crate::net::backup::Announced;
+        let (news, mut from) = news();
+        let b = format!("https://b.example.com/team?jwt={BACKUP_TOKEN}");
+        let said = Announced::said([
+            b.clone(),
+            "https://relay.example.com:443/team?jwt=the-main-one".to_string(),
+            format!("iroh://{}/team", id('a')),
+            format!("iroh://{}/team", id('m')),
+        ]);
+        super::heard_backups(&id('a'), &said, Some(&news));
+        super::heard_backups(&id('a'), &said, Some(&news));
+        // Someone else's reader, the same link: no news. Their own new link
+        // for the relay is.
+        let other = news.clone();
+        super::heard_backups(&id('b'), &Announced::said([b.clone()]), Some(&other));
+        let fresh = Announced::said(["https://b.example.com/team?jwt=fresh".to_string()]);
+        super::heard_backups(&id('b'), &fresh, Some(&other));
+        assert_eq!(
+            passed_on(&mut from),
+            [(b, id('a')), ("https://b.example.com/team?jwt=fresh".to_string(), id('b'))],
+            "the main relay, the sender and ourselves are no backups"
+        );
+        // A sender that is no endpoint id says nothing.
+        super::heard_backups("someone", &Announced::said(["https://c.example.com/team".to_string()]), Some(&news));
+        assert!(passed_on(&mut from).is_empty());
     }
 }
 

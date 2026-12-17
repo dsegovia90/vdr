@@ -67,3 +67,9 @@ ms` for a tile that went and came back.
 - `--no-announced-backups` (or `--announced-backups`) sets, for that run
   without saving it, whether backup relays others in the room announce are
   used. Backups from a link are used either way.
+- A backup learned from someone's presence is logged by tag and short id:
+  `<id> announces backup <8 hex>` once per link per join, then `using backup
+  <8 hex> announced by <short id>` (or `not using …: this room has 4 backup
+  relays already`), then `dialling backup <8 hex>, added here`. Our own
+  announcement shows as `, announcing N backup relay(s)` on the `now camera
+  …` line. `grep -c jwt` on the log stays 0.

@@ -462,11 +462,16 @@ mod tests {
         local
     }
 
+    const BACKUP_TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.who-secret.sig";
+
     #[tokio::test(flavor = "multi_thread")]
     async fn three_members_are_read_with_their_names_and_never_see_the_reader() {
         let (relay_origin, port, _relaying) = relay(None).await;
         let ana = named("  Ana\u{202E} ");
         ana.set_room(Some("Kitchen".to_string()));
+        // Ana holds a backup relay and says so, link and token: the reader
+        // must neither show it nor dial it.
+        ana.set_backups_said(vec![format!("https://backup.example.com:4444/room?jwt={BACKUP_TOKEN}")]);
         let bo = named("Bo");
         bo.set_camera(false);
         bo.set_mic(false);
@@ -503,6 +508,9 @@ mod tests {
         assert_eq!((bo.name.as_deref(), bo.camera, bo.mic), (Some("Bo"), Some(false), Some(false)));
         assert_eq!(people[2].name, None);
         assert_eq!(crate::who::text(&people), format!("3 people\nAna\nBo\n{}\n", crate::name::short(&id('c'))));
+        for said in [crate::who::text(&people), crate::who::json(&people), format!("{people:?}")] {
+            assert!(!said.contains(BACKUP_TOKEN) && !said.contains("backup.example.com") && !said.contains("4444"), "{said}");
+        }
 
         // Long enough for anything the reader had announced to have arrived.
         tokio::time::sleep(Duration::from_millis(500)).await;

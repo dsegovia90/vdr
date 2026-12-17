@@ -13,12 +13,18 @@
 //! the interface works out in one place and hands the join at the same time:
 //! a change here reaches the running call at once, with no rejoin.
 //!
+//! **The switch for backups others announce** is a setting, shown wherever
+//! the section is. Off, the join lets go of every backup someone announced,
+//! passes none on, keeps no new one and leaves them out of the invite we
+//! copy. The list shows what the join uses, so they leave it too; a line
+//! says how many the room still keeps for when it is turned back on.
+//!
 //! **How each session is doing is sampled off the page**, once a second
 //! while the window is open, and sent only on a change: any message wakes
 //! the page, and a woken page repaints the whole window.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -27,10 +33,11 @@ use dioxus_native::prelude::*;
 use super::super::connect::copy_to_clipboard;
 use super::super::keys::{KeyFocus, SettingsPanel};
 use super::super::{Button, Size};
-use super::Heading;
+use super::updates::Switch;
+use super::{Heading, Row as SettingRow};
 use crate::channel::use_channel;
 use crate::net::backup::{self, Reach};
-use crate::net::{BackupEdit, Backups, PeerStats, RemoteStatus};
+use crate::net::{BackupEdit, Backups, Participant, PeerStats, RemoteStatus};
 use crate::recent::RecentRooms;
 
 /// How often the list looks at how each backup's session is doing.
@@ -94,10 +101,32 @@ fn said(tag: &str, reach: Option<Reach>, carrying: Option<&str>) -> (&'static st
 }
 
 /// Where a backup came from, in words.
-fn origin(told_by: Option<&str>) -> String {
-    match told_by {
-        None => "From a link".to_string(),
-        Some(id) => format!("Announced by {}", crate::name::short(id)),
+///
+/// The short id comes first and always: a name is only what they call
+/// themselves, and it is known only while they are in the call.
+fn origin(told_by: Option<&str>, name: Option<&str>) -> String {
+    match (told_by, name) {
+        (None, _) => "From a link".to_string(),
+        (Some(id), Some(name)) => format!("Announced by {} ({name})", crate::name::short(id)),
+        (Some(id), None) => format!("Announced by {}", crate::name::short(id)),
+    }
+}
+
+/// What the poller samples: each backup's session by tag, the backup our
+/// media goes through, and the names of the people here, by id.
+type Sample = (BTreeMap<String, Reach>, Option<String>, BTreeMap<String, String>);
+
+/// The people here, for the poller's thread: signals are not `Send`.
+#[derive(Clone, Default)]
+struct Roster(Arc<Mutex<People>>);
+
+/// Everyone here by id, with where their name is read.
+type People = Vec<(String, Arc<PeerStats>)>;
+
+/// One slot for the component's life, so the same slot is the same prop.
+impl PartialEq for Roster {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -107,6 +136,16 @@ fn origin(told_by: Option<&str>) -> String {
 fn forgotten(heard: u64, now: u64) -> Option<String> {
     let at = heard.saturating_add(backup::EXPIRES);
     (at.saturating_sub(now) < WARN_BEFORE).then(|| format!("Forgotten on {} unless heard again", crate::recent::date(at)))
+}
+
+/// What the list says while announced backups are switched off and the room
+/// keeps `kept` of them: they are not lost, only not used.
+fn set_aside(kept: usize) -> Option<String> {
+    match kept {
+        0 => None,
+        1 => Some("1 backup relay announced by others is kept for this room but not used while that is off.".to_string()),
+        n => Some(format!("{n} backup relays announced by others are kept for this room but not used while that is off.")),
+    }
 }
 
 /// One row's worth, read out of the list so no guard is held while
@@ -134,6 +173,7 @@ pub fn BackupRelays(
     backups: Backups,
     recent: Signal<RecentRooms>,
     status: Signal<RemoteStatus>,
+    participants: Signal<Vec<Participant>>,
     me: String,
     open: bool,
 ) -> Element {
@@ -141,7 +181,12 @@ pub fn BackupRelays(
     let mut notice = use_signal(|| Option::<Notice>::None);
     // A refused removal, under the row it was for.
     let mut row_notice = use_signal(|| Option::<(String, &'static str)>::None);
-    let reach = use_signal(|| (BTreeMap::<String, Reach>::new(), Option::<String>::None));
+    let reach = use_signal(Sample::default);
+    let roster = use_hook(Roster::default);
+    if let Ok(mut slot) = roster.0.lock() {
+        *slot = super::network::roster_of(&participants.read());
+    }
+    let mut announced = use_signal(|| local.announced_backups());
     let focus = use_context::<KeyFocus>();
     let panel = use_context::<SettingsPanel>();
 
@@ -194,6 +239,7 @@ pub fn BackupRelays(
     let room = (backups.room)();
     let place = situation(&status.read(), room.as_deref());
     let now = crate::recent::now();
+    let (states, carrying, names) = reach.read().clone();
     let rows: Vec<Row> = backups
         .listed
         .read()
@@ -201,14 +247,23 @@ pub fn BackupRelays(
         .map(|kept| Row {
             tag: kept.tag(),
             shown: kept.shown(),
-            from: origin(kept.told_by()),
+            from: origin(kept.told_by(), kept.told_by().and_then(|id| names.get(id)).map(String::as_str)),
             forgotten: forgotten(kept.heard_at(), now),
         })
         .collect();
     let remembered = room
         .as_deref()
         .is_some_and(|key| recent.read().rooms().iter().any(|entry| entry.key() == key));
-    let (states, carrying) = reach.read().clone();
+    // Kept with the room and set aside by the switch, counted only while it
+    // is off.
+    let aside = if announced() {
+        None
+    } else {
+        room.as_deref().and_then(|key| {
+            let kept = recent.read().backups_for(key, now);
+            set_aside(kept.iter().filter(|backup| backup.told_by().is_some()).count())
+        })
+    };
 
     rsx! {
         div { class: "flex flex-col",
@@ -216,11 +271,24 @@ pub fn BackupRelays(
             p { class: "text-xs text-neutral-500",
                 "Each backup is another relay the room can meet on while its relay is down, with its own token. A backup only some members can reach splits the room unless someone hosts."
             }
+            SettingRow {
+                title: "Use backup relays the room announces",
+                first: true,
+                description: "Everyone in the room tells the others the backup relays that work for them, link and token, so that someone who joined with an older link can use them too. Anyone in the room can announce any relay, and with this on you connect to it: that relay sees your address and the room's presence, and can receive your video. Off, you use only backups from a link, pass none on, and leave announced ones out of the invites you copy.",
+                Switch {
+                    on: announced(),
+                    onclick: move |_| {
+                        let next = !*announced.peek();
+                        announced.set(next);
+                        backups.announced.call(next);
+                    },
+                }
+            }
             if let Some(text) = why_none(place) {
                 p { class: "mt-3 text-sm text-neutral-400", "{text}" }
             } else {
                 if open {
-                    ReachPoller { local: local.clone(), reach }
+                    ReachPoller { local: local.clone(), roster: roster.clone(), reach }
                 }
                 div { class: "mt-3 flex flex-row items-center gap-2",
                     input {
@@ -269,6 +337,9 @@ pub fn BackupRelays(
                 }
                 if rows.is_empty() {
                     p { class: "mt-3 text-sm text-neutral-500", "None yet: the room meets only on its relay." }
+                }
+                if let Some(text) = aside {
+                    p { class: "mt-2 text-xs text-neutral-500", "{text}" }
                 }
                 for row in rows {
                     div { key: "{row.tag}", class: "mt-2 flex flex-row items-center gap-3 border-t border-neutral-800 pt-2",
@@ -331,7 +402,7 @@ pub fn BackupRelays(
                                     .rooms()
                                     .iter()
                                     .find(|entry| entry.key() == key)
-                                    .map(|entry| entry.invite(me.as_deref()));
+                                    .map(|entry| entry.invite(me.as_deref(), local.announced_backups()));
                                 if let Some(invite) = invite {
                                     copy_to_clipboard(&invite);
                                 }
@@ -345,18 +416,18 @@ pub fn BackupRelays(
     }
 }
 
-/// Samples how each backup's session is doing and which carries our media,
-/// once a second for as long as it is mounted, and writes `reach` only on a
+/// Samples how each backup's session is doing, which carries our media and
+/// what the people here are called, once a second for as long as it is mounted, and writes `reach` only on a
 /// change. Mounted only while the window is open.
 #[component]
-fn ReachPoller(local: Arc<PeerStats>, reach: Signal<(BTreeMap<String, Reach>, Option<String>)>) -> Element {
+fn ReachPoller(local: Arc<PeerStats>, roster: Roster, reach: Signal<Sample>) -> Element {
     let stop = use_hook(|| Arc::new(AtomicBool::new(false)));
     use_drop({
         let stop = stop.clone();
         move || stop.store(true, Ordering::Relaxed)
     });
     let mut reach = reach;
-    let tx = use_channel(move |next: (BTreeMap<String, Reach>, Option<String>)| {
+    let tx = use_channel(move |next: Sample| {
         if *reach.peek() != next {
             reach.set(next);
         }
@@ -365,7 +436,7 @@ fn ReachPoller(local: Arc<PeerStats>, reach: Signal<(BTreeMap<String, Reach>, Op
         let spawned = std::thread::Builder::new().name("backup-relays".into()).spawn(move || {
             let mut sent = None;
             loop {
-                let next = sampled(&local);
+                let next = sampled(&local, &roster);
                 if sent.as_ref() != Some(&next) {
                     if tx.unbounded_send(next.clone()).is_err() {
                         return;
@@ -385,13 +456,17 @@ fn ReachPoller(local: Arc<PeerStats>, reach: Signal<(BTreeMap<String, Reach>, Op
     rsx! {}
 }
 
-/// Each backup's session by tag, and the backup our media goes through.
-fn sampled(local: &PeerStats) -> (BTreeMap<String, Reach>, Option<String>) {
+fn sampled(local: &PeerStats, roster: &Roster) -> Sample {
     let carrying = match local.sending() {
         Some(crate::net::arrival::Sending::Backup(tag)) => Some(tag),
         _ => None,
     };
-    (local.backup_reach(), carrying)
+    let names = roster
+        .0
+        .lock()
+        .map(|people| people.iter().filter_map(|(id, stats)| Some((id.clone(), stats.name()?))).collect())
+        .unwrap_or_default();
+    (local.backup_reach(), carrying, names)
 }
 
 #[cfg(test)]
@@ -443,8 +518,19 @@ mod tests {
         assert_eq!(forgotten(heard, heard + backup::EXPIRES - WARN_BEFORE - 1), None);
         let soon = forgotten(heard, heard + backup::EXPIRES - WARN_BEFORE + 1).unwrap();
         assert_eq!(soon, format!("Forgotten on {} unless heard again", crate::recent::date(heard + backup::EXPIRES)));
-        assert_eq!(origin(None), "From a link");
-        assert!(origin(Some(&"a".repeat(64))).starts_with("Announced by "));
+        assert_eq!(origin(None, None), "From a link");
+        assert_eq!(origin(None, Some("Ana")), "From a link");
+        let id = "a".repeat(64);
+        let short = crate::name::short(&id);
+        assert_eq!(origin(Some(&id), None), format!("Announced by {short}"));
+        assert_eq!(origin(Some(&id), Some("Ana")), format!("Announced by {short} (Ana)"));
+    }
+
+    #[test]
+    fn backups_set_aside_by_the_switch_are_counted_in_words() {
+        assert_eq!(set_aside(0), None);
+        assert!(set_aside(1).unwrap().starts_with("1 backup relay announced by others is kept"));
+        assert!(set_aside(3).unwrap().starts_with("3 backup relays announced by others are kept"));
     }
 
     #[test]
@@ -454,7 +540,7 @@ mod tests {
         let row = Row {
             tag: kept.tag(),
             shown: kept.shown(),
-            from: origin(kept.told_by()),
+            from: origin(kept.told_by(), None),
             forgotten: forgotten(kept.heard_at(), 2),
         };
         let mut said_texts = vec![row.tag, row.shown, row.from, row.forgotten.unwrap_or_default()];

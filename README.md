@@ -103,7 +103,10 @@ dials them beside the room's relay and carries on through the first one when
 the relay is down, returning once it is back. During a call in a room, the
 Topology tab in the settings window lists them, adds one from a pasted link,
 removes one, and copies the room's invite with them in it; a change reaches
-the running call at once.
+the running call at once. Members also tell each other the backups that work
+for them, so someone who joined with an older link picks them up during the
+call; the Topology tab can turn that off (see `docs/settings.md` for what it
+exposes).
 
 An `iroh://` relay needs no certificate, no DNS name and no open port: it
 works from behind a home router. Everyone finds the relay through iroh's

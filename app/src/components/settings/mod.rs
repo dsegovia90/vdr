@@ -87,7 +87,7 @@ impl Tab {
             // to fit above them (see `topology`).
             Tab::Topology => rsx! {
                 topology::TopologyTab { local: local.clone(), participants, me: me.clone(), open }
-                backups::BackupRelays { local, backups, recent, status, me, open }
+                backups::BackupRelays { local, backups, recent, status, participants, me, open }
             },
             Tab::Experimental => rsx! { experimental::ExperimentalTab {} },
             Tab::About => rsx! { about::AboutTab {} },
