@@ -18,6 +18,25 @@
     }
 }
 
+/* No border unless a utility asks for one. Preflight's `border: 0 solid`
+   leaves every element a solid, zero-width border in `currentColor`, and
+   blitz paints that edge by edge whenever the box is rounded: its corner
+   split divides one border width by the other, 0/0, so every rounded
+   element without a border handed the renderer a NaN path on every paint
+   (vello drops it and warns, about a thousand times a second in a call
+   with video). `none` skips the edges. Every border width utility sets its
+   own style (`border-style: var(--tw-border-style)`), so they are
+   unaffected. A rounded box with a border on some sides only still gives
+   NaN at some corners; a test in `main.rs` keeps class strings from
+   asking for one. */
+@layer base {
+    *,
+    ::before,
+    ::after {
+        border-style: none;
+    }
+}
+
 /* Blitz shows the hand only where `cursor` is set or over a link; it gives
    buttons the arrow by default, which reads as "not clickable". */
 @layer base {
