@@ -4967,6 +4967,7 @@ mod socket_tests {
             arrivals.more(30, &format!("the second host lost {who} when the relay stopped")).await;
         }
         let relay = relay_again(port).await;
+        let back = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(15);
         for (me, local, _, _) in &guests {
             while local.sending() != Some(Sending::Relay) {
@@ -4976,11 +4977,19 @@ mod socket_tests {
         }
         // Well past the move, its overlap and the grace.
         tokio::time::sleep(MOVE_OVERLAP + super::super::super::grace::GRACE + Duration::from_secs(1)).await;
+        // Frames still arriving, then no gap since the relay came back as
+        // long as the one after which `follow` replaces a stranded read. Not
+        // a count in a fixed window: that measures how fast a debug build on
+        // a loaded machine encodes and decodes two cameras, not whether the
+        // read is stranded. A stranded read either stays silent, failing the
+        // wait, or is rescued only after a gap of at least `STALLED`, failing
+        // the second check.
+        let stalled = super::super::super::follow::STALLED;
         for (who, (_, _, arrivals)) in &views {
-            let from = arrivals.count();
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let got = arrivals.count() - from;
-            assert!(got >= 30, "the second host got {got} of {who}'s frames in 2 s after the guests moved back");
+            arrivals.more(30, &format!("the second host stopped getting {who}'s frames after the guests moved back")).await;
+            let gap = arrivals.longest_gap(back);
+            eprintln!("{who}: longest gap since the relay came back {gap:?}");
+            assert!(gap < stalled, "the second host went {gap:?} without {who}'s frames after the relay came back");
         }
         drop(relay);
     }
