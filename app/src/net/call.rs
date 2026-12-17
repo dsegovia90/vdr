@@ -1451,11 +1451,15 @@ async fn run(
             Peering::Join(url) => doors.hosts(&crate::recent::identity(url)),
             _ => Vec::new(),
         };
-        // Its backup relays, likewise: other relays the room can meet on.
-        let backups = match &peering {
-            Peering::Join(url) => doors.backups(&crate::recent::identity(url)),
-            _ => Vec::new(),
+        // Its backup relays, likewise: other relays the room can meet on,
+        // watched, because the Topology tab changes them during the call.
+        // Read from the watch itself, so what the join starts with and what
+        // it hears as news are one sequence.
+        let mut backups_watch = match &peering {
+            Peering::Join(url) => Some(doors.watch_backups(&crate::recent::identity(url))),
+            _ => None,
         };
+        let backups: Vec<url::Url> = backups_watch.as_ref().map(|watch| watch.borrow().clone()).unwrap_or_default();
         let several = dials_several(&peering);
         // Where what we hear about hosts goes: only a join has a remembered
         // room to keep them with, and a join over several sessions also dials
@@ -1621,6 +1625,17 @@ async fn run(
                     bounce: crate::args::Args::get().bounce,
                     learned: learned.take().unwrap_or_else(|| futures_channel::mpsc::unbounded().1),
                     dials_below: alongside.is_some(),
+                    backups: backups_watch.take().unwrap_or_else(|| tokio::sync::watch::channel(Vec::new()).1),
+                    reached: {
+                        let room = crate::recent::identity(url);
+                        let to = hosts.clone();
+                        Box::new(move |tag: &str| {
+                            let _ = to.unbounded_send(HostNews::BackupUp {
+                                room: room.clone(),
+                                tag: tag.to_string(),
+                            });
+                        })
+                    },
                 })
             }
             Peering::Listen => {
@@ -2106,6 +2121,7 @@ async fn run(
         // Out of the room, our media goes nowhere.
         local.set_sending(None);
         local.set_held(Vec::new());
+        local.set_backup_reach(std::collections::BTreeMap::new());
         local.set_meets_at(None);
         // Aborting the loop above stops the per-participant tasks with it, but
         // the tiles are the interface's and have to be taken down by name.
@@ -3587,6 +3603,9 @@ pub(crate) enum HostNews {
     },
     /// `id` said it hosted the room and has now said it does not.
     Stopped { room: String, id: String },
+    /// Our session to the backup relay tagged `tag` came up: it still
+    /// works, so the room's record of it is refreshed. Never adds one.
+    BackupUp { room: String, tag: String },
 }
 
 /// Where a presence reader reports the hosts it hears: the room's identity
@@ -5027,6 +5046,7 @@ mod presence_tests {
             .map(|news| match news {
                 HostNews::Heard { door, .. } => ("heard", door),
                 HostNews::Stopped { .. } => ("stopped", String::new()),
+                HostNews::BackupUp { tag, .. } => ("backup up", tag),
             })
             .collect()
     }

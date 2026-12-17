@@ -179,6 +179,64 @@ pub struct Remote {
     pub transcription: Arc<crate::transcribe::switch::Transcription>,
     /// The tool socket: programs following the transcript and posting back.
     pub tools: Arc<crate::tools::server::Tools>,
+    /// The room's backup relays, as the Topology tab lists and changes them.
+    pub(crate) backups: Backups,
+}
+
+/// What the Topology tab holds of the backup relays of the room we are in.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Backups {
+    /// The identity of the room this join is in (`recent::identity`), from
+    /// the decision to join until the attempt ends; `None` outside a join
+    /// on a relay.
+    pub(crate) room: Signal<Option<String>>,
+    /// The backup relays this join uses, as last handed to it. Each holds
+    /// its token: shown only through `Backup::shown` and its tag.
+    pub(crate) listed: Signal<Vec<backup::Backup>>,
+    /// Adds or removes one, for the room in `room`, and hands the join the
+    /// new set at once.
+    pub(crate) edit: Callback<BackupEdit, Result<BackupDone, backup::Refused>>,
+}
+
+/// A change to the room's backup relays, asked for on the Topology tab.
+/// Carries a link and its token: no `Debug`.
+pub(crate) enum BackupEdit {
+    /// A link as pasted.
+    Add(String),
+    /// A backup by its tag.
+    Remove(String),
+}
+
+/// What was done: which backup, and whether a link for it was replaced.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackupDone {
+    pub(crate) tag: String,
+    pub(crate) replaced: bool,
+}
+
+/// The backup relays a join on the room `key` uses, worked out afresh and
+/// handed to it through `doors`; returned for the Topology tab's list.
+///
+/// **The one way the set changes**, here or anywhere: the invite's backups
+/// still waiting to be kept (`waiting`), then those the room keeps, each
+/// relay once, and only those [`backup::usable`] while the switch for
+/// announced ones is `announced_on`. Whatever adds to a room's backups (the
+/// tab, an invite, the room's presence) changes `rooms.json` or `waiting`
+/// and then calls this, so the switch and the removals are honoured in one
+/// place and the call never decides what to dial.
+pub(crate) fn refresh_backups(
+    key: &str,
+    recent: &RecentRooms,
+    waiting: &[(String, backup::Backup)],
+    doors: &door::Doors,
+    announced_on: bool,
+) -> Vec<backup::Backup> {
+    let invited = waiting.iter().filter(|(room, _)| room == key).map(|(_, backup)| backup);
+    let kept = recent.backups_for(key, crate::recent::now());
+    let used = backup::in_use(invited, &kept, announced_on);
+    let urls = used.iter().filter_map(|backup| url::Url::parse(backup.link()).ok()).collect();
+    doors.set_backups(key.to_string(), urls);
+    used
 }
 
 /// Starts whichever remote path the command line asked for.
@@ -214,9 +272,30 @@ pub fn use_remote() -> Remote {
     // Not a signal, because nothing on screen reads it.
     let waiting: Rc<RefCell<Vec<(String, crate::recent::Host)>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
     // The same for the backup relays an invite lists: kept with the room
-    // once it is remembered, and nothing else done with them yet.
+    // once it is remembered, and dialled by the join meanwhile.
     let waiting_backups: Rc<RefCell<Vec<(String, backup::Backup)>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    // Ourselves, as our own tile shows us and as the room is told. Made
+    // here rather than with the rest, so the backups' refresh below can read
+    // its switch.
+    let local = use_hook(|| Arc::new(PeerStats::default()));
+    let mut room = use_signal(|| Option::<String>::None);
+    let listed = use_signal(Vec::<backup::Backup>::new);
+    // Hands the join the backups it should hold now, and lists them, for
+    // the room it is in. Every change to a room's backups ends here.
+    let refresh: Rc<dyn Fn(&str)> = Rc::new({
+        let doors = doors.clone();
+        let waiting_backups = waiting_backups.clone();
+        let local = local.clone();
+        move |key: &str| {
+            let used = refresh_backups(key, &recent.peek(), &waiting_backups.borrow(), &doors, local.announced_backups());
+            let mut listed = listed;
+            if room.peek().as_deref() == Some(key) && *listed.peek() != used {
+                listed.set(used);
+            }
+        }
+    });
     let settled = use_channel({
+        let refresh = refresh.clone();
         let doors = doors.clone();
         let waiting = waiting.clone();
         let waiting_backups = waiting_backups.clone();
@@ -260,6 +339,9 @@ pub fn use_remote() -> Remote {
                         list.heard_backup(&key, backup, now);
                     }
                 });
+                // Moved from waiting to kept: the same set, unless keeping
+                // them pushed one out past the cap.
+                refresh(&key);
             }
         }
     });
@@ -267,6 +349,7 @@ pub fn use_remote() -> Remote {
     // when the room is in it; the call sends only changes, so this is rare.
     let heard = use_channel({
         let waiting = waiting.clone();
+        let refresh = refresh.clone();
         move |news: HostNews| match news {
             HostNews::Heard { room, id, door, told_by } => {
                 let now = crate::recent::now();
@@ -285,6 +368,17 @@ pub fn use_remote() -> Remote {
                 let known = recent.peek().rooms().iter().any(|entry| entry.key() == room);
                 if known {
                     crate::recent::change(&mut recent, |list| list.forget(&room, &id));
+                }
+            }
+            // At most hourly per backup (`backup::REFRESHED_AFTER`), so a
+            // session that flaps does not rewrite the file each time.
+            HostNews::BackupUp { room, tag } => {
+                let now = crate::recent::now();
+                if recent.peek().backup_due(&room, &tag, now) {
+                    crate::recent::change(&mut recent, |list| {
+                        list.backup_reached(&room, &tag, now);
+                    });
+                    refresh(&room);
                 }
             }
         }
@@ -320,6 +414,10 @@ pub fn use_remote() -> Remote {
         // be a second thing to keep in step.
         if let RemoteStatus::Idle { me: bound } = &next {
             me.set(Some(bound.clone()));
+        }
+        // The attempt is over: its room's backups are nothing to change now.
+        if matches!(next, RemoteStatus::Ended | RemoteStatus::Failed { .. }) && room.peek().is_some() {
+            room.set(None);
         }
         // The label check drops a late arrival from a room already cancelled
         // in favour of another.
@@ -360,7 +458,7 @@ pub fn use_remote() -> Remote {
         // it from here on, and the flag turns it on for a run, unsaved.
         audio.set_keep_open(saved.keeps_mic_open() || crate::args::Args::get().keep_mic_open);
         let metrics = Arc::new(Metrics::default());
-        let local = Arc::new(PeerStats::default());
+        let local = local.clone();
         // Our name, as last saved or as this run was told; the Profile tab
         // changes it from here on.
         let name = crate::args::Args::get().name.as_deref().or(saved.name.as_deref());
@@ -379,6 +477,9 @@ pub fn use_remote() -> Remote {
         // Whether a join keeps a spare offer of our media; the flag wins
         // either way for its run, and the Topology tab changes it.
         local.set_spare_route(crate::args::Args::get().spare_route.unwrap_or(saved.keeps_spare_route()));
+        // Whether backups others announce are used; the flag wins either way
+        // for its run. Read only on this side (`backup::usable`).
+        local.set_announced_backups(crate::args::Args::get().announced_backups.unwrap_or(saved.uses_announced_backups()));
         // The camera and microphone as launched. Our entry starts "on" for
         // both, and only a click changes it, so without this a camera started
         // off was announced as on, and so was a microphone that `--no-audio`
@@ -395,8 +496,13 @@ pub fn use_remote() -> Remote {
             let waiting = waiting.clone();
             let waiting_backups = waiting_backups.clone();
             let local = local.clone();
+            let refresh = refresh.clone();
             move |peering: Peering| -> Peering {
-                let Peering::Join(url) = peering else { return peering };
+                let mut room = room;
+                let Peering::Join(url) = peering else {
+                    room.set(None);
+                    return peering;
+                };
                 let crate::recent::Invite {
                     link: url,
                     hosts: invited,
@@ -416,17 +522,6 @@ pub fn use_remote() -> Remote {
                     }
                 }
                 doors.set_hosts(key.clone(), hosts);
-                // Its backup relays: what the invite lists, then what the
-                // room has kept, each relay once. An invite's link for a
-                // relay is the newest heard, so it wins.
-                let mut relays: Vec<url::Url> = Vec::new();
-                for kept in backups.iter().chain(&recent.peek().backups_for(&key, crate::recent::now())) {
-                    let Ok(url) = url::Url::parse(kept.link()) else { continue };
-                    if !relays.iter().any(|known| backup::identity(known) == backup::identity(&url)) {
-                        relays.push(url);
-                    }
-                }
-                doors.set_backups(key.clone(), relays);
                 {
                     let mut waiting = waiting.borrow_mut();
                     // A new decision: what an earlier attempt left is stale.
@@ -436,6 +531,13 @@ pub fn use_remote() -> Remote {
                     waiting_backups.clear();
                     waiting_backups.extend(backups.into_iter().map(|backup| (key.clone(), backup)));
                 }
+                // Its backup relays: what the invite lists, then what the
+                // room has kept, each relay once. An invite's link for a
+                // relay is the newest heard, so it wins.
+                if room.peek().as_deref() != Some(key.as_str()) {
+                    room.set(Some(key.clone()));
+                }
+                refresh(&key);
                 if local.host_rooms() {
                     let door = recent.peek().door_for(&key).map(Ok).unwrap_or_else(door::fresh);
                     match door {
@@ -550,7 +652,76 @@ pub fn use_remote() -> Remote {
         // the call thread sees the two in the order they were pressed.
         let cancel = Callback::new(move |()| {
             chosen.set(None);
+            room.set(None);
             let _ = decide.unbounded_send(Peering::Idle);
+        });
+        // The Topology tab's add and remove: `rooms.json` (or, for a room
+        // not remembered yet, what waits to be kept with it), then the join.
+        let edit = Callback::new({
+            let waiting_backups = waiting_backups.clone();
+            let local = local.clone();
+            let refresh = refresh.clone();
+            move |edit: BackupEdit| -> Result<BackupDone, backup::Refused> {
+                let Some(key) = room.peek().clone() else { return Err(backup::Refused::NoRoom) };
+                let known = recent.peek().rooms().iter().any(|entry| entry.key() == key);
+                let now = crate::recent::now();
+                let done = match edit {
+                    BackupEdit::Add(link) => {
+                        let link = link.trim();
+                        // Against what the join uses, which for a room not
+                        // remembered yet is what waits to be kept.
+                        let used = listed.peek().clone();
+                        if let Some(refusal) = backup::refused(link, &key, &used) {
+                            return Err(refusal);
+                        }
+                        let tag = if known {
+                            let mut added = Err(backup::Refused::NoRoom);
+                            crate::recent::change(&mut recent, |list| added = list.add_backup(&key, link, now));
+                            added?.0
+                        } else {
+                            let main = url::Url::parse(&key).map_err(|_| backup::Refused::NoRoom)?;
+                            let backup = backup::Backup::new(link, &main, None, now).ok_or(backup::Refused::StrayParts)?;
+                            backup.tag()
+                        };
+                        // The invite's link for this relay would win over the
+                        // one just pasted: the pasted one is newer.
+                        {
+                            let mut waiting = waiting_backups.borrow_mut();
+                            waiting.retain(|(room, backup)| !(*room == key && backup.tag() == tag));
+                            if !known {
+                                if let Ok(main) = url::Url::parse(&key) {
+                                    waiting.extend(backup::Backup::new(link, &main, None, now).map(|backup| (key.clone(), backup)));
+                                }
+                            }
+                        }
+                        let replaced = used.iter().any(|backup| backup.tag() == tag);
+                        if replaced {
+                            tracing::info!("a new link for {} of this room", backup::spoken(&tag));
+                        } else {
+                            tracing::info!("added {} to this room", backup::spoken(&tag));
+                        }
+                        BackupDone { tag, replaced }
+                    }
+                    BackupEdit::Remove(tag) => {
+                        // Our media on it, and the main relay not up: it is
+                        // all that carries the call here.
+                        let carrying = local.sending() == Some(arrival::Sending::Backup(tag.clone()));
+                        if carrying && !local.held().iter().any(|held| held == web::HELD_RELAY) {
+                            return Err(backup::Refused::CarriesTheCall);
+                        }
+                        if known {
+                            crate::recent::change(&mut recent, |list| {
+                                list.drop_backup(&key, &tag);
+                            });
+                        }
+                        waiting_backups.borrow_mut().retain(|(room, backup)| !(*room == key && backup.tag() == tag));
+                        tracing::info!("removed {} from this room", backup::spoken(&tag));
+                        BackupDone { tag, replaced: false }
+                    }
+                };
+                refresh(&key);
+                Ok(done)
+            }
         });
 
         Remote {
@@ -569,6 +740,7 @@ pub fn use_remote() -> Remote {
             transcripts,
             transcription,
             tools,
+            backups: Backups { room, listed, edit },
         }
     })
 }

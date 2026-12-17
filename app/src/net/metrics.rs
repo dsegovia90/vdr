@@ -734,6 +734,14 @@ pub struct PeerStats {
     /// on a second one. Our own entry only; the Topology tab sets it,
     /// and a join reads it as it goes.
     spare_route: AtomicBool,
+    /// Whether backup relays others announce are used, kept and passed on.
+    /// Our own entry only; read on the interface's side alone
+    /// (`backup::usable`), never by the call.
+    announced_backups: AtomicBool,
+    /// How each session of our join to a backup relay is doing, by tag. Our
+    /// own entry only; set by `sessions` as it changes, for the Topology
+    /// tab's list.
+    backup_reach: std::sync::Mutex<BTreeMap<String, super::backup::Reach>>,
     /// Where the call is, as the winning choice we heard or made; repeated
     /// in our presence while `move_calls` is on. Our own entry only.
     call_on: std::sync::Mutex<Option<super::moves::CallOn>>,
@@ -959,6 +967,8 @@ impl Default for PeerStats {
             offer: std::sync::Mutex::new(None),
             move_calls: AtomicBool::new(false),
             spare_route: AtomicBool::new(true),
+            announced_backups: AtomicBool::new(true),
+            backup_reach: std::sync::Mutex::new(BTreeMap::new()),
             call_on: std::sync::Mutex::new(None),
             hosts_room: AtomicBool::new(false),
             link: std::sync::Mutex::new(None),
@@ -1479,6 +1489,31 @@ impl PeerStats {
 
     pub fn set_spare_route(&self, on: bool) {
         self.spare_route.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether backup relays others announce are used. Meaningful on our
+    /// own entry; on unless turned off, as the setting is.
+    pub fn announced_backups(&self) -> bool {
+        self.announced_backups.load(Ordering::Relaxed)
+    }
+
+    pub fn set_announced_backups(&self, on: bool) {
+        self.announced_backups.store(on, Ordering::Relaxed);
+    }
+
+    /// How each session to a backup relay is doing, by tag: never a link.
+    /// Empty outside a join.
+    pub fn backup_reach(&self) -> BTreeMap<String, super::backup::Reach> {
+        self.backup_reach.lock().map(|reach| reach.clone()).unwrap_or_default()
+    }
+
+    /// Whether it changed.
+    pub(super) fn set_backup_reach(&self, reach: BTreeMap<String, super::backup::Reach>) -> bool {
+        self.backup_reach.lock().is_ok_and(|mut slot| {
+            let changed = *slot != reach;
+            *slot = reach;
+            changed
+        })
     }
 
     /// Where the call is, as we follow it: the host's endpoint id, `None`

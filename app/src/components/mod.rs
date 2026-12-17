@@ -32,7 +32,7 @@ pub use connect::ConnectRow;
 pub use microphone::MicControl;
 pub use participant::ParticipantVideo;
 pub use recent::RecentRoomList;
-pub use settings::SettingsModal;
+pub(crate) use settings::SettingsModal;
 use settings::{UpdateBanner, Updates, use_updates_provider};
 pub use signal::SignalBars;
 pub use stats::StatsRow;

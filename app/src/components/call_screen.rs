@@ -706,6 +706,9 @@ pub fn CallScreen() -> Element {
             participants: remote.participants,
             me: remote.me.read().clone().unwrap_or_default(),
             audio: remote.audio.clone(),
+            backups: remote.backups,
+            recent: remote.recent,
+            status: remote.status,
         }
         }
     }
