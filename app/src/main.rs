@@ -62,9 +62,11 @@ fn main() {
 /// wrong on someone else's machine left no evidence to send back -- which is
 /// exactly where echo turned up.
 ///
-/// `vello_common` only at `error`: it warns "A path contains NaN" about 1,300
-/// times a second on every build so far, which would bury everything else in
-/// the file. Present on master too; quietened here rather than fixed.
+/// `vello_common` only at `error`: it warns "A path contains NaN" once per
+/// path it drops, on every paint, which would bury everything else in the
+/// file. The cause it had, a rounded box with no border, is gone (see
+/// `tailwind.css`), but a rounded box with a border on some sides only would
+/// bring it back at the rate of the video.
 const DEFAULT_LOG: &str = "warn,vdr=info,moq_audio=info,vello_common=error";
 
 /// How many earlier runs' logs are kept beside the current one.
@@ -178,6 +180,49 @@ fn App() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blitz paints a rounded box's border edge by edge, and the split at a
+    /// corner divides the corner's two border widths. Both zero is why
+    /// `tailwind.css` makes `none` the default border style; a vertical side
+    /// bordered and the horizontal one not still yields NaN, which vello
+    /// drops with a warning on every paint. So no class string may put
+    /// `rounded` with a border on some sides only.
+    #[test]
+    fn no_rounded_box_has_a_border_on_some_sides_only() {
+        let css = include_str!("../tailwind.css");
+        assert!(css.contains("border-style: none;"), "the default border style is gone from tailwind.css");
+
+        let one_sided = |class: &str| {
+            let class = class.rsplit(':').next().unwrap_or(class);
+            let Some(rest) = class.strip_prefix("border-") else { return false };
+            let mut parts = rest.splitn(2, '-');
+            let side = parts.next().unwrap_or("");
+            let width = parts.next();
+            ["t", "r", "b", "l", "x", "y", "s", "e"].contains(&side)
+                && width.is_none_or(|w| w.starts_with(|c: char| c.is_ascii_digit() || c == '['))
+        };
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for literal in text.split('"').skip(1).step_by(2) {
+                        let classes: Vec<&str> = literal.split_whitespace().collect();
+                        let rounded = classes.iter().any(|class| class.rsplit(':').next().is_some_and(|c| c.starts_with("rounded")));
+                        if rounded && classes.iter().any(|class| one_sided(class)) {
+                            found.push(format!("{}: {literal}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "rounded with a one-sided border: {found:#?}");
+        assert!(one_sided("border-l-2") && one_sided("hover:border-t") && !one_sided("border-transparent") && !one_sided("border-2"));
+    }
 
     #[test]
     fn the_last_three_runs_are_kept() {
