@@ -1,5 +1,6 @@
-//! The room as a picture, the Topology tab's content: relays as squares,
-//! people as circles (a host-coloured ring on those who can host), and a
+//! The room as a picture, the Topology tab's content: relays as squares
+//! (a backup relay's framed twice), people as circles (a host-coloured ring
+//! on those who can host), and a
 //! line for every link: white while media travels on it, either way, grey
 //! while it is held with nothing on it, dashed while it is only assumed.
 //! Which way media travels is shown by motion: short white dashes drift
@@ -107,6 +108,11 @@ impl Drawing {
     /// redraws.
     fn moves(&self) -> bool {
         self.lines.iter().any(|line| line.moving)
+    }
+
+    /// Whether a backup relay is drawn, which is when the legend names one.
+    fn has_backup(&self) -> bool {
+        self.dots.iter().any(|dot| dot.kind == Kind::Backup)
     }
 }
 
@@ -410,7 +416,7 @@ fn draw(drawing: &Drawing, width: u32, height: u32, scale: f64) -> (Scene, Scene
         let size = dot.place.size * side;
         let faded = |colour: Color, alpha: f32| colour.with_alpha(if dot.dim { alpha * DIMMED } else { alpha });
         match dot.kind {
-            Kind::Relay => {
+            Kind::Relay | Kind::Backup => {
                 let square = Rect::from_center_size(centre, (size, size));
                 let edge = square.inset(-0.5 * scale);
                 if dot.lonely {
@@ -422,6 +428,14 @@ fn draw(drawing: &Drawing, width: u32, height: u32, scale: f64) -> (Scene, Scene
                 } else {
                     scene.fill(Fill::NonZero, Affine::IDENTITY, faded(RELAY, 1.0), None, &square);
                     scene.stroke(&Stroke::new(scale), Affine::IDENTITY, faded(RELAY_EDGE, 1.0), None, &edge);
+                }
+                // A backup: the same square with a second frame inside, so
+                // it reads as a relay, another one. Not a colour: the host
+                // colour means "can host" and the badges' colours are health.
+                // Not dashed: a dashed edge is a relay nobody reaches.
+                if dot.kind == Kind::Backup && size > 7.0 * scale {
+                    let inner = square.inset(-2.5 * scale);
+                    scene.stroke(&Stroke::new(scale), Affine::IDENTITY, faded(RELAY_EDGE, 1.0), None, &inner);
                 }
             }
             Kind::Participant => {
@@ -549,9 +563,9 @@ fn gather(me: &str, local: &PeerStats, roster: &[(String, Arc<PeerStats>)]) -> W
 }
 
 /// The model for this tick: the made-up room of `--fake-web`, or the real one.
-fn model(fake: Option<(usize, usize)>, tick: u64, me: &str, local: &PeerStats, roster: &[(String, Arc<PeerStats>)]) -> Web {
+fn model(fake: Option<(usize, usize, usize)>, tick: u64, me: &str, local: &PeerStats, roster: &[(String, Arc<PeerStats>)]) -> Web {
     match fake {
-        Some((participants, relays)) => web_layout::fake(participants, relays, tick),
+        Some((participants, relays, backups)) => web_layout::fake_with(participants, relays, backups, tick),
         None => gather(me, local, roster),
     }
 }
@@ -567,6 +581,8 @@ fn label(node: &web::Node) -> String {
             None if web::is_unnamed(&node.id) => "Unnamed relay".to_string(),
             None => format!("Relay {}", crate::name::short(&node.id)),
         },
+        // By its tag alone: the node never holds a link.
+        Kind::Backup => crate::net::backup::spoken(&node.id),
     }
 }
 
@@ -596,11 +612,12 @@ fn ways(now: &Web, flows: &[&web::Flow]) -> String {
 
 fn details(now: &Web, at: usize) -> Details {
     let node = &now.nodes[at];
-    let what = match node.kind {
-        Kind::Relay => "Relay",
-        Kind::Participant => "Participant",
+    let mut first = match node.kind {
+        Kind::Relay => format!("Relay: {} \u{b7} {}", label(node), crate::name::short(&node.id)),
+        Kind::Participant => format!("Participant: {} \u{b7} {}", label(node), crate::name::short(&node.id)),
+        // Its label is its tag already, and a short id of a tag is no id.
+        Kind::Backup => format!("Backup relay: {}", label(node)),
     };
-    let mut first = format!("{what}: {} \u{b7} {}", label(node), crate::name::short(&node.id));
     if node.kind == Kind::Participant {
         first.push_str(if node.can_host { " \u{b7} can host" } else { " \u{b7} does not host" });
     }
@@ -655,12 +672,63 @@ fn details(now: &Web, at: usize) -> Details {
         }
         lines.push((second, false));
     }
+    match node.kind {
+        Kind::Backup => lines.push((backup_line(now, at), false)),
+        Kind::Relay => {
+            if let Some(line) = nobody_reaches(now, at) {
+                lines.push((line, true));
+            }
+        }
+        Kind::Participant => {}
+    }
     if let Some(shown) = &node.health {
         let mut said = health_lines(shown);
         said.append(&mut lines);
         lines = said;
     }
     Details { first, lines }
+}
+
+/// Who uses a backup relay: how many hold a session to it (a line of any
+/// kind to someone), and how many say their media goes there.
+fn backup_line(now: &Web, at: usize) -> String {
+    let id = &now.nodes[at].id;
+    let holding = now
+        .edges
+        .iter()
+        .filter_map(|edge| match (&edge.from, &edge.to) {
+            (from, to) if from == id => Some(to),
+            (from, to) if to == id => Some(from),
+            _ => None,
+        })
+        .filter_map(|other| now.index_of(other))
+        .filter(|&other| now.nodes[other].kind == Kind::Participant)
+        .count();
+    let sending = now.nodes.iter().filter(|node| node.says == Some(at)).count();
+    let hold = match holding {
+        1 => "1 holds a session to it".to_string(),
+        n => format!("{n} hold a session to it"),
+    };
+    let send = match sending {
+        1 => "1 sends through it".to_string(),
+        n => format!("{n} send through it"),
+    };
+    format!("{hold}, {send}")
+}
+
+/// For a relay nobody reaches while a backup carries the room's media: that
+/// it is out of the picture and which backup took over.
+fn nobody_reaches(now: &Web, at: usize) -> Option<String> {
+    let id = &now.nodes[at].id;
+    if now.edges.iter().any(|edge| &edge.from == id || &edge.to == id) {
+        return None;
+    }
+    let carrying: Vec<String> = (0..now.nodes.len())
+        .filter(|&backup| now.nodes[backup].kind == Kind::Backup)
+        .filter(|&backup| now.flows.iter().any(|flow| flow.between().contains(&backup)))
+        .map(|backup| label(&now.nodes[backup]))
+        .collect();
+    (!carrying.is_empty()).then(|| format!("Nobody reaches it now; media goes through {}.", carrying.join(", ")))
 }
 
 /// What the map says about a node's health, each line with whether it is
@@ -864,6 +932,7 @@ pub(super) fn RoomMap(local: Arc<PeerStats>, participants: Signal<Vec<Participan
     let mut animate = use_signal(|| Settings::load().animates_map());
     let drawing = drawing_of(&now, &places, &shown, chosen_at, animate());
     let lonely = drawing.dots.iter().any(|dot| dot.lonely);
+    let backed = drawing.has_backup();
     let judged = drawing.dots.iter().any(|dot| dot.health.is_some());
 
     let window = use_hook(try_consume_context::<Arc<dyn Window>>);
@@ -934,7 +1003,10 @@ pub(super) fn RoomMap(local: Arc<PeerStats>, participants: Signal<Vec<Participan
         n if chosen_at.is_some() => Some(format!("{n} idle lines hidden: showing {focus}'s and every one carrying media.")),
         n => Some(format!("{n} idle lines hidden: showing {focus} own and every one carrying media. Click someone to see theirs.")),
     };
-    let faked = fake.map(|(participants, relays)| format!("A made-up room (--fake-web): {participants} people, {relays} relays."));
+    let faked = fake.map(|(participants, relays, backups)| match backups {
+        0 => format!("A made-up room (--fake-web): {participants} people, {relays} relays."),
+        _ => format!("A made-up room (--fake-web): {participants} people, {relays} relays, {backups} backup relays."),
+    });
 
     rsx! {
         // Square by the pane's width, up to 560 px, and no taller than the
@@ -1047,6 +1119,14 @@ pub(super) fn RoomMap(local: Arc<PeerStats>, participants: Signal<Vec<Participan
             div { class: "flex flex-row items-center gap-1.5",
                 div { class: "h-0 w-6 shrink-0 border-t border-dashed border-neutral-600" }
                 span { "dashed: assumed" }
+            }
+            if backed {
+                div { class: "flex flex-row items-center gap-1.5",
+                    div { class: "flex h-2.5 w-2.5 shrink-0 items-center justify-center border border-neutral-300 bg-neutral-700",
+                        div { class: "h-1 w-1 border border-neutral-300" }
+                    }
+                    span { "backup relay" }
+                }
             }
             if lonely {
                 div { class: "flex flex-row items-center gap-1.5",
@@ -1446,6 +1526,87 @@ mod tests {
         let held = canvas.borrow_mut();
         assert!(!paint.animating_at(at(5_016)));
         drop(held);
+    }
+
+    /// Everything the map says of a node, and what the label over it says.
+    fn said_of(web: &web::Web, at: usize) -> Vec<String> {
+        let about = details(web, at);
+        let mut said = vec![label(&web.nodes[at]), about.first];
+        said.extend(about.lines.into_iter().map(|(line, _)| line));
+        said
+    }
+
+    #[test]
+    fn a_backup_is_named_by_its_tag_and_never_a_link() {
+        let web = web_layout::fake_with(12, 1, 2, 0);
+        let at = web.index_of("relay:b0c00001").unwrap();
+        assert_eq!(label(&web.nodes[at]), "backup b0c00001");
+        let about = details(&web, at);
+        assert_eq!(about.first, "Backup relay: backup b0c00001");
+        // Its verdict first, as any node's, then who uses it.
+        assert_eq!(about.lines[0], ("As seen from here: good.".to_string(), false));
+        assert!(about.lines.iter().any(|(line, _)| line.ends_with("hold a session to it, 0 send through it")), "{:?}", about.lines);
+        for phase in [0, 12] {
+            let web = web_layout::fake_with(12, 1, 2, phase);
+            let tags: Vec<&str> = web.nodes.iter().filter(|node| node.kind == Kind::Backup).map(|node| node.id.as_str()).collect();
+            assert_eq!(tags.len(), 2);
+            for at in 0..web.nodes.len() {
+                for text in said_of(&web, at) {
+                    assert!(!text.contains("://") && !text.contains("jwt") && !text.contains('?'), "{text}");
+                    assert!(tags.iter().all(|tag| !text.contains(tag)), "said by its tag, not as one: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn who_holds_and_sends_through_a_backup_is_counted() {
+        let web = web_layout::fake_with(12, 1, 2, 12);
+        let at = web.index_of("relay:b0c00001").unwrap();
+        let line = backup_line(&web, at);
+        // Eleven left (the older build cannot follow), all holding it, and
+        // all but those whose media goes through a host sending to it.
+        let sending = web.nodes.iter().filter(|node| node.says == Some(at)).count();
+        assert!(sending > 1);
+        assert_eq!(line, format!("11 hold a session to it, {sending} send through it"));
+    }
+
+    #[test]
+    fn a_main_relay_nobody_reaches_says_which_backup_took_over() {
+        let fallen = web_layout::fake_with(12, 1, 2, 12);
+        let relay = fallen.index_of("relay-00").unwrap();
+        let about = details(&fallen, relay);
+        assert!(about.lines.contains(&("Nobody reaches it now; media goes through backup b0c00001.".to_string(), true)), "{:?}", about.lines);
+        // Not while it carries, and not for a relay nobody reaches with no
+        // backup carrying.
+        let steady = web_layout::fake_with(12, 1, 2, 0);
+        assert!(details(&steady, steady.index_of("relay-00").unwrap()).lines.iter().all(|(line, _)| !line.starts_with("Nobody reaches")));
+        let people = vec![web::Person { id: "a".repeat(64), me: true, via: Some(crate::net::arrival::Sending::Relay), ..web::Person::default() }];
+        let relays = vec![web::Relay { id: web::RELAY_ID.to_string(), name: None }, web::Relay { id: "spare".to_string(), name: None }];
+        let web = web::build(&people, &relays, Some(web::RELAY_ID));
+        assert_eq!(nobody_reaches(&web, web.index_of("spare").unwrap()), None);
+    }
+
+    #[test]
+    fn a_backup_is_a_relay_framed_twice_and_in_the_legend() {
+        let web = web_layout::fake_with(12, 1, 1, 0);
+        let places = web_layout::layout(&web, None);
+        let drawing = drawing_of(&web, &places, &web_layout::shown_edges(&web, None), None, true);
+        assert!(drawing.has_backup());
+        let at = web.index_of("relay:b0c00001").unwrap();
+        assert!(!drawing.dots[at].lonely, "held by people, so reached");
+        // Its square drawn as a relay's, with one more frame.
+        let mut plain = drawing.clone();
+        for dot in &mut plain.dots {
+            dot.health = None;
+        }
+        let mut relay = plain.clone();
+        relay.dots[at].kind = Kind::Relay;
+        assert_eq!(draw(&plain, 400, 400, 2.0).1.commands.len(), draw(&relay, 400, 400, 2.0).1.commands.len() + 1);
+        // No backups, no legend entry.
+        let web = web_layout::fake(12, 1, 0);
+        let places = web_layout::layout(&web, None);
+        assert!(!drawing_of(&web, &places, &web_layout::shown_edges(&web, None), None, true).has_backup());
     }
 
     /// `text` with every number that has a fraction or an exponent rounded

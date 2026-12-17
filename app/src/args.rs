@@ -41,6 +41,7 @@
 //! vdr --show-routes                       # border hosts' videos, brighter while they carry the call
 //! vdr --no-spare-route                    # no spare offer beside the one in use (--spare-route: one)
 //! vdr --fake-web 100,50                   # the Topology tab's room map draws a made-up room of 100 people, 50 relays
+//! vdr --fake-web 12,1,2                   # ... of 12 people, 1 relay and 2 backup relays
 //! vdr --who team --json                   # who is in a room, printed, then exit; no window (see `who`)
 //! vdr --transcribe-file a.wav --transcribe-model m.gguf  # a recording's text, printed, then exit; no window (see `transcribe::cli`)
 //! vdr --ephemeral --transcribe m.gguf     # transcribe the call from the start, for testing: a model id (downloaded) or a .gguf file
@@ -307,9 +308,9 @@ pub struct Args {
     /// run compares the two.
     pub spare_route: Option<bool>,
     /// Draw a made-up room on the Topology tab's map in place of the real
-    /// one (`--fake-web <people>,<relays>`): for looking at a big room
-    /// without gathering a hundred people. Changes nothing else.
-    pub fake_web: Option<(usize, usize)>,
+    /// one (`--fake-web <people>,<relays>[,<backups>]`): for looking at a
+    /// big room without gathering a hundred people. Changes nothing else.
+    pub fake_web: Option<(usize, usize, usize)>,
     /// Transcribe from the start, for testing (`--transcribe <model id or
     /// .gguf path>`); a model id must be downloaded already. The setting
     /// that does this for people is not here yet.
@@ -457,7 +458,7 @@ impl Args {
                 "--fake-web" => match args.next().as_deref().map(fake_web_counts) {
                     Some(Ok(counts)) => fake_web = Some(counts),
                     Some(Err(error)) => tracing::error!("--fake-web {error}"),
-                    None => tracing::error!("--fake-web needs <people>,<relays>, e.g. 100,50"),
+                    None => tracing::error!("--fake-web needs <people>,<relays>[,<backups>], e.g. 100,50 or 12,1,2"),
                 },
                 // Read by `settings::data_dir` from the raw arguments, since
                 // the log opens before this parser runs; only skipped here.
@@ -512,19 +513,32 @@ impl Args {
 /// for; more would only test the layout's last resort.
 const FAKE_PEOPLE_MAX: usize = 500;
 const FAKE_RELAYS_MAX: usize = 100;
+/// As many backups as a room keeps, which is as many as the map draws.
+const FAKE_BACKUPS_MAX: usize = crate::net::web::BACKUPS_DRAWN;
 
-/// `--fake-web`'s value: `<people>,<relays>`, at least one person (us).
-fn fake_web_counts(text: &str) -> Result<(usize, usize), String> {
-    let (people, relays) = text.split_once(',').ok_or_else(|| format!("{text:?} is not <people>,<relays>"))?;
+/// `--fake-web`'s value: `<people>,<relays>[,<backups>]`, at least one
+/// person (us), no backups unless said.
+fn fake_web_counts(text: &str) -> Result<(usize, usize, usize), String> {
+    let shape = || format!("{text:?} is not <people>,<relays>[,<backups>]");
+    let mut counts = text.split(',');
+    let (Some(people), Some(relays)) = (counts.next(), counts.next()) else { return Err(shape()) };
+    let backups = counts.next();
+    if counts.next().is_some() {
+        return Err(shape());
+    }
     let people: usize = people.trim().parse().map_err(|_| format!("{people:?} is not a number of people"))?;
     let relays: usize = relays.trim().parse().map_err(|_| format!("{relays:?} is not a number of relays"))?;
+    let backups: usize = match backups {
+        Some(backups) => backups.trim().parse().map_err(|_| format!("{backups:?} is not a number of backup relays"))?,
+        None => 0,
+    };
     if people == 0 {
         return Err("needs at least one person: you".to_string());
     }
-    if people > FAKE_PEOPLE_MAX || relays > FAKE_RELAYS_MAX {
-        return Err(format!("draws at most {FAKE_PEOPLE_MAX} people and {FAKE_RELAYS_MAX} relays"));
+    if people > FAKE_PEOPLE_MAX || relays > FAKE_RELAYS_MAX || backups > FAKE_BACKUPS_MAX {
+        return Err(format!("draws at most {FAKE_PEOPLE_MAX} people, {FAKE_RELAYS_MAX} relays and {FAKE_BACKUPS_MAX} backup relays"));
     }
-    Ok((people, relays))
+    Ok((people, relays, backups))
 }
 
 #[cfg(test)]
@@ -556,10 +570,12 @@ mod tests {
     }
 
     #[test]
-    fn fake_web_is_two_counts() {
-        assert_eq!(fake_web_counts("100,50"), Ok((100, 50)));
-        assert_eq!(fake_web_counts("1, 0"), Ok((1, 0)));
-        for bad in ["x,1", "1", "1,", ",1", "0,3", "-1,2", "1,2,3", "501,1", "1,101"] {
+    fn fake_web_is_two_counts_and_maybe_backups() {
+        assert_eq!(fake_web_counts("100,50"), Ok((100, 50, 0)));
+        assert_eq!(fake_web_counts("1, 0"), Ok((1, 0, 0)));
+        assert_eq!(fake_web_counts("12,1,2"), Ok((12, 1, 2)));
+        assert_eq!(fake_web_counts("3,1, 4"), Ok((3, 1, 4)));
+        for bad in ["x,1", "1", "1,", ",1", "0,3", "-1,2", "501,1", "1,101", "1,2,5", "1,2,x", "1,2,", "1,2,3,4"] {
             assert!(fake_web_counts(bad).is_err(), "{bad}");
         }
     }
