@@ -34,6 +34,14 @@ With `--stats <file>`, the sender's `"link": true` line carries
 viewer's line for that sender (`"peer": <id>`) carries the received `fps` and
 `camera`.
 
+Each viewer's line also carries what the node verdicts in the viewer's own
+`"link": true` line (`nodes`) are made of on its side: `q`, its own view of
+that sender as the connection report has it (`good`, `held`, `poor` or
+`unknown`; `null` with the report switched off or before the first view),
+and `node`, the node that sender's media reaches it through (`relay`, a
+backup's `relay:<8 hex>` tag or a host's id, as `nodes` names them; `null`
+when it comes straight from them or the route is not read yet).
+
 ## Moving a call between the relay and hosts
 
 - `--move-calls` turns on the *Move the call* switch for that run, unsaved.
