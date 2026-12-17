@@ -217,6 +217,31 @@ on a relay it says why there is nothing to list.
 A backup only some members can reach splits the room when the relay is down,
 unless someone hosts.
 
+**Use backup relays the room announces** (on by default). Everyone in the room
+tells the others, in their presence, the backup relays that work for them,
+with the full link and its token, so that someone who joined with an older
+link, or was never handed a backup, can use them during the call: the app
+keeps such a backup with the room and dials it at once, shown as *Announced
+by* someone. Everyone in the room, and every relay that carries the room's
+presence, can read those links and tokens.
+
+- **Anyone in the room can announce any relay, and with this switch on you
+  connect to it: that relay then sees your address and the room's presence,
+  and can receive your video.** The app accepts this so that a room can move
+  to a backup without everyone holding a fresh invite.
+- An announced backup only fills a free place: it never replaces one the room
+  already uses, and one added from a link outranks announced ones when the
+  room keeps four. Of two tokens announced for one relay, the one that runs
+  out later is kept.
+- A backup you removed stays removed, whoever announces it. Removing it here
+  does not remove it for anyone else: to take a backup away from the whole
+  room, its relay has to stop accepting its token.
+- Off, the call lets go of announced backups at once, keeps no new one,
+  announces none it learned from others, and leaves them out of the invites
+  you copy; the list then shows only backups from a link, with a line saying
+  how many announced ones the room still keeps for when you turn it back on.
+  Turned on during a call, it takes in at once what was announced meanwhile.
+
 ## Experimental
 
 A switch per feature still being tried out; they may change or go away.

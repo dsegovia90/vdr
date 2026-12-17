@@ -78,5 +78,6 @@ It reads the relay only. A room hosted by a person (`--host`, or a link with
 `door=`) is refused with status 2, because the host's app counts every
 connection as a guest, on its Network tab and its own tile, so it would be
 seen. For the same reason it does not fall back to a room's saved hosts when
-the relay is down: that run answers `1`. Over `http(s)` it needs no key; over
+the relay is down: that run answers `1`. Nor does it dial, keep or print a
+room's backup relays, saved or announced in someone's presence. Over `http(s)` it needs no key; over
 `iroh://` it uses a fresh random key for that run, never your app's.
