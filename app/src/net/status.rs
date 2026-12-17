@@ -149,29 +149,40 @@ impl RemoteStatus {
     }
 }
 
-/// Which ways into a room are up: the relay, how many hosts, and whether we
-/// serve it ourselves. Only counts and ids-free words, so nothing secret can
-/// reach the status line through it.
+/// Which ways into a room are up: the relay, how many backup relays, how
+/// many hosts, and whether we serve it ourselves. Only counts and words, so
+/// nothing secret (a backup's link, a door) can reach the status line through
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Via {
     pub relay: bool,
+    pub backups: usize,
     pub hosts: usize,
     pub hosting: bool,
 }
 
-/// Said after the room's name: ", on the relay and 1 host, hosting".
+/// Said after the room's name: ", on the relay and 1 host, hosting", or
+/// ", on a backup relay; the relay is unreachable".
 impl fmt::Display for Via {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hosts = match self.hosts {
             1 => "1 host".to_string(),
             n => format!("{n} hosts"),
         };
-        match (self.relay, self.hosts) {
-            (true, 0) => write!(f, ", on the relay")?,
-            (true, _) => write!(f, ", on the relay and {hosts}")?,
-            (false, 0) => write!(f, "; the relay is unreachable")?,
-            (false, 1) => write!(f, ", through a host; the relay is unreachable")?,
-            (false, _) => write!(f, ", through {hosts}; the relay is unreachable")?,
+        let backups = match self.backups {
+            1 => "a backup relay".to_string(),
+            n => format!("{n} backup relays"),
+        };
+        match (self.relay, self.backups, self.hosts) {
+            (true, 0, 0) => write!(f, ", on the relay")?,
+            (true, 0, _) => write!(f, ", on the relay and {hosts}")?,
+            (true, _, 0) => write!(f, ", on the relay and {backups}")?,
+            (true, _, _) => write!(f, ", on the relay, {backups} and {hosts}")?,
+            (false, 0, 0) => write!(f, "; the relay is unreachable")?,
+            (false, 0, 1) => write!(f, ", through a host; the relay is unreachable")?,
+            (false, 0, _) => write!(f, ", through {hosts}; the relay is unreachable")?,
+            (false, _, 0) => write!(f, ", on {backups}; the relay is unreachable")?,
+            (false, _, _) => write!(f, ", on {backups} and {hosts}; the relay is unreachable")?,
         }
         if self.hosting {
             write!(f, ", hosting")?;
@@ -207,11 +218,23 @@ mod tests {
     use super::*;
 
     fn said(relay: bool, hosts: usize, hosting: bool) -> String {
+        said_with(relay, 0, hosts, hosting)
+    }
+
+    fn said_with(relay: bool, backups: usize, hosts: usize, hosting: bool) -> String {
         RemoteStatus::InRoom {
             room: "room team on localhost".to_string(),
-            via: Some(Via { relay, hosts, hosting }),
+            via: Some(Via { relay, backups, hosts, hosting }),
         }
         .to_string()
+    }
+
+    #[test]
+    fn a_room_on_a_backup_relay_says_so_in_words() {
+        assert_eq!(said_with(false, 1, 0, false), "In room team on localhost, on a backup relay; the relay is unreachable");
+        assert_eq!(said_with(false, 2, 1, false), "In room team on localhost, on 2 backup relays and 1 host; the relay is unreachable");
+        assert_eq!(said_with(true, 1, 0, false), "In room team on localhost, on the relay and a backup relay");
+        assert_eq!(said_with(true, 1, 2, true), "In room team on localhost, on the relay, a backup relay and 2 hosts, hosting");
     }
 
     #[test]

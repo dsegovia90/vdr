@@ -65,6 +65,9 @@ pub enum Arrival {
 pub enum Sending {
     /// To the room's relay.
     Relay,
+    /// To one of the room's backup relays, by its tag (`backup::tag`): the
+    /// main relay is not there. Never its link.
+    Backup(String),
     /// To a host, by endpoint id: the relay is not there, or the call was
     /// moved to that host (both reach `sessions`' pick the same way).
     Host(String),

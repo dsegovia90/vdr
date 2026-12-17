@@ -400,10 +400,16 @@ focus.
   People section appear. Both fields are read leniently (`quality::lenient_*`),
   because one parse error in a presence document ends listening to that peer.
 - **`via` and `held` in presence are said always, behind no switch**: where
-  our media goes (`"relay"`, `"guests"`, or a host's endpoint id) and the
-  sessions we hold (hosts by id only, never a door, plus `"relay"` while the
-  session to where the room meets is up; at most `web::HELD_MAX`). A peer
-  that says neither is drawn with an assumed line to the meeting place. They are what the Topology tab's map of the room is built
+  our media goes (`"relay"`, `"guests"`, a backup relay's tag
+  `relay:<8 hex>`, or a host's endpoint id) and the sessions we hold (hosts
+  by id only, never a door, backups by tag only, never a link, plus
+  `"relay"` while the session to where the room meets is up; at most
+  `web::HELD_MAX`). A peer that says neither is drawn with an assumed line to
+  the meeting place. **A backup is not drawn yet**: someone on one is drawn
+  exactly as someone who says nothing, which is also how a build without
+  backups reads them (its `lenient_via` makes the tag nothing said and its
+  `lenient_held` drops it; both pinned in `web.rs`), and a backup's health
+  verdict lands on no node. They are what the Topology tab's map of the room is built
   from (`net/web.rs`), so they go out at once when they change, in the
   announcer's existing poll, not at the clock refresh. Read leniently and
   cleaned with the sender's id, like `seen`. **"relay" means wherever the room
@@ -424,6 +430,21 @@ focus.
   read off its presence going, which is also what our only link to it
   failing looks like, so a host that left is let go only once its session has
   ended. Never on a bounce: the leave comes from past the attendance grace.
+- **A room's backup relays are dialled beside its main relay, as relays**
+  (`net/backup.rs`, `net/sessions.rs`): from the invite link and the room's
+  entry in `rooms.json`, never from presence yet. The order everyone shares is
+  the main relay, the backups by tag, then the hosts by id (`backup::Way`),
+  so when the main relay is down everyone meets on the first backup they all
+  reach, and the spare sits on the first backup while the main relay
+  carries. A backup has no door and no host's price, and the quiet detector
+  judges it as it judges the main relay (its own doubling hold), so a backup
+  that freezes while carrying is left too. Its link, with its own token, is
+  dialled only to it: never sent to another relay, logged (the log says
+  `backup <8 hex>`) or shown. A member with an older link (no backups) is on
+  the main relay only, so with the main relay down it is absent: a partition
+  with no host, accepted. A move of the call (`moved`, `--bounce`) is only to
+  a host or the main relay; while the call is on a backup, a move to a host
+  we hold goes there, and otherwise the backup keeps it.
 - **Which way media travels on each link comes from `routes.json`**, a
   track of its own in the control broadcast beside presence, **asked for only
   while someone has the map open** (the Topology tab, with the settings
@@ -644,7 +665,7 @@ focus.
 | `rates.rs` | the last minute of what each outgoing stream sent, and the Network tab's chart scale |
 | `net/quality.rs` | the connection report's wire shape, rounding and cleaning, what good/held/poor mean, the grid's `blame`, a peer's report history |
 | `net/report.rs` | gathers our report from `Metrics` and each peer's entry, once a second from the attendance loop |
-| `net/health.rs` | each node's health (the relay, each host), measured only: our sessions' round trip, loss on the way up and traffic over a few seconds, receivers' views credited to the node a sender goes through, a verdict (good, held, sluggish, unknown) that one person's network cannot make, its log and `--stats` forms, and `Shown`, the verdict rounded for the Topology tab's map, which gets it only while open; nothing in presence or in routing (pure) |
+| `net/health.rs` | each node's health (the relay, each backup relay, each host), measured only: our sessions' round trip, loss on the way up and traffic over a few seconds, receivers' views credited to the node a sender goes through, a verdict (good, held, sluggish, unknown) that one person's network cannot make, its log and `--stats` forms, and `Shown`, the verdict rounded for the Topology tab's map, which gets it only while open; nothing in presence or in routing (pure) |
 | `transcribe/engine.rs` | the speech runtime, the only code touching `transcribe-cpp`: load a model file, 16 kHz mono samples to text, at most four threads, Metal on a Mac, the processor check. `Send`, not `Sync`: one per worker thread |
 | `transcribe/worker.rs` | the transcriber: `Transcriber` (on with a model, off, status, listeners of lines, posts and status, counts; `post` hands a program's post to the listeners and nothing else), one worker thread with one loaded model, freed when off; each turn-on a generation, so nothing from an old one gets out; a short lone word kept as a line unless the model doubted it (counted, `doubt.rs`); `--transcribe` |
 | `transcribe/doubt.rs` | which short lines are the model's invention: a word or two from under two seconds of audio whose least sure token is under a floor; only for a model that gives a confidence, which Parakeet does and Moonshine does not (0.62 unless the dial in that model's row of the Experimental tab says otherwise; `Model::confident` says which models have one, saved in hundredths as `transcribe_floor`; 0 drops nothing); the measurements behind it; the dial's steps (pure) |
@@ -673,14 +694,14 @@ focus.
 | `net/call.rs` | a call over iroh + MoQ: rooms on a relay, direct calls, hosting a room (`--host`), presence |
 | `net/follow.rs` | reading what a peer offers (video, voice, screen) for as long as they are here: follows the catalog, asks again for a broadcast whose read ended (at once once it has closed, backing off while it stays open), and replaces a video player that delivers nothing for `STALLED` while their camera is said to be on |
 | `net/grace.rs` | withdrawals waiting out their grace, per person and strand (presence, camera, screen): which are a change of route and which a leave (pure) |
-| `net/sessions.rs` | every join: the relay and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
+| `net/sessions.rs` | every join: the main relay, its backup relays and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
 | `net/arrival.rs` | through whom each person's video arrives, read off its route's hop chain, and where ours goes, for the log and the host borders on tiles (`read` and `through` are pure) |
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
 | `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry, with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
 | `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports and every health verdict included) |
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure) |
-| `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links, not yet dialled: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link, the order of ways in (`Way`), newest heard wins, expiry, removed ones staying removed, caps (pure) |
+| `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link (and how a log line says it), the order of ways in (`Way`), newest heard wins, expiry, removed ones staying removed, caps (pure) |
 | `net/audio.rs` | the audio half: Opus out, each peer's voice in, echo cancelled |
 | `net/share.rs` | screen sharing: capture and its own broadcast |
 | `net/loopback.rs` | the in-process H.264 round trip |

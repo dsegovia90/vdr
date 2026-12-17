@@ -1013,6 +1013,8 @@ fn fake_room(participants: usize, relays: usize, tick: u64) -> FakeRoom {
                 Some(Sending::Guests) => Some(Vec::new()),
                 // Some older builds' media is reported, so their guessed
                 // line is confirmed; the rest stay guessed.
+                // The made-up room has no backup relays.
+                Some(Sending::Backup(_)) => None,
                 None if s % 22 == 7 => None,
                 None => Some(on_relay(vec![Hop::Venue])),
             };
