@@ -1448,6 +1448,87 @@ mod tests {
         drop(held);
     }
 
+    /// `text` with every number that has a fraction or an exponent rounded
+    /// to nine places, and quoted strings left alone (an id's hex can read
+    /// as a number). The layout's sines and cosines come from the system's
+    /// maths library, which need not agree to the last bit on every
+    /// platform CI runs on; nine places is far below anything drawn.
+    fn rounded(text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        while at < chars.len() {
+            let c = chars[at];
+            if c == '"' {
+                let start = at;
+                at += 1;
+                while at < chars.len() && chars[at] != '"' {
+                    at += if chars[at] == '\\' { 2 } else { 1 };
+                }
+                at = (at + 1).min(chars.len());
+                out.extend(&chars[start..at]);
+            } else if c.is_alphabetic() || c == '_' {
+                while at < chars.len() && (chars[at].is_alphanumeric() || chars[at] == '_') {
+                    out.push(chars[at]);
+                    at += 1;
+                }
+            } else if c.is_ascii_digit() || (c == '-' && chars.get(at + 1).is_some_and(char::is_ascii_digit)) {
+                let start = at;
+                at += 1;
+                while at < chars.len()
+                    && (chars[at].is_ascii_digit() || chars[at] == '.' || chars[at] == 'e' || (chars[at] == '-' && chars[at - 1] == 'e'))
+                {
+                    at += 1;
+                }
+                let number: String = chars[start..at].iter().collect();
+                match number.parse::<f64>() {
+                    Ok(value) if number.contains(['.', 'e']) => {
+                        let shown = format!("{value:.9}");
+                        out.push_str(if shown == "-0.000000000" { "0.000000000" } else { &shown });
+                    }
+                    _ => out.push_str(&number),
+                }
+            } else {
+                out.push(c);
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// The made-up rooms without backup relays, laid out and drawn, pinned
+    /// to a digest: drawing backups must change nothing for a room without
+    /// any. A deliberate change to the layout or the fake room changes it;
+    /// then check the picture by eye and take the new digest from the
+    /// failure.
+    #[test]
+    fn a_room_without_backups_draws_as_it_always_has() {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for participants in [1, 2, 5, 20, 100] {
+            for relays in [0, 1, 5, 50] {
+                let web = web_layout::fake(participants, relays, 0);
+                let me = web.nodes.iter().position(|node| node.me);
+                for chosen in [None, me] {
+                    let id = chosen.map(|at| web.nodes[at].id.clone());
+                    let places = web_layout::layout(&web, id.as_deref());
+                    let shown = web_layout::shown_edges(&web, id.as_deref());
+                    let drawing = drawing_of(&web, &places, &shown, chosen, true);
+                    let text = format!("{:?}", (&web, &places, &shown, &drawing));
+                    hasher.update(rounded(&text).as_bytes());
+                }
+            }
+        }
+        let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(digest, "329445f074094a52fe69fd40e3aba86d6c6d11bb402c7b56acffdeaab4aa89ee");
+    }
+
+    #[test]
+    fn rounding_leaves_strings_and_whole_numbers_alone() {
+        assert_eq!(rounded(r#"Place { x: 0.1234567891234, y: -1e-12, n: 7, id: "9e37.5" }"#), r#"Place { x: 0.123456789, y: 0.000000000, n: 7, id: "9e37.5" }"#);
+        assert_eq!(rounded("relay_2: 3.5e2"), "relay_2: 350.000000000");
+    }
+
     #[test]
     fn the_drift_is_wall_time_so_frame_rate_does_not_change_it() {
         let web = web_layout::fake(6, 1, 0);
