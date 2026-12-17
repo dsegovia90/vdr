@@ -57,3 +57,13 @@ ms` for a tile that went and came back.
   switch off (or on) for that run without saving it, to compare the two. With
   it on, the log says where the spare is (`a spare offer on host <id>`) and
   when it takes over (`the spare on host <id> now carries our media`).
+
+## Backup relays
+
+- A backup added or removed on the Topology tab during a call is logged by
+  its tag alone, never its link: `added backup <8 hex> to this room`, then
+  `dialling backup <8 hex>, added here`; `removed backup <8 hex> from this
+  room`, then `hanging up backup <8 hex>: removed here`.
+- `--no-announced-backups` (or `--announced-backups`) sets, for that run
+  without saving it, whether backup relays others in the room announce are
+  used. Backups from a link are used either way.

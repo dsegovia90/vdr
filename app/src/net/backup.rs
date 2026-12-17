@@ -177,6 +177,27 @@ impl Backup {
     pub fn heard_at(&self) -> u64 {
         self.heard
     }
+
+    /// Whose presence told us of it, or `None` when it came in a link: an
+    /// invite, or one added on the Topology tab.
+    pub fn told_by(&self) -> Option<&str> {
+        self.told_by.as_deref()
+    }
+
+    /// What the Topology tab says it is: its host, with the port where one
+    /// was written, and its scheme, as the recent list shows the main relay.
+    /// An iroh key is cut to its first twelve characters. Never the token,
+    /// the query or the path: the path is usually the room's own name and
+    /// tells two backups apart no better than the host does.
+    pub fn shown(&self) -> String {
+        let Some(url) = self.url() else { return String::new() };
+        let host = url.host_str().unwrap_or_default();
+        let host = if url.scheme() == "iroh" && host.len() > 12 { &host[..12] } else { host };
+        match url.port() {
+            Some(port) => format!("{host}:{port} ({})", url.scheme()),
+            None => format!("{host} ({})", url.scheme()),
+        }
+    }
 }
 
 /// Relays removed from a room here, by identity: never a token.
@@ -210,7 +231,6 @@ pub fn heard(backups: &mut Vec<Backup>, dropped: &mut Dropped, backup: Backup, n
 }
 
 /// Removes the relay with this identity and remembers that it was removed.
-#[allow(dead_code)] // Its caller arrives with the list on the Topology tab.
 pub fn drop_relay(backups: &mut Vec<Backup>, dropped: &mut Dropped, identity: &str) {
     backups.retain(|backup| backup.identity() != identity);
     dropped.retain(|gone| gone != identity);
@@ -257,6 +277,146 @@ pub fn lenient_dropped<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
     let over = dropped.len().saturating_sub(DROPPED_KEPT);
     dropped.drain(..over);
     Ok(dropped)
+}
+
+// What the Topology tab adds and removes, and what a join is handed.
+
+/// Why a backup relay was not added or removed on the Topology tab. Each
+/// says what to do in words, and none quotes what was pasted: it may hold a
+/// token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    TooLong,
+    NotARelayLink,
+    /// A user name, a `#` part, no host, or an iroh link whose host is not
+    /// an endpoint id.
+    StrayParts,
+    MainRelay,
+    Already,
+    Full,
+    /// It carries the call while the main relay is unreachable: removing it
+    /// would end the call here.
+    CarriesTheCall,
+    /// Not in a room on a relay, so there is nothing to keep it with.
+    NoRoom,
+}
+
+impl Refused {
+    pub fn message(self) -> &'static str {
+        match self {
+            Refused::TooLong => "That link is too long (over 2048 characters).",
+            Refused::NotARelayLink => "Not a relay link: paste one starting with https://, http:// or iroh://.",
+            Refused::StrayParts => "This link has parts a relay link does not (a user name, or a # part), or no relay in it.",
+            Refused::MainRelay => "That is the room's own relay.",
+            Refused::Already => "Already a backup relay of this room.",
+            Refused::Full => "A room keeps at most 4 backup relays. Remove one first.",
+            Refused::CarriesTheCall => {
+                "It carries the call while the relay is unreachable. Remove it once the relay is back."
+            }
+            Refused::NoRoom => "Join a room on a relay to add backup relays to it.",
+        }
+    }
+}
+
+/// Why `link` would not be added as a backup relay of the room whose
+/// identity is `room`, already keeping `kept`; `None` when it would.
+///
+/// **It agrees with [`clean`]** on what is a link at all (a test pins it),
+/// and adds what only a room can say: its own relay, one already kept, and
+/// the cap. The cap is checked here because [`settle`] would otherwise push
+/// the oldest out without a word. The same relay with another token is no
+/// refusal: the newest link for a relay wins, as everywhere else.
+pub fn refused(link: &str, room: &str, kept: &[Backup]) -> Option<Refused> {
+    if link.len() > LINK_MAX {
+        return Some(Refused::TooLong);
+    }
+    if crate::args::relay_url(link).is_err() {
+        return Some(Refused::NotARelayLink);
+    }
+    let Some(url) = clean(link) else { return Some(Refused::StrayParts) };
+    let named = identity(&url);
+    if named == room {
+        return Some(Refused::MainRelay);
+    }
+    if kept.iter().any(|backup| backup.link == url.as_str()) {
+        return Some(Refused::Already);
+    }
+    if kept.len() >= BACKUPS_KEPT && !kept.iter().any(|backup| backup.identity() == named) {
+        return Some(Refused::Full);
+    }
+    None
+}
+
+/// Whether a backup is used while the switch for backups announced by
+/// others is `announced_on`: one from a link always, one from someone's
+/// presence only with the switch on.
+///
+/// **The one place the switch is read**, on the interface's side only:
+/// what a join is handed, what is kept from presence, and the switch's own
+/// effect all ask this, and the call thread never sees the switch.
+pub fn usable(told_by: Option<&str>, announced_on: bool) -> bool {
+    told_by.is_none() || announced_on
+}
+
+/// The backup relays a join uses: `invited` (what this join's invite
+/// listed and is not kept yet), then `kept` (what the room keeps), each
+/// relay once, the invite's link winning, and only those [`usable`] with
+/// the switch at `announced_on`.
+pub fn in_use<'a>(invited: impl IntoIterator<Item = &'a Backup>, kept: &'a [Backup], announced_on: bool) -> Vec<Backup> {
+    let mut used: Vec<Backup> = Vec::new();
+    for backup in invited.into_iter().chain(kept) {
+        if !usable(backup.told_by(), announced_on) {
+            continue;
+        }
+        let named = backup.identity();
+        if !used.iter().any(|known| known.identity() == named) {
+            used.push(backup.clone());
+        }
+    }
+    used
+}
+
+/// How long a kept backup goes before its session coming up counts as
+/// hearing it again. Its expiry is a month, so an hour loses nothing, and
+/// a session that flaps does not rewrite the rooms file each time.
+pub const REFRESHED_AFTER: u64 = 60 * 60;
+
+/// Whether the backup tagged `tag` among `backups` is due to be counted as
+/// heard at `now`, its session having come up.
+pub fn due(backups: &[Backup], tag: &str, now: u64) -> bool {
+    backups
+        .iter()
+        .any(|backup| backup.tag() == tag && now.saturating_sub(backup.heard) >= REFRESHED_AFTER)
+}
+
+/// Counts the backup tagged `tag` as heard at `now`, when [`due`]: its
+/// session came up, so it still works, and its month starts again. Never
+/// adds one, and a removed one is not in the list to be found. Whether it
+/// changed.
+pub fn reached(backups: &mut [Backup], tag: &str, now: u64) -> bool {
+    if !due(backups, tag, now) {
+        return false;
+    }
+    for backup in backups.iter_mut().filter(|backup| backup.tag() == tag) {
+        backup.heard = backup.heard.max(now);
+    }
+    true
+}
+
+/// How a join's session to one backup relay is doing, for the Topology
+/// tab's list. Whether it carries our media is said apart, by where our
+/// media goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Dialled, not up yet.
+    Dialling,
+    Up,
+    /// Up, but it said it is going away.
+    Draining,
+    /// Down, and dialled again.
+    Retrying,
+    /// It refused us, its token most likely; not dialled again this call.
+    TurnedAway,
 }
 
 #[cfg(test)]
@@ -424,6 +584,109 @@ mod tests {
         let shown = format!("{backup:?} {:?}", vec![backup.clone()]);
         assert!(!shown.contains(TOKEN) && !shown.contains("backup-secret") && !shown.contains("b.example.com"), "{shown}");
         assert!(shown.contains(&backup.tag()));
+    }
+
+    #[test]
+    fn a_link_is_refused_in_words_exactly_when_it_does_not_clean() {
+        let room = identity(&main());
+        let long = format!("https://b.example.com/team?jwt={}", "x".repeat(LINK_MAX));
+        let table: [(&str, Option<Refused>); 13] = [
+            ("https://b.example.com/team?jwt=t", None),
+            ("http://localhost:4444/team", None),
+            ("https://b.example.com/team?jwt=t&door=x", None),
+            (long.as_str(), Some(Refused::TooLong)),
+            ("ftp://b.example.com/team", Some(Refused::NotARelayLink)),
+            ("moqt://b.example.com/team", Some(Refused::NotARelayLink)),
+            ("not a link", Some(Refused::NotARelayLink)),
+            ("", Some(Refused::NotARelayLink)),
+            ("https://user@b.example.com/team", Some(Refused::StrayParts)),
+            ("https://user:pass@b.example.com/team", Some(Refused::StrayParts)),
+            ("https://b.example.com/team#here", Some(Refused::StrayParts)),
+            ("iroh://not-an-id/team", Some(Refused::StrayParts)),
+            ("iroh:///team", Some(Refused::StrayParts)),
+        ];
+        for (link, expected) in &table {
+            assert_eq!(refused(link, &room, &[]), *expected, "{link}");
+            assert_eq!(refused(link, &room, &[]).is_none(), clean(link).is_some(), "{link}: refused and clean disagree");
+        }
+        let id_link = format!("iroh://{}/team", id('c'));
+        assert_eq!(refused(&id_link, &room, &[]), None);
+    }
+
+    #[test]
+    fn the_room_says_its_own_relay_one_kept_and_the_cap() {
+        let room = identity(&main());
+        assert_eq!(refused("https://relay.example.com:443/team?jwt=other", &room, &[]), Some(Refused::MainRelay));
+        let kept: Vec<Backup> = (0..BACKUPS_KEPT).map(|n| Backup::new(&format!("https://b{n}.example.com/team?jwt=t"), &main(), None, 1).unwrap()).collect();
+        assert_eq!(refused("https://b0.example.com/team?jwt=t", &room, &kept), Some(Refused::Already));
+        assert_eq!(refused("https://b0.example.com/team?jwt=fresh", &room, &kept), None, "a new token for one kept replaces it");
+        assert_eq!(refused("https://b9.example.com/team", &room, &kept), Some(Refused::Full));
+        assert_eq!(refused("https://b9.example.com/team", &room, &kept[..3]), None);
+    }
+
+    #[test]
+    fn no_refusal_quotes_anything() {
+        for refusal in [
+            Refused::TooLong,
+            Refused::NotARelayLink,
+            Refused::StrayParts,
+            Refused::MainRelay,
+            Refused::Already,
+            Refused::Full,
+            Refused::CarriesTheCall,
+            Refused::NoRoom,
+        ] {
+            let said = refusal.message();
+            assert!(!said.is_empty() && !said.contains("jwt") && !said.contains("{"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_backup_is_shown_by_host_and_scheme_never_its_token_path_or_query() {
+        let shown = backup(&format!("https://b.example.com:4444/secret-room?jwt={TOKEN}"), 1).shown();
+        assert_eq!(shown, "b.example.com:4444 (https)");
+        assert_eq!(backup("https://b.example.com/team", 1).shown(), "b.example.com (https)");
+        let iroh = backup(&format!("iroh://{}/team?jwt={TOKEN}", id('c')), 1).shown();
+        assert_eq!(iroh, format!("{} (iroh)", &id('c')[..12]));
+        for shown in [shown, iroh] {
+            assert!(!shown.contains(TOKEN) && !shown.contains("jwt") && !shown.contains("room") && !shown.contains('?'), "{shown}");
+        }
+        assert_eq!(Backup::new("https://b.example.com/team", &main(), None, 1).unwrap().told_by(), None);
+        assert_eq!(backup("https://b.example.com/team", 1).told_by(), Some(id('a').as_str()));
+    }
+
+    #[test]
+    fn announced_backups_are_used_only_with_the_switch_on_and_linked_ones_always() {
+        assert!(usable(None, true) && usable(None, false));
+        assert!(usable(Some("someone"), true));
+        assert!(!usable(Some("someone"), false));
+        let linked = Backup::new("https://b.example.com/team?jwt=invite", &main(), None, 5).unwrap();
+        let kept = vec![
+            Backup::new("https://b.example.com/team?jwt=kept", &main(), None, 4).unwrap(),
+            backup("https://c.example.com/team", 3),
+            Backup::new("https://d.example.com/team", &main(), None, 2).unwrap(),
+        ];
+        let links = |used: Vec<Backup>| used.iter().map(|backup| backup.link().to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            links(in_use([&linked], &kept, true)),
+            ["https://b.example.com/team?jwt=invite", "https://c.example.com/team", "https://d.example.com/team"],
+            "the invite's link wins, each relay once"
+        );
+        assert_eq!(links(in_use([&linked], &kept, false)), ["https://b.example.com/team?jwt=invite", "https://d.example.com/team"]);
+        assert!(in_use([], &[], true).is_empty());
+    }
+
+    #[test]
+    fn a_session_coming_up_refreshes_a_kept_backup_at_most_hourly_and_adds_none() {
+        let mut backups = vec![backup("https://b.example.com/team", 100)];
+        let tag = backups[0].tag();
+        assert!(!reached(&mut backups, &tag, 100 + REFRESHED_AFTER - 1), "too soon");
+        assert_eq!(backups[0].heard_at(), 100);
+        assert!(due(&backups, &tag, 100 + REFRESHED_AFTER));
+        assert!(reached(&mut backups, &tag, 100 + REFRESHED_AFTER));
+        assert_eq!(backups[0].heard_at(), 100 + REFRESHED_AFTER);
+        assert!(!reached(&mut backups, "relay:00000000", 100 * REFRESHED_AFTER), "an unknown tag");
+        assert_eq!(backups.len(), 1);
     }
 
     #[test]

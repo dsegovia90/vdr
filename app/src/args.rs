@@ -40,6 +40,7 @@
 //! vdr --bounce 30                         # move it round the relay and the hosts every 30 s (10 at least)
 //! vdr --show-routes                       # border hosts' videos, brighter while they carry the call
 //! vdr --no-spare-route                    # no spare offer beside the one in use (--spare-route: one)
+//! vdr --no-announced-backups              # use only backup relays from a link, none others announce (--announced-backups: both)
 //! vdr --fake-web 100,50                   # the Topology tab's room map draws a made-up room of 100 people, 50 relays
 //! vdr --who team --json                   # who is in a room, printed, then exit; no window (see `who`)
 //! vdr --transcribe-file a.wav --transcribe-model m.gguf  # a recording's text, printed, then exit; no window (see `transcribe::cli`)
@@ -322,6 +323,11 @@ pub struct Args {
     /// (`--keep-mic-open`), as the Profile tab's switch does, without saving
     /// it, until that switch is touched.
     pub keep_mic_open: bool,
+    /// Use the backup relays others in the room announce, or not, for this
+    /// run, without saving it (`--announced-backups`,
+    /// `--no-announced-backups`). `None` leaves it to the setting, which is
+    /// on by default. Backups from a link are used either way.
+    pub announced_backups: Option<bool>,
 }
 
 impl Args {
@@ -375,6 +381,7 @@ impl Args {
         let mut transcribe = None;
         let mut tools = false;
         let mut keep_mic_open = false;
+        let mut announced_backups = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => peering = Peering::Listen,
@@ -468,6 +475,8 @@ impl Args {
                 }
                 "--tools" => tools = true,
                 "--keep-mic-open" => keep_mic_open = true,
+                "--announced-backups" => announced_backups = Some(true),
+                "--no-announced-backups" => announced_backups = Some(false),
                 "--transcribe" => match args.next() {
                     Some(value) => transcribe = Some(value),
                     None => tracing::error!("--transcribe needs a model id or a .gguf file"),
@@ -504,6 +513,7 @@ impl Args {
             transcribe,
             tools,
             keep_mic_open,
+            announced_backups,
         }
     }
 }
@@ -553,6 +563,16 @@ mod tests {
         let on = args(&["--keep-mic-open", "--no-audio"]);
         assert!(on.keep_mic_open);
         assert!(on.no_audio, "and the flags after it are still read");
+    }
+
+    #[test]
+    fn announced_backups_are_left_to_the_setting_unless_a_flag_says() {
+        let args = |list: &[&str]| Args::from_args(list.iter().map(|arg| arg.to_string()));
+        assert_eq!(args(&[]).announced_backups, None);
+        assert_eq!(args(&["--announced-backups"]).announced_backups, Some(true));
+        let off = args(&["--no-announced-backups", "--no-audio"]);
+        assert_eq!(off.announced_backups, Some(false));
+        assert!(off.no_audio, "and the flags after it are still read");
     }
 
     #[test]

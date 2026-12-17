@@ -445,6 +445,19 @@ focus.
   with no host, accepted. A move of the call (`moved`, `--bounce`) is only to
   a host or the main relay; while the call is on a backup, a move to a host
   we hold goes there, and otherwise the backup keeps it.
+  **Added or removed on the Topology tab, applied to the running join**:
+  the interface alone decides the set a join uses (`net::refresh_backups`:
+  the invite's, then the kept ones, through `backup::usable` for the switch
+  on announced ones) and hands it over `door::Doors`' watch; the join dials
+  the new ones and retires the rest make-before-break
+  (`sessions::reconcile_backups`). Anything that later adds backups
+  (presence) goes through `refresh_backups`, never to the join directly. A
+  removed relay is kept in `dropped_backups` by identity, and the backup
+  carrying the call while the main relay is unreachable cannot be removed.
+  The tab's field holds a token: it is emptied on success, when the window
+  closes and when the room changes, and no refusal quotes it. A backup's
+  session coming up refreshes its month (`HostNews::BackupUp`), at most
+  hourly, never adding one or lifting a removal.
 - **Which way media travels on each link comes from `routes.json`**, a
   track of its own in the control broadcast beside presence, **asked for only
   while someone has the map open** (the Topology tab, with the settings
@@ -657,7 +670,7 @@ focus.
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe`, `--tools` and `--keep-mic-open` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--announced-backups`, `--no-announced-backups`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe`, `--tools` and `--keep-mic-open` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap (an action is bound to a chord, or, for the subroom digits, to a modifier held with 1 to 9: one row, stored as `"join_subroom": "cmd+digit"`), which key a press is, ids a newer build left kept for saving. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |
@@ -680,7 +693,7 @@ focus.
 | `tools/server.rs` | the tool socket: `Tools` (the switch, served while transcription runs, the lock file and a stale socket, the peer check), the hub every line and post is offered to, each connection's hello, request and answer, the tab's `View` |
 | `tools/cli.rs` | `vdr --follow` and `vdr --post`: their strict command line and durations (pure), the blocking client, exit codes |
 | `transcript.rs` | the transcript panel's entries, lines and programs' posts (by when said or arrived, capped), the marked range, the copy text, whether the pane is at its bottom, each speaker's name colour (one of eight, in the order peers first speak, per join; ours stays blue) (pure); the panel (with Pause / Resume in its header) and its bar button are `components/transcript.rs` |
-| `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, its hosts and backup relays (`backups`, `dropped_backups`) and the invite that carries them, `rooms.json` (owner-only, holds room tokens and every backup's: never display or log a stored link) |
+| `recent.rs` | recent rooms: the list, pin/remove/cap, a room's identity, relative times, its hosts and backup relays (`backups`, `dropped_backups`; added, removed and refreshed by hand: `add_backup`, `drop_backup`, `backup_reached`) and the invite that carries them, `rooms.json` (owner-only, holds room tokens and every backup's: never display or log a stored link) |
 | `awake.rs` | keeps the machine awake during a call |
 | `update/` | checking for, verifying and installing a newer release: `release.rs` and `verify.rs` are pure, `fetch.rs` the network, `install.rs` the swap and restart |
 | `transcribe/models.rs` | the speech models on offer: the pinned table (URL by revision, size, SHA-256, licence, attribution line), `BASE` (the one place naming the host), file names, resume-or-restart and the server's range answer, progress throttling, the hidden `--model-list`/`--model-fetch` command line (pure) |
@@ -694,20 +707,20 @@ focus.
 | `net/call.rs` | a call over iroh + MoQ: rooms on a relay, direct calls, hosting a room (`--host`), presence |
 | `net/follow.rs` | reading what a peer offers (video, voice, screen) for as long as they are here: follows the catalog, asks again for a broadcast whose read ended (at once once it has closed, backing off while it stays open), and replaces a video player that delivers nothing for `STALLED` while their camera is said to be on |
 | `net/grace.rs` | withdrawals waiting out their grace, per person and strand (presence, camera, screen): which are a change of route and which a leave (pure) |
-| `net/sessions.rs` | every join: the main relay, its backup relays and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
+| `net/sessions.rs` | every join: the main relay, its backup relays and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids), and the backups as the interface's set changes (`Backups`, `reconcile_backups`), each backup's state for the Topology tab (`PeerStats::backup_reach`): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
 | `net/arrival.rs` | through whom each person's video arrives, read off its route's hop chain, and where ours goes, for the log and the host borders on tiles (`read` and `through` are pure) |
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
 | `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry, with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
 | `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports and every health verdict included) |
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
-| `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure) |
-| `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link (and how a log line says it), the order of ways in (`Way`), newest heard wins, expiry, removed ones staying removed, caps (pure) |
+| `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure); `Doors`, what the interface hands the call for a join (our door, the room's hosts, its backups as a watch) |
+| `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link (and how a log line says it), the order of ways in (`Way`), newest heard wins, expiry, removed ones staying removed, caps, what the Topology tab refuses and why (`refused`), how a backup is shown (`shown`), the switch on announced ones (`usable`) and the set a join uses (`in_use`) (pure) |
 | `net/audio.rs` | the audio half: Opus out, each peer's voice in, echo cancelled |
 | `net/share.rs` | screen sharing: capture and its own broadcast |
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |
 | `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included, compact view's switch), `layout.rs` (rows, share mode and compact view), `measure.rs` (the tile area's size, for compact view), `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
-| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it, a health badge on the meeting place and each host, and the readout of the selected node |
+| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `backups.rs` is the Topology tab's backup relays section (list, add field, Remove, Copy invite); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it, a health badge on the meeting place and each host, and the readout of the selected node |
 
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.

@@ -41,6 +41,10 @@
 //!
 //! Each switch sets our own entry at once and saves the setting; nothing here
 //! touches the call directly.
+//!
+//! The room's backup relays follow, as a section of this tab drawn by
+//! `backups` (the window puts it after this component), under the map for
+//! the same reason as the switches.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

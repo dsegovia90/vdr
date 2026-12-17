@@ -10,6 +10,7 @@
 //! was removed. It also keeps the open tab across a close.
 
 mod about;
+mod backups;
 mod experimental;
 mod keyboard;
 mod network;
@@ -25,7 +26,8 @@ use dioxus_native::prelude::*;
 use super::keys::{KeyFocus, SettingsPanel};
 use super::{ChartIcon, CloseIcon, FlaskIcon, InfoIcon, KeyboardIcon, PersonIcon, TopologyIcon, UpdateIcon};
 use crate::audio::Controls;
-use crate::net::{Metrics, Participant, PeerStats};
+use crate::net::{Backups, Metrics, Participant, PeerStats, RemoteStatus};
+use crate::recent::RecentRooms;
 
 pub(super) use keyboard::record;
 pub(super) use updates::{UpdateBanner, Updates, use_updates_provider};
@@ -74,13 +76,19 @@ impl Tab {
     /// while closed, and the Network and Topology tabs sample only while they
     /// can be seen.
     fn body(self, call: Call, open: bool) -> Element {
-        let Call { local, metrics, participants, me, audio } = call;
+        let Call { local, metrics, participants, me, audio, backups, recent, status } = call;
         match self {
             Tab::Profile => rsx! { profile::ProfileTab { local, audio } },
             Tab::Keyboard => rsx! { keyboard::KeyboardTab {} },
             Tab::Updates => rsx! { updates::UpdatesTab {} },
             Tab::Network => rsx! { network::NetworkTab { metrics, local, participants, me, open } },
-            Tab::Topology => rsx! { topology::TopologyTab { local, participants, me, open } },
+            // The backup relays after the map and its switches, as a
+            // section of the same tab: under the map, whose square is sized
+            // to fit above them (see `topology`).
+            Tab::Topology => rsx! {
+                topology::TopologyTab { local: local.clone(), participants, me: me.clone(), open }
+                backups::BackupRelays { local, backups, recent, status, me, open }
+            },
             Tab::Experimental => rsx! { experimental::ExperimentalTab {} },
             Tab::About => rsx! { about::AboutTab {} },
         }
@@ -96,19 +104,30 @@ struct Call {
     me: String,
     /// The microphone, whose kept-open switch the Profile tab holds.
     audio: Arc<Controls>,
+    /// The room's backup relays, which the Topology tab lists and changes.
+    backups: Backups,
+    /// Rooms joined before, for the invite the Topology tab copies.
+    recent: Signal<RecentRooms>,
+    /// What the call is doing, for what the Topology tab offers.
+    status: Signal<RemoteStatus>,
 }
 
 /// The window. `local` is our own entry, which the Profile tab names and the
 /// Network and Topology tabs switch; `metrics` the call's numbers and
 /// `participants` everyone else, which the Network and Topology tabs draw;
-/// `me` our id; `audio` the microphone, which the Profile tab switches.
+/// `me` our id; `audio` the microphone, which the Profile tab switches;
+/// `backups`, `recent` and `status` the room's backup relays, its invite and
+/// whether we are in it, which the Topology tab lists and changes.
 #[component]
-pub fn SettingsModal(
+pub(crate) fn SettingsModal(
     local: Arc<PeerStats>,
     metrics: Arc<Metrics>,
     participants: Signal<Vec<Participant>>,
     me: String,
     audio: Arc<Controls>,
+    backups: Backups,
+    recent: Signal<RecentRooms>,
+    status: Signal<RemoteStatus>,
 ) -> Element {
     let panel = use_context::<SettingsPanel>();
     let focus = use_context::<KeyFocus>();
@@ -160,7 +179,7 @@ pub fn SettingsModal(
                 }
                 // The same thumb and track as every scrolling list in the app.
                 div { class: "min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-8 py-6 [scrollbar-color:rgb(115,115,115)_rgb(38,38,38)]",
-                    {current.body(Call { local: local.clone(), metrics: metrics.clone(), participants, me: me.clone(), audio: audio.clone() }, open)}
+                    {current.body(Call { local: local.clone(), metrics: metrics.clone(), participants, me: me.clone(), audio: audio.clone(), backups, recent, status }, open)}
                 }
                 // A way out that can be seen: Esc and the backdrop close it
                 // too, but neither says so. Over the pane's corner, after it
