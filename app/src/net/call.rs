@@ -2451,7 +2451,7 @@ async fn attend(
                 note_routes(&here.chains, &here.people, &mut here.routes, &routing, in_room, &rooms.local, &me);
                 follow_all_routes(&rooms.local, &here.present, &here.people, &mut following, &inbound);
                 if let Some(file) = stats_file.as_mut() {
-                    write_stats(file, &me, &here.people, &metrics, &health);
+                    write_stats(file, &me, &rooms.local, &here.people, &metrics, &health);
                 }
                 // A share whose sharer has since said they stopped is a stop,
                 // not a change of route: its tile comes down now.
@@ -3355,6 +3355,46 @@ fn judge_nodes(
     entries
 }
 
+/// One person's line of `--stats`. `ours` is our own view of every sender,
+/// as the connection report has it, or `None` while that report is off.
+///
+/// `q` and `node` are what the node verdicts are made of on our side: the
+/// quality we credit to that sender, and the node it is credited to.
+fn peer_line(
+    t: f64,
+    me: &str,
+    peer: &str,
+    stats: &PeerStats,
+    ours: Option<&std::collections::BTreeMap<String, Seen>>,
+) -> serde_json::Value {
+    // Drained into these once a second by the reporter, just before.
+    let (p50, p95) = stats.delay_percentiles();
+    let (gaps, dry) = stats.audio_trouble();
+    let sync = stats.audio_sync();
+    let sending = stats.sending();
+    serde_json::json!({
+        "t": t, "me": me, "peer": peer,
+        "camera": stats.camera_on(), "mic": stats.mic_on(),
+        "fps": stats.video_fps(),
+        "delay_p50_ms": p50, "delay_p95_ms": p95,
+        "audio_fps": stats.take_audio_frames(),
+        "audio_gaps": gaps, "audio_dry": dry,
+        "audio_buffered_ms": sync.map(|s| s.buffered_ms),
+        "audio_buffered_min_ms": sync.map(|s| s.buffered_min_ms),
+        "audio_buffered_max_ms": sync.map(|s| s.buffered_max_ms),
+        "audio_floor_ms": sync.map(|s| s.floor_ms),
+        "audio_late_ms": sync.map(|s| s.late_ms),
+        "video_late_ms": stats.video_late_ms(),
+        "audio_rate": sync.map(|s| s.rate),
+        "audio_removed_ms": sync.map(|s| s.removed_ms),
+        "audio_skips": sync.map(|s| s.skips),
+        "audio_overflow_ms": sync.map(|s| s.overflow_ms),
+        "audio_discarded_ms": sync.map(|s| s.discarded_ms),
+        "q": ours.and_then(|ours| ours.get(peer)).map(|seen| seen.q),
+        "node": stats.arrival().as_ref().and_then(|arrival| super::health::node_of_arrival(arrival, sending.as_ref())),
+    })
+}
+
 /// Appends one second's measurements: a line per person we receive, and one
 /// for our link, with each node's health. Read by `call-report`.
 ///
@@ -3364,38 +3404,21 @@ fn judge_nodes(
 fn write_stats(
     file: &mut std::fs::File,
     me: &str,
+    local: &PeerStats,
     people: &std::collections::HashMap<String, Arc<PeerStats>>,
     metrics: &Metrics,
     health: &[super::health::Entry],
 ) {
     use std::io::Write as _;
     let t = super::metrics::wall_us() as f64 / 1e6;
+    // Our view of each sender is worked out every tick whatever the switch
+    // says (the node verdicts are judged from it), but with the connection
+    // report off it is neither published nor shown, so it is not printed
+    // either.
+    let ours = local.connection_report().then(|| local.seen());
     let mut lines = String::new();
     for (peer, stats) in people {
-        // Drained into these once a second by the reporter, just before.
-        let (p50, p95) = stats.delay_percentiles();
-        let (gaps, dry) = stats.audio_trouble();
-        let sync = stats.audio_sync();
-        let line = serde_json::json!({
-            "t": t, "me": me, "peer": peer,
-            "camera": stats.camera_on(), "mic": stats.mic_on(),
-            "fps": stats.video_fps(),
-            "delay_p50_ms": p50, "delay_p95_ms": p95,
-            "audio_fps": stats.take_audio_frames(),
-            "audio_gaps": gaps, "audio_dry": dry,
-            "audio_buffered_ms": sync.map(|s| s.buffered_ms),
-            "audio_buffered_min_ms": sync.map(|s| s.buffered_min_ms),
-            "audio_buffered_max_ms": sync.map(|s| s.buffered_max_ms),
-            "audio_floor_ms": sync.map(|s| s.floor_ms),
-            "audio_late_ms": sync.map(|s| s.late_ms),
-            "video_late_ms": stats.video_late_ms(),
-            "audio_rate": sync.map(|s| s.rate),
-            "audio_removed_ms": sync.map(|s| s.removed_ms),
-            "audio_skips": sync.map(|s| s.skips),
-            "audio_overflow_ms": sync.map(|s| s.overflow_ms),
-            "audio_discarded_ms": sync.map(|s| s.discarded_ms),
-        });
-        lines.push_str(&line.to_string());
+        lines.push_str(&peer_line(t, me, peer, stats, ours.as_ref()).to_string());
         lines.push('\n');
     }
     let aec = metrics.aec().unwrap_or_default();
@@ -6394,5 +6417,60 @@ mod grace_tests {
             assert!(Instant::now() < deadline, "their routes were still read from the old broadcast ({}) or never from the new ({})", first.2.is_used(), again.2.is_used());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod stats_line_tests {
+    use super::{PeerStats, Seen, arrival::{Arrival, Sending}, peer_line};
+    use crate::net::quality::Quality;
+    use std::collections::BTreeMap;
+
+    fn id(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    /// The analysis that reads `--stats` tells "no view yet" and "report
+    /// off" from a judged quality by the `null`, so neither may be printed
+    /// as a word.
+    #[test]
+    fn a_peer_line_carries_our_view_and_its_node_or_null() {
+        let (b, c) = (id('b'), id('c'));
+        let mut ours = BTreeMap::new();
+        ours.insert(b.clone(), Seen { q: Quality::Held, ..Seen::default() });
+
+        let through_relay = PeerStats::default();
+        through_relay.set_arrival(Some(Arrival::Relay { from: None }));
+        let line = peer_line(1.0, "me", &b, &through_relay, Some(&ours));
+        assert_eq!(line["q"], "held");
+        assert_eq!(line["node"], "relay");
+        // The fields that were there before are still there.
+        assert!(line.get("video_late_ms").is_some() && line.get("audio_discarded_ms").is_some(), "{line}");
+
+        // A sender on a backup is credited to the backup, by its tag.
+        let on_backup = PeerStats::default();
+        on_backup.set_arrival(Some(Arrival::Relay { from: None }));
+        on_backup.set_sending(Some(Sending::Backup("relay:0123abcd".into())));
+        assert_eq!(peer_line(1.0, "me", &b, &on_backup, Some(&ours))["node"], "relay:0123abcd");
+
+        let through_host = PeerStats::default();
+        through_host.set_arrival(Some(Arrival::Host { id: id('h'), from: None }));
+        assert_eq!(peer_line(1.0, "me", &b, &through_host, Some(&ours))["node"], id('h').as_str());
+
+        // Nobody between us is no node; an unread route is unknown.
+        let direct = PeerStats::default();
+        direct.set_arrival(Some(Arrival::Direct));
+        assert!(peer_line(1.0, "me", &b, &direct, Some(&ours))["node"].is_null());
+        let unread = PeerStats::default();
+        let line = peer_line(1.0, "me", &c, &unread, Some(&ours));
+        assert!(line["node"].is_null(), "{line}");
+        // No entry for them yet.
+        assert!(line["q"].is_null(), "{line}");
+        // The report switched off: our view is not shown.
+        assert!(peer_line(1.0, "me", &b, &through_relay, None)["q"].is_null());
+
+        // An entry with nothing yet to judge by says so as a word.
+        ours.insert(c.clone(), Seen::default());
+        assert_eq!(peer_line(1.0, "me", &c, &unread, Some(&ours))["q"], "unknown");
     }
 }
