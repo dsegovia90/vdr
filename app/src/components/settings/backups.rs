@@ -13,6 +13,12 @@
 //! the interface works out in one place and hands the join at the same time:
 //! a change here reaches the running call at once, with no rejoin.
 //!
+//! **The switch for backups others announce** is a setting, shown wherever
+//! the section is. Off, the join lets go of every backup someone announced,
+//! passes none on, keeps no new one and leaves them out of the invite we
+//! copy. The list shows what the join uses, so they leave it too; a line
+//! says how many the room still keeps for when it is turned back on.
+//!
 //! **How each session is doing is sampled off the page**, once a second
 //! while the window is open, and sent only on a change: any message wakes
 //! the page, and a woken page repaints the whole window.
@@ -27,7 +33,8 @@ use dioxus_native::prelude::*;
 use super::super::connect::copy_to_clipboard;
 use super::super::keys::{KeyFocus, SettingsPanel};
 use super::super::{Button, Size};
-use super::Heading;
+use super::updates::Switch;
+use super::{Heading, Row as SettingRow};
 use crate::channel::use_channel;
 use crate::net::backup::{self, Reach};
 use crate::net::{BackupEdit, Backups, PeerStats, RemoteStatus};
@@ -109,6 +116,16 @@ fn forgotten(heard: u64, now: u64) -> Option<String> {
     (at.saturating_sub(now) < WARN_BEFORE).then(|| format!("Forgotten on {} unless heard again", crate::recent::date(at)))
 }
 
+/// What the list says while announced backups are switched off and the room
+/// keeps `kept` of them: they are not lost, only not used.
+fn set_aside(kept: usize) -> Option<String> {
+    match kept {
+        0 => None,
+        1 => Some("1 backup relay announced by others is kept for this room but not used while that is off.".to_string()),
+        n => Some(format!("{n} backup relays announced by others are kept for this room but not used while that is off.")),
+    }
+}
+
 /// One row's worth, read out of the list so no guard is held while
 /// rendering, and nothing of the link carried.
 #[derive(Clone, PartialEq)]
@@ -142,6 +159,7 @@ pub fn BackupRelays(
     // A refused removal, under the row it was for.
     let mut row_notice = use_signal(|| Option::<(String, &'static str)>::None);
     let reach = use_signal(|| (BTreeMap::<String, Reach>::new(), Option::<String>::None));
+    let mut announced = use_signal(|| local.announced_backups());
     let focus = use_context::<KeyFocus>();
     let panel = use_context::<SettingsPanel>();
 
@@ -209,12 +227,35 @@ pub fn BackupRelays(
         .as_deref()
         .is_some_and(|key| recent.read().rooms().iter().any(|entry| entry.key() == key));
     let (states, carrying) = reach.read().clone();
+    // Kept with the room and set aside by the switch, counted only while it
+    // is off.
+    let aside = if announced() {
+        None
+    } else {
+        room.as_deref().and_then(|key| {
+            let kept = recent.read().backups_for(key, now);
+            set_aside(kept.iter().filter(|backup| backup.told_by().is_some()).count())
+        })
+    };
 
     rsx! {
         div { class: "flex flex-col",
             Heading { text: "Backup relays" }
             p { class: "text-xs text-neutral-500",
                 "Each backup is another relay the room can meet on while its relay is down, with its own token. A backup only some members can reach splits the room unless someone hosts."
+            }
+            SettingRow {
+                title: "Use backup relays the room announces",
+                first: true,
+                description: "Everyone in the room tells the others the backup relays that work for them, link and token, so that someone who joined with an older link can use them too. Anyone in the room can announce any relay, and with this on you connect to it: that relay sees your address and the room's presence, and can receive your video. Off, you use only backups from a link, pass none on, and leave announced ones out of the invites you copy.",
+                Switch {
+                    on: announced(),
+                    onclick: move |_| {
+                        let next = !*announced.peek();
+                        announced.set(next);
+                        backups.announced.call(next);
+                    },
+                }
             }
             if let Some(text) = why_none(place) {
                 p { class: "mt-3 text-sm text-neutral-400", "{text}" }
@@ -269,6 +310,9 @@ pub fn BackupRelays(
                 }
                 if rows.is_empty() {
                     p { class: "mt-3 text-sm text-neutral-500", "None yet: the room meets only on its relay." }
+                }
+                if let Some(text) = aside {
+                    p { class: "mt-2 text-xs text-neutral-500", "{text}" }
                 }
                 for row in rows {
                     div { key: "{row.tag}", class: "mt-2 flex flex-row items-center gap-3 border-t border-neutral-800 pt-2",
@@ -445,6 +489,13 @@ mod tests {
         assert_eq!(soon, format!("Forgotten on {} unless heard again", crate::recent::date(heard + backup::EXPIRES)));
         assert_eq!(origin(None), "From a link");
         assert!(origin(Some(&"a".repeat(64))).starts_with("Announced by "));
+    }
+
+    #[test]
+    fn backups_set_aside_by_the_switch_are_counted_in_words() {
+        assert_eq!(set_aside(0), None);
+        assert!(set_aside(1).unwrap().starts_with("1 backup relay announced by others is kept"));
+        assert!(set_aside(3).unwrap().starts_with("3 backup relays announced by others are kept"));
     }
 
     #[test]
