@@ -447,8 +447,12 @@ focus.
   entry in `rooms.json` and the room's presence (below). The order everyone shares is
   the main relay, the backups by tag, then the hosts by id (`backup::Way`),
   so when the main relay is down everyone meets on the first backup they all
-  reach, and the spare sits on the first backup while the main relay
-  carries. A backup has no door and no host's price, and the quiet detector
+  reach, and the spare sits on the first backup we chose (from our link or
+  kept as our own) while the main relay carries, never on one we only heard
+  announced (`backup::Handed`, `sessions::may_hold_spare`): that one gets
+  our media only when the call fails over to it. Where a backup came from is
+  its `told_by`, kept in `rooms.json`; chosen and announced is chosen, and
+  pasting an announced one on the tab makes it chosen. A backup has no door and no host's price, and the quiet detector
   judges it as it judges the main relay (its own doubling hold), so a backup
   that freezes while carrying is left too. Its link, with its own token, is
   dialled only to it: never sent to another relay, logged (the log says
@@ -494,8 +498,8 @@ focus.
   (`Room::invite`); what was announced meanwhile is held in memory for the
   join, so turning it back on takes it in at once. **Anyone in the room can
   announce any relay**: everyone using announced backups dials it, and that
-  relay sees their addresses and presence and can pull the spare of their
-  media. Accepted, and said beside the switch and in `docs/settings.md`.
+  relay sees their addresses and presence, and carries their media once
+  they fail over to it, never a standing spare. Accepted, and said beside the switch and in `docs/settings.md`.
   Never `Debug`, log (`backup <8 hex>` and counts only), `routes.json` or
   screen. A presence document is read only up to `call::PRESENCE_BYTES`
   (64 KiB). `--who` passes no news to its reader, so it keeps, dials and
@@ -541,8 +545,8 @@ focus.
   the unclamped width (read in taffy's source, not seen). It is up to 560 px
   and bounded by the window's height too (`max(160px, min(560px, 80vh -
   136px))`), so the square fits under the tab's heading without scrolling.
-  The tab's switches (hosting, host borders, the spare route, moving the
-  call) are under the map for that reason, reached by scrolling: anything
+  The tab's switches (hosting, host borders, moving the call) are under the
+  map for that reason, reached by scrolling: anything
   put above the square makes that bound wrong.
 - **The map shows direction by motion**: a carrying line is one light line
   and white dashes drift along it from sender to receiver, two lanes for a
@@ -723,7 +727,7 @@ focus.
 
 | Path | Role |
 |---|---|
-| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--spare-route`, `--no-spare-route`, `--announced-backups`, `--no-announced-backups`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe`, `--tools` and `--keep-mic-open` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
+| `main.rs`, `args.rs` | entry point, CLI (`--relay`, `--listen`, `--dial`, `--host`, `--loopback`, `--camera`, `--camera-off`, `--test-pattern`, `--no-audio`, `--host-rooms`, `--move-calls`, `--move-call`, `--bounce`, `--show-routes`, `--announced-backups`, `--no-announced-backups`, `--ephemeral`, `--profile`, `--quality`, `--encoder`, …; `--transcribe`, `--tools` and `--keep-mic-open` for testing; `--who` is read apart, in `who.rs`, `--follow` and `--post` in `tools/cli.rs`, `--transcribe-file` in `transcribe/cli.rs`, and the hidden `--model-list`/`--model-fetch` in `transcribe/`) |
 | `settings.rs` | what the app remembers between launches, the data folder, the log path |
 | `hotkeys.rs` | keyboard shortcuts as a pure table: actions, chords, the keymap (an action is bound to a chord, or, for the subroom digits, to a modifier held with 1 to 9: one row, stored as `"join_subroom": "cmd+digit"`), which key a press is, ids a newer build left kept for saving. No UI in it |
 | `name.rs` | display names: cleaning, the short id, which label to show |

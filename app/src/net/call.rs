@@ -1472,7 +1472,7 @@ async fn run(
             Peering::Join(url) => Some(doors.watch_backups(&crate::recent::identity(url))),
             _ => None,
         };
-        let backups: Vec<url::Url> = backups_watch.as_ref().map(|watch| watch.borrow().clone()).unwrap_or_default();
+        let backups: Vec<url::Url> = backups_watch.as_ref().map(|watch| watch.borrow().links.clone()).unwrap_or_default();
         let several = dials_several(&peering);
         // Where what we hear about hosts goes: only a join has a remembered
         // room to keep them with, and a join over several sessions also dials
@@ -1641,7 +1641,7 @@ async fn run(
                     bounce: crate::args::Args::get().bounce,
                     learned: learned.take().unwrap_or_else(|| futures_channel::mpsc::unbounded().1),
                     dials_below: alongside.is_some(),
-                    backups: backups_watch.take().unwrap_or_else(|| tokio::sync::watch::channel(Vec::new()).1),
+                    backups: backups_watch.take().unwrap_or_else(|| tokio::sync::watch::channel(super::backup::Handed::default()).1),
                     reached: {
                         let room = crate::recent::identity(url);
                         let to = hosts.clone();
@@ -3277,18 +3277,29 @@ const CLOCK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// accepts simply goes away; there is no decline.
 const ASK_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The sessions we hold, for the status line: the relay by name, hosts by
-/// count, since `sessions` logs each host as it comes and goes. `held`
-/// carries the relay as a word beside the hosts' ids, so a plain count would
-/// call it a host.
+/// The sessions we hold, for the status line: the relay by name, backups and
+/// hosts by count, since `sessions` logs each as it comes and goes. `held`
+/// carries the relay as a word and each backup as its tag beside the hosts'
+/// ids, so a plain count would call them all hosts.
 fn held_said(held: &[String]) -> String {
     let relay = held.iter().any(|id| id == super::web::HELD_RELAY);
-    let hosts = held.len() - usize::from(relay);
-    match (relay, hosts) {
-        (false, 0) => String::new(),
-        (true, 0) => ", holding the relay".to_string(),
-        (false, n) => format!(", holding {n} host session(s)"),
-        (true, n) => format!(", holding the relay and {n} host session(s)"),
+    let backups = held.iter().filter(|id| super::backup::valid_tag(id)).count();
+    let hosts = held.len() - usize::from(relay) - backups;
+    let counted = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    if relay {
+        parts.push("the relay".to_string());
+    }
+    if backups > 0 {
+        parts.push(counted(backups, "backup", "backups"));
+    }
+    if hosts > 0 {
+        parts.push(counted(hosts, "host", "hosts"));
+    }
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!(", holding {last}"),
+        Some((last, rest)) => format!(", holding {} and {last}", rest.join(", ")),
     }
 }
 
@@ -5030,9 +5041,6 @@ mod presence_tests {
         }
         let join = Peering::Join(url);
         assert!(dials_several(&join), "every join, hosts known or not");
-        // A host's join keeps no spare.
-        assert!(super::sessions::keeps_spare(false, true), "on by default for a member of a room");
-        assert!(!super::sessions::keeps_spare(true, true), "a hosting join offers everything everywhere already");
         for other in [Peering::Host("team".into()), Peering::Dial(peer), Peering::Listen, Peering::Loopback, Peering::Idle] {
             assert!(!dials_several(&other), "{other:?}");
         }
@@ -5082,15 +5090,20 @@ mod presence_tests {
         }
     }
 
-    /// The status line names the relay apart from the hosts it counts.
+    /// The status line names the relay apart from the backups and hosts it
+    /// counts.
     #[test]
-    fn the_status_line_does_not_count_the_relay_as_a_host() {
+    fn the_status_line_counts_the_relay_backups_and_hosts_apart() {
         let relay = super::super::web::HELD_RELAY.to_string();
+        let backup = "relay:59a8c39c".to_string();
         let host = "a".repeat(64);
         assert_eq!(held_said(&[]), "");
         assert_eq!(held_said(std::slice::from_ref(&relay)), ", holding the relay");
-        assert_eq!(held_said(std::slice::from_ref(&host)), ", holding 1 host session(s)");
-        assert_eq!(held_said(&[relay, host.clone(), "b".repeat(64)]), ", holding the relay and 2 host session(s)");
+        assert_eq!(held_said(std::slice::from_ref(&host)), ", holding 1 host");
+        assert_eq!(held_said(&[relay.clone(), host.clone(), "b".repeat(64)]), ", holding the relay and 2 hosts");
+        assert_eq!(held_said(&[relay.clone(), backup.clone()]), ", holding the relay and 1 backup");
+        assert_eq!(held_said(&[relay, backup.clone(), "relay:0000ffff".into(), host.clone()]), ", holding the relay, 2 backups and 1 host");
+        assert_eq!(held_said(&[backup, host]), ", holding 1 backup and 1 host");
     }
 
     /// With hosting off a join keeps two origins, as it always has: the

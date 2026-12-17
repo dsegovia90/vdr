@@ -110,8 +110,7 @@
 //! is what our encoding has to fit. A host with no outgoing session left falls
 //! back to its guests' links, which are then what carries its media.
 //!
-//! **A spare offer, behind its own switch** (`PeerStats::spare_route`, on by
-//! default). With one offer, a session that dies leaves viewers with no route
+//! **A spare offer, always.** With one offer, a session that dies leaves viewers with no route
 //! to us at all: they see a retraction, and the library holds the next
 //! announcement of us for two seconds when it ranks worse than the one lost,
 //! so our video is gone for that long (the attendance loop's grace outlasts
@@ -126,6 +125,15 @@
 //! session leaves the pair, and only through its own gate, so the stale-route
 //! rule above touches nothing but that offer; a re-price is no withdrawal and
 //! marks nothing stale.
+//!
+//! **Never on a backup we only heard announced** ([`may_hold_spare`]). A
+//! backup named in someone's presence is a relay anyone in the room could
+//! have named; we dial it, and our media moves to it if the call fails over
+//! there, but it holds no standing copy of our media while another way
+//! carries us. The spare goes to the next way in the shared order that may
+//! hold it: a chosen backup (from our link, or kept as our own), else a
+//! host. With nothing allowed there is no spare, and a failover to an
+//! announced backup pays the library's two-second hold.
 //!
 //! How a spare is priced, worked from the ranking (cost first, then length):
 //! a route's cost is what it was offered at plus each link it crosses,
@@ -686,11 +694,22 @@ fn order(len: usize, preferred: Option<usize>) -> Vec<usize> {
 /// No hold: a spare carries nothing until it is needed. Never a draining
 /// session, even with nothing else: its far side refuses new requests, so a
 /// spare there could never be pulled, and it is about to close anyway.
-pub(super) fn spare(states: &[State], priced: &[bool], carrier: usize, preferred: Option<usize>) -> Option<usize> {
+/// `allowed` is `priced` and [`may_hold_spare`] together, one per session.
+pub(super) fn spare(states: &[State], allowed: &[bool], carrier: usize, preferred: Option<usize>) -> Option<usize> {
     order(states.len(), preferred)
         .into_iter()
         .filter(|&at| at != carrier)
-        .find(|&at| states[at].live() && priced.get(at).copied().unwrap_or(false))
+        .find(|&at| states[at].live() && allowed.get(at).copied().unwrap_or(false))
+}
+
+/// Whether the session reaching `way` may hold our spare offer: any way in
+/// but a backup we know of only from someone's presence (`announced`, by
+/// tag; see `backup::Handed`).
+pub(super) fn may_hold_spare(way: &Way, announced: &std::collections::BTreeSet<String>) -> bool {
+    match way {
+        Way::Backup(tag) => !announced.contains(tag),
+        Way::Main | Way::Host(_) => true,
+    }
 }
 
 /// Whether a session at `version` carries a route's price. moq-lite-06 added
@@ -718,12 +737,6 @@ pub(super) fn says(carrier: &Way, serving: bool, call_host: Option<&str>, me: &s
         Way::Backup(tag) => Sending::Backup(tag.clone()),
         Way::Host(id) => Sending::Host(id.clone()),
     }
-}
-
-/// Whether a join keeps a spare offer at all: only with the switch on, and
-/// never while hosting, whose one origin is offered whole on every session.
-pub(super) fn keeps_spare(hosting: bool, switch: bool) -> bool {
-    switch && !hosting
 }
 
 /// What the status line says about where we are: `ways` beside `states`,
@@ -953,7 +966,7 @@ pub(super) struct Join {
     pub(super) dials_below: bool,
     /// The backup relays the interface wants held from now on, as links.
     /// What it holds now is read off `targets`; only a change is acted on.
-    pub(super) backups: tokio::sync::watch::Receiver<Vec<url::Url>>,
+    pub(super) backups: tokio::sync::watch::Receiver<backup::Handed>,
     /// Told a backup's tag each time its session comes up, so the room's
     /// record of it is refreshed.
     pub(super) reached: Box<dyn Fn(&str) + Send + Sync>,
@@ -1235,7 +1248,9 @@ fn reconcile_backups(
             }
             None => members.len(),
         };
-        tracing::info!("dialling {}, added here", spoken(&member));
+        // Neutral on purpose: the set arrives whole from the interface, which
+        // alone knows whether a backup was added on the tab or announced.
+        tracing::info!("dialling {}", spoken(&member));
         member.session = Some(dial(index, &member, false));
         // A slot new to this relay: what it heard before is not this
         // session's.
@@ -1356,7 +1371,9 @@ pub(super) fn join(args: Join) -> Peer {
     let mut hosts_wanted = Hosts::new(targets.iter().cloned());
     // What we start with is `targets`; the watch's present value is that
     // same set, so only what changes after this is news.
-    backup_news.borrow_and_update();
+    // Which of them we only heard announced, as they are now and as the
+    // interface hands them from here on: where the spare may not go.
+    let mut announced = backup_news.borrow_and_update().announced.clone();
     let mut backup_news = Some(backup_news);
     let mut backups_wanted = Backups::new(targets.iter().cloned());
     let (events, mut heard) = futures_channel::mpsc::unbounded::<(usize, u64, Event)>();
@@ -1517,7 +1534,7 @@ pub(super) fn join(args: Join) -> Peer {
                                 member.priced = priced;
                                 quiet.forget(index);
                                 member.health.clear();
-                                if !priced && member.gate.is_some() && local.spare_route() {
+                                if !priced && member.gate.is_some() && !hosting {
                                     tracing::info!("{} carries no route price, so it holds no spare offer of ours", name(member));
                                 }
                                 if let Way::Backup(tag) = &member.target.way {
@@ -1591,8 +1608,9 @@ pub(super) fn join(args: Join) -> Peer {
                         }
                     } => match (changed, backup_news.as_mut()) {
                         (Ok(()), Some(news)) => {
-                            let urls = news.borrow_and_update().clone();
-                            backups_wanted.set(&relay_url, &urls, Instant::now());
+                            let handed = news.borrow_and_update().clone();
+                            backups_wanted.set(&relay_url, &handed.links, Instant::now());
+                            announced = handed.announced;
                         }
                         _ => backup_news = None,
                     },
@@ -1789,9 +1807,13 @@ pub(super) fn join(args: Join) -> Peer {
                 // that died carries nothing, and one that comes back finds
                 // it still offered.
                 if let Some(next) = next {
-                    let priced: Vec<bool> = rank.iter().map(|&at| members[at].priced).collect();
-                    let spare_at = keeps_spare(hosting, local.spare_route())
-                        .then(|| ranked_at(next).and_then(|next| spare(&ranked_states, &priced, next, ranked_chosen)))
+                    let allowed: Vec<bool> = rank
+                        .iter()
+                        .map(|&at| members[at].priced && may_hold_spare(&members[at].target.way, &announced))
+                        .collect();
+                    // A host offers its one origin on every session already.
+                    let spare_at = (!hosting)
+                        .then(|| ranked_at(next).and_then(|next| spare(&ranked_states, &allowed, next, ranked_chosen)))
                         .flatten()
                         .map(|at| rank[at]);
                     if arrange(&mut members, next, spare_at, &outbound, &me, &relay_label) {
@@ -2397,12 +2419,32 @@ mod tests {
         assert_eq!(says(&backup, true, Some(&me), &me), Sending::Guests);
     }
 
+    /// The spare never goes to a backup we only heard announced: it skips
+    /// to the next way allowed, a host here, and with none allowed there is
+    /// no spare.
     #[test]
-    fn a_spare_is_kept_only_with_the_switch_on_and_never_while_hosting() {
-        assert!(keeps_spare(false, true));
-        assert!(!keeps_spare(false, false));
-        assert!(!keeps_spare(true, true), "a host offers its one origin on every session already");
-        assert!(!keeps_spare(true, false));
+    fn the_spare_skips_a_backup_we_only_heard_announced() {
+        use State::*;
+        let now = Instant::now();
+        let (chosen, heard) = ("relay:0000aaaa".to_string(), "relay:0000bbbb".to_string());
+        let announced: std::collections::BTreeSet<String> = [heard.clone()].into();
+        // In `ranked` order: the main relay, two backups, a host.
+        let ways = [Way::Main, Way::Backup(chosen.clone()), Way::Backup(heard.clone()), Way::Host(id('h'))];
+        let allowed = |ways: &[Way]| -> Vec<bool> { ways.iter().map(|way| may_hold_spare(way, &announced)).collect() };
+        assert_eq!(allowed(&ways), [true, true, false, true]);
+        let live = [Live(now); 4];
+        assert_eq!(spare(&live, &allowed(&ways), 0, None), Some(1), "a chosen backup holds it as before");
+        let no_chosen = [Way::Main, Way::Backup(heard.clone()), Way::Host(id('h'))];
+        assert_eq!(spare(&live[..3], &allowed(&no_chosen), 0, None), Some(2), "past the announced backup to the host");
+        let only_heard = [Way::Main, Way::Backup(heard.clone())];
+        assert_eq!(spare(&live[..2], &allowed(&only_heard), 0, None), None, "nothing allowed: no spare");
+        // The call failing over to the announced backup is not the spare:
+        // `pick` still takes it, and the spare then goes back to the main
+        // relay when it returns.
+        let start = now;
+        assert_eq!(pick(&[Resting(now), Live(now)], None, now + Duration::from_secs(3), start, None, &[]), Some(1));
+        assert!(may_hold_spare(&Way::Backup(chosen), &announced), "chosen and never announced");
+        assert!(may_hold_spare(&Way::Main, &announced) && may_hold_spare(&Way::Host(id('h')), &announced));
     }
 
     #[test]
@@ -2626,7 +2668,7 @@ mod socket_tests {
         /// What its presence readers would tell it of the room's hosts.
         learn: futures_channel::mpsc::UnboundedSender<Learned>,
         /// The backup relays the interface would hand it, from now on.
-        backups: tokio::sync::watch::Sender<Vec<url::Url>>,
+        backups: tokio::sync::watch::Sender<backup::Handed>,
         /// The tags of the backups whose session came up, as told.
         reached: Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -2722,7 +2764,7 @@ mod socket_tests {
         let inbound = moq_tokio::origin::spawn();
         let (status, statuses) = futures_channel::mpsc::unbounded();
         let (learn, learned) = futures_channel::mpsc::unbounded();
-        let (backups, watched) = tokio::sync::watch::channel(Vec::new());
+        let (backups, watched) = tokio::sync::watch::channel(backup::Handed::default());
         let reached: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let told = reached.clone();
         let peer = join(Join {
@@ -2837,29 +2879,6 @@ mod socket_tests {
         tokio::time::sleep((started + GIVE_UP + Duration::from_secs(1)).saturating_duration_since(Instant::now())).await;
         assert!(m.ended.try_recv().is_err(), "the join ended with a host still up");
         assert!(heard_within(&host.origin, &camera_path("m"), Duration::from_millis(200)).await);
-    }
-
-    /// With the spare switched off, one offer and nowhere else.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn with_no_spare_our_media_is_offered_on_the_relay_alone_while_it_is_up() {
-        let relay = Meeting::start().await;
-        let host = Meeting::start().await;
-        let local = Arc::new(PeerStats::default());
-        local.set_spare_route(false);
-        let mut m = member_as("m", vec![relay_at(relay.url()), host_at('a', host.url())], client(), local);
-        becomes(&relay.origin, &camera_path("m"), true).await;
-        assert!(
-            !heard_within(&host.origin, &camera_path("m"), Duration::from_secs(1)).await,
-            "the host was offered our media while the relay was up"
-        );
-        let mut via = next_via(&mut m).await;
-        while via.hosts == 0 || !via.relay {
-            via = next_via(&mut m).await;
-        }
-        assert_eq!(via, Via { relay: true, backups: 0, hosts: 1, hosting: false });
-        // Nothing of theirs is lost by not offering there: the relay's room
-        // still reaches us through the session we only listen on.
-        drop(relay);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3703,14 +3722,13 @@ mod socket_tests {
     }
 
     async fn moving() -> Moving {
-        moving_on(Meeting::older().await, true).await
+        moving_on(Meeting::older().await).await
     }
 
-    /// The same on a given relay, with the member's spare offer on or off.
-    async fn moving_on(relay: Meeting, spare: bool) -> Moving {
+    /// The same on a given relay.
+    async fn moving_on(relay: Meeting) -> Moving {
         let room = bridged_to(relay).await;
         let (on_m, on_v) = (following(), following());
-        on_m.set_spare_route(spare);
         let outbound = moq_tokio::origin::spawn();
         let camera = camera("m", &outbound);
         let m = joined_asking("m", room.targets(), client(), on_m.clone(), outbound, camera.keyframe.clone());
@@ -3847,40 +3865,11 @@ mod socket_tests {
         assert!(gap < GROUP, "video was gone {gap:?} when the relay stopped");
     }
 
-    /// The control: with the spare switched off, the host holds m only
-    /// through the relay, so once the relay is gone nothing there could carry
-    /// m on and the test above could not pass. Cutting the host's own link to
-    /// the relay, and nothing of m's, takes m from the host.
-    ///
-    /// Not the same stop seen as a leave, as this was first written: without a
-    /// spare that stop is usually a leave, but not always. m's media moves to
-    /// the host as soon as m hears the relay go, and when its new offer reaches
-    /// the host before the host has heard the same news for itself, the host's
-    /// route to m changes rather than ending, and the viewer is bounced to it
-    /// with no gap in the host's own routes (seen once in about twenty runs of the whole suite
-    /// on a loaded machine). That is the app doing well by luck, not a fault,
-    /// and a control that needs it not to happen fails at random. Nor the
-    /// converse with the spare on: nothing outside m shows when its spare has
-    /// reached the host, so a cut can beat it there.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn without_a_spare_the_host_holds_a_member_only_through_the_relay() {
-        let w = moving_on(Meeting::older().await, false).await;
-        let path = camera_path("m");
-        becomes(&w.room.host.origin, &path, true).await;
-        let (_watching, retracted) = retractions(&w.room.host.origin, &path);
-        w.room._to_relay.abort(moq_net::Error::Cancel);
-        let deadline = Instant::now() + WITHIN;
-        while count(&retracted) == 0 {
-            assert!(Instant::now() < deadline, "the host kept m with no spare and no relay");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
     /// Moving the call to a host and back, on a relay that speaks moq-lite-05
     /// (which holds no spare while the call is on the host) and on one that
     /// carries a price (which does): never a leave, and each gap bounded.
     async fn moves_are_never_a_leave(relay: Meeting) {
-        let mut w = moving_on(relay, true).await;
+        let mut w = moving_on(relay).await;
         w.camera.turn_on();
         w.arrivals.more(30, "no video through the relay").await;
         let (_watching, retracted) = retractions(&w.v.inbound, &camera_path("m"));
@@ -4146,7 +4135,7 @@ mod socket_tests {
             bounce: None,
             learned,
             dials_below: true,
-            backups: tokio::sync::watch::channel(Vec::new()).1,
+            backups: tokio::sync::watch::channel(backup::Handed::default()).1,
             reached: Box::new(|_| {}),
         });
         let joined = Abort(tokio::spawn(async move {
@@ -5824,7 +5813,7 @@ mod socket_tests {
         v.sees_everyone(20, "v never saw m on the main relay").await;
         assert!(m.local.backup_reach().is_empty(), "no backup yet");
         for member in [&m, &v] {
-            member.member.backups.send_replace(vec![b.url()]);
+            member.member.backups.send_replace(backup::Handed::chosen(vec![b.url()]));
         }
         until("m never held the backup added", || m.local.held().contains(&tag)).await;
         until("m never said the backup is up", || m.local.backup_reach().get(&tag) == Some(&backup::Reach::Up)).await;
@@ -5878,7 +5867,7 @@ mod socket_tests {
                 let HostNews::Backup { link, told_by, .. } = news else { continue };
                 let Some(heard) = backup::Backup::new(&link, &room, Some(&told_by), now) else { continue };
                 if backup::takes(&used, &heard) && backup::heard(&mut used, &mut dropped, heard, now) {
-                    hand.send_replace(used.iter().filter_map(|kept| kept.link().parse().ok()).collect());
+                    hand.send_replace(backup::Handed::of(&used));
                 }
             }
         }));
@@ -5923,14 +5912,42 @@ mod socket_tests {
     }
 
     /// With the main relay gone, both go on on the backup the old link
-    /// learned of, and still see each other.
-    async fn both_go_on_on(old: &Hearing, new: &Hearing, backup_url: &url::Url) {
+    /// learned of, and still see each other. `cut` is when the main relay
+    /// was stopped; each side's longest gap is printed: the old link's media
+    /// had no spare on the backup it only heard announced, the new link's
+    /// had one on the backup it chose.
+    async fn both_go_on_on(old: &Hearing, new: &Hearing, backup_url: &url::Url, cut: Instant) {
         until("someone's media never moved to the backup", || {
             [old, new].iter().all(|member| member.on.local.sending() == Some(backup_sending(backup_url)))
         })
         .await;
         old.on.sees_everyone(50, "the old link lost the new when the main relay stopped").await;
         new.on.sees_everyone(50, "the new link lost the old when the main relay stopped").await;
+        eprintln!(
+            "main relay stopped: the new link's longest gap for the old (announced backup, no spare) {:?}, the old link's for the new (chosen backup, spare) {:?}",
+            new.on.reads[0].1.longest_gap(cut),
+            old.on.reads[0].1.longest_gap(cut)
+        );
+    }
+
+    /// Listens on the backup at `url` alone, as nobody of ours: what it is
+    /// offered shows here. Held for as long as the returned connection is.
+    fn listening_on(url: url::Url) -> (moq_net::origin::Producer, moq_tokio::Connection) {
+        let origin = moq_tokio::origin::spawn();
+        let connection = patient_client().with_subscriber(origin.clone()).connect(url);
+        (origin, connection)
+    }
+
+    /// While the main relay carries, the backup the new link chose holds its
+    /// spare, and nothing of the old link's, which only heard of it.
+    async fn no_spare_on_an_announced_backup(backup_url: url::Url) {
+        let (o, n) = (id('c'), id('d'));
+        let (on_backup, _listening) = listening_on(backup_url);
+        assert!(heard_within(&on_backup, &camera_path(&n), WITHIN).await, "the new link's spare never reached the backup it chose");
+        assert!(
+            !heard_within(&on_backup, &camera_path(&o), Duration::from_secs(2)).await,
+            "the old link put a spare on a backup it only heard announced"
+        );
     }
 
     fn https_at(port: u16) -> url::Url {
@@ -5946,8 +5963,10 @@ mod socket_tests {
         let a = Meeting::start().await;
         let b = Meeting::start().await;
         let (old, new) = an_old_link_hearing_of(https_at(a.port), https_at(b.port)).await;
+        no_spare_on_an_announced_backup(https_at(b.port)).await;
+        let cut = Instant::now();
         a.stop().await;
-        both_go_on_on(&old, &new, &https_at(b.port)).await;
+        both_go_on_on(&old, &new, &https_at(b.port), cut).await;
     }
 
     /// The same on two moq-relay processes, dialled as the app dials one
@@ -5965,8 +5984,10 @@ mod socket_tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let http = |port: u16| -> url::Url { format!("http://127.0.0.1:{port}/team").parse().unwrap() };
         let (old, new) = an_old_link_hearing_of(http(pa), http(pb)).await;
+        no_spare_on_an_announced_backup(http(pb)).await;
+        let cut = Instant::now();
         relay_a.stop();
-        both_go_on_on(&old, &new, &http(pb)).await;
+        both_go_on_on(&old, &new, &http(pb), cut).await;
     }
 
     /// The backup carrying m's media while the main relay was down is
@@ -5992,7 +6013,7 @@ mod socket_tests {
         let back = super::super::super::web::HELD_RELAY.to_string();
         until("m never held the main relay again", || m.local.held().contains(&back)).await;
         assert_eq!(m.local.sending(), Some(backup_sending(&b.url())), "m's media moved back before the backup could be removed");
-        m.member.backups.send_replace(Vec::new());
+        m.member.backups.send_replace(backup::Handed::default());
         until("m's media never moved back once its backup was removed", || m.local.sending() == Some(relay.clone())).await;
         until("m never hung up the backup", || !m.local.held().contains(&tag)).await;
         until("m still says it has a backup", || m.local.backup_reach().is_empty()).await;
@@ -6357,13 +6378,13 @@ mod socket_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_stops() {
-        on_two_real_relays_a_join(false, false).await;
+        on_two_real_relays_a_join(false, Second::Host).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_freezes() {
-        on_two_real_relays_a_join(true, false).await;
+        on_two_real_relays_a_join(true, Second::Host).await;
     }
 
     /// The same with the second relay given as what it is, a backup: dialled
@@ -6371,32 +6392,67 @@ mod socket_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_with_a_backup_goes_on_when_the_main_relay_stops() {
-        on_two_real_relays_a_join(false, true).await;
+        on_two_real_relays_a_join(false, Second::Chosen).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_with_a_backup_goes_on_when_the_main_relay_freezes() {
-        on_two_real_relays_a_join(true, true).await;
+        on_two_real_relays_a_join(true, Second::Chosen).await;
     }
 
-    async fn on_two_real_relays_a_join(freeze: bool, as_backup: bool) {
+    /// The same with the backup one both members only heard announced: it
+    /// holds no spare of m's, and m's media moves to it only when the main
+    /// relay stops.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_with_an_announced_backup_goes_on_when_the_main_relay_stops() {
+        on_two_real_relays_a_join(false, Second::Announced).await;
+    }
+
+    /// What the second relay is to the join.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Second {
+        /// Dialled as a host would be.
+        Host,
+        /// A backup from our own link.
+        Chosen,
+        /// A backup we only heard announced.
+        Announced,
+    }
+
+    async fn on_two_real_relays_a_join(freeze: bool, as_second: Second) {
         use super::super::super::arrival::Sending;
         let Some(((a, pa), (b, pb))) = two_relays().await else {
             eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
             return;
         };
-        let second = || if as_backup { backup_at(at(pb)) } else { host_at('b', at(pb)) };
+        let second = || if as_second == Second::Host { host_at('b', at(pb)) } else { backup_at(at(pb)) };
         let targets = || vec![relay_at(at(pa)), second()];
         let local = Arc::new(PeerStats::default());
         let outbound = moq_tokio::origin::spawn();
         let mut camera = camera("m", &outbound);
-        let _m = joined_asking("m", targets(), patient_client(), local.clone(), outbound, camera.keyframe.clone());
-        camera.turn_on();
+        let m = joined_asking("m", targets(), patient_client(), local.clone(), outbound, camera.keyframe.clone());
         let v = member_with("v", targets(), patient_client());
+        if as_second == Second::Announced {
+            let handed = backup::Handed {
+                links: vec![at(pb)],
+                announced: [backup::tag(&backup::identity(&at(pb)))].into(),
+            };
+            for member in [&m, &v] {
+                member.backups.send_replace(handed.clone());
+            }
+        }
+        camera.turn_on();
         let (_reading, _tiles, arrivals) = viewing_of("v", &v.inbound, Some("m"));
         arrivals.more(60, "the viewer never saw m").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
+        // What B is offered of m's while A carries: its spare, unless B is a
+        // backup m only heard announced.
+        let (on_b, _listening) = listening_on(at(pb));
+        let spare_on_b = heard_within(&on_b, &camera_path("m"), Duration::from_secs(3)).await;
+        eprintln!("A carrying: B offered m's camera {spare_on_b}");
+        assert_eq!(spare_on_b, as_second != Second::Announced, "where m's spare is");
         let cut = Instant::now();
         let a = if freeze {
             a.freeze();

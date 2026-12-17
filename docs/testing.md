@@ -46,23 +46,23 @@ viewer's line for that sender (`"peer": <id>`) carries the received `fps` and
 Each move is logged, and each viewer logs `<id> left` and `<id> back after N
 ms` for a tile that went and came back.
 
-## Routes and the spare route
+## Routes and the spare
 
 - `--show-routes` turns on the host borders for that run without saving it.
   Each viewer logs `<id> now arrives …` whenever someone's route changes,
   whether or not the borders are on, and, with them on, `[tile] <id> carries
   the call for us now` when a border turns bright (and `no longer` when it
   fades).
-- `--no-spare-route` (or `--spare-route`) turns the *Keep a spare route*
-  switch off (or on) for that run without saving it, to compare the two. With
-  it on, the log says where the spare is (`a spare offer on host <id>`) and
-  when it takes over (`the spare on host <id> now carries our media`).
+- The spare is always kept. The log says where it is (`a spare offer on
+  host <id>`, `a spare offer on backup <8 hex>`) and when it takes over (`the
+  spare on host <id> now carries our media`). It never goes to a backup
+  known only from someone's presence.
 
 ## Backup relays
 
 - A backup added or removed on the Topology tab during a call is logged by
   its tag alone, never its link: `added backup <8 hex> to this room`, then
-  `dialling backup <8 hex>, added here`; `removed backup <8 hex> from this
+  `dialling backup <8 hex>`; `removed backup <8 hex> from this
   room`, then `hanging up backup <8 hex>: removed here`.
 - `--no-announced-backups` (or `--announced-backups`) sets, for that run
   without saving it, whether backup relays others in the room announce are
@@ -70,6 +70,6 @@ ms` for a tile that went and came back.
 - A backup learned from someone's presence is logged by tag and short id:
   `<id> announces backup <8 hex>` once per link per join, then `using backup
   <8 hex> announced by <short id>` (or `not using …: this room has 4 backup
-  relays already`), then `dialling backup <8 hex>, added here`. Our own
+  relays already`), then `dialling backup <8 hex>`. Our own
   announcement shows as `, announcing N backup relay(s)` on the `now camera
   …` line. `grep -c jwt` on the log stays 0.

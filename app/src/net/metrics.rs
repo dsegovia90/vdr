@@ -730,10 +730,6 @@ pub struct PeerStats {
     /// Whether we follow and say where the call is moved. Our own entry
     /// only; the Topology tab sets it.
     move_calls: AtomicBool,
-    /// Whether a join over several sessions keeps a spare offer of our media
-    /// on a second one. Our own entry only; the Topology tab sets it,
-    /// and a join reads it as it goes.
-    spare_route: AtomicBool,
     /// Whether backup relays others announce are used, kept and passed on.
     /// Our own entry only; read on the interface's side alone
     /// (`backup::usable`), never by the call.
@@ -970,7 +966,6 @@ impl Default for PeerStats {
             reported: std::sync::Mutex::new(None),
             offer: std::sync::Mutex::new(None),
             move_calls: AtomicBool::new(false),
-            spare_route: AtomicBool::new(true),
             announced_backups: AtomicBool::new(true),
             backup_reach: std::sync::Mutex::new(BTreeMap::new()),
             backups_said: std::sync::Mutex::new(Vec::new()),
@@ -1484,16 +1479,6 @@ impl PeerStats {
 
     pub fn set_move_calls(&self, on: bool) {
         self.move_calls.store(on, Ordering::Relaxed);
-    }
-
-    /// Whether we keep a spare offer of our media beside the one in use.
-    /// Meaningful on our own entry; on unless turned off, as the setting is.
-    pub fn spare_route(&self) -> bool {
-        self.spare_route.load(Ordering::Relaxed)
-    }
-
-    pub fn set_spare_route(&self, on: bool) {
-        self.spare_route.store(on, Ordering::Relaxed);
     }
 
     /// Whether backup relays others announce are used. Meaningful on our

@@ -172,13 +172,6 @@ relay.
   Your own video has the bright border while you pass other people's video
   on. It follows the routes announced as best, which the video follows within
   a moment; the log says those routes in full.
-- **Keep a spare route** (on by default) does something only in a room with
-  hosts. Your video is also offered through a second way into the room,
-  priced so that nobody uses it while the first works, so when the relay
-  stops everyone switches to it at once instead of your video leaving their
-  screens for a moment. It uses no upload until it is needed. A relay that
-  freezes without closing still freezes the call until its connection times
-  out.
 - **Move the call** (off by default) is a test instrument for rooms with
   hosts. With it on, a host's menu offers "Move the call here", and everyone
   else who has the switch on follows the move, sending their video through
@@ -217,6 +210,15 @@ on a relay it says why there is nothing to list.
 A backup only some members can reach splits the room when the relay is down,
 unless someone hosts.
 
+While the room's relay carries your video, the app also offers it, unused,
+through the next way in: a backup you chose (from your invite link, or added
+here), or else a host. Nobody pulls that standby copy while the relay works;
+when the relay stops, everyone switches to it at once instead of your video
+leaving their screens for a moment. It uses no upload until it is needed. A
+backup you only know because someone in the room announced it never holds
+it. A relay that freezes without closing still freezes the call until it is
+left as silent.
+
 **Use backup relays the room announces** (on by default). Everyone in the room
 tells the others, in their presence, the backup relays that work for them,
 with the full link and its token, so that someone who joined with an older
@@ -227,7 +229,10 @@ presence, can read those links and tokens.
 
 - **Anyone in the room can announce any relay, and with this switch on you
   connect to it: that relay then sees your address and the room's presence,
-  and can receive your video.** The app accepts this so that a room can move
+  and carries your video if the call fails over to it.** It never holds the
+  standby copy of your video that a backup you chose, or a host, holds
+  while the room's relay works (above). Adding it here yourself makes it a
+  backup you chose. The app accepts this so that a room can move
   to a backup without everyone holding a fresh invite.
 - An announced backup only fills a free place: it never replaces one the room
   already uses, and one added from a link outranks announced ones when the
