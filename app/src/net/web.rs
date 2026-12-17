@@ -20,6 +20,13 @@
 //!   between two hosts is said by one of them; that is enough, since an edge
 //!   has no direction here.
 //!
+//! **A backup relay is said by its tag in either field** (`relay:` and eight
+//! hex, never its link) and drawn as a node of its own ([`Kind::Backup`]),
+//! at most [`BACKUPS_DRAWN`] of them. A receiver's reports cannot say
+//! whether a "relay" hop was the main relay or a backup, so whose is worked
+//! out from the receiver's own presence ([`Person::venue_of`]: inferred, with
+//! a known limit when the room splits).
+//!
 //! **Which way media travels comes from the receivers, in `routes.json`**, a
 //! track of its own beside presence, asked for only while someone has the
 //! map open (see `call.rs`): each receiver says the path every other
@@ -385,7 +392,13 @@ pub enum Kind {
     Relay,
     /// Someone in the room: a circle.
     Participant,
+    /// One of the room's backup relays, by its tag (`relay:` and eight hex),
+    /// never its link: a square like a relay's, framed twice.
+    Backup,
 }
+
+/// At most this many backup relays are drawn: as many as a room keeps.
+pub const BACKUPS_DRAWN: usize = super::backup::BACKUPS_KEPT;
 
 /// One node of the web.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,7 +417,8 @@ pub struct Node {
     /// The node a person says their media goes to (`via`), when it is one.
     pub says: Option<usize>,
     /// How healthy it looks from here ([`with_health`]): only the meeting
-    /// place and hosts, never us, and only while the map is open.
+    /// place, backup relays and hosts, never us, and only while the map is
+    /// open.
     pub health: Option<Shown>,
 }
 
@@ -503,14 +517,78 @@ pub struct Person {
 }
 
 impl Person {
-    /// The same person as a build without backup relays sees them.
-    fn without_backups(&self) -> Person {
+    /// The same person with only the backup relays in `drawn`: a `via` to
+    /// any other is nothing said, and any other tag in `held` is no line, as
+    /// a build without backups reads them.
+    fn keeping(&self, drawn: &BTreeSet<String>) -> Person {
+        let kept = |tag: &String| drawn.contains(tag);
         Person {
-            via: self.via.clone().filter(|via| !matches!(via, Sending::Backup(_))),
-            held: self.held.iter().filter(|held| !super::backup::valid_tag(held)).cloned().collect(),
+            via: self.via.clone().filter(|via| !matches!(via, Sending::Backup(tag) if !kept(tag))),
+            held: self.held.iter().filter(|held| !super::backup::valid_tag(held) || kept(held)).cloned().collect(),
             ..self.clone()
         }
     }
+
+    /// The backup relays they name, in `via` or `held`, well-formed only:
+    /// `Person` can be made without the cleaning that checks them.
+    fn backups(&self) -> impl Iterator<Item = &str> {
+        let via = match &self.via {
+            Some(Sending::Backup(tag)) => Some(tag.as_str()),
+            _ => None,
+        };
+        via.into_iter().chain(self.held.iter().map(String::as_str)).filter(|tag| super::backup::valid_tag(tag))
+    }
+
+    /// How many relay-like sessions they say they hold: the meeting place
+    /// and each backup relay.
+    fn relays_held(&self) -> usize {
+        let relays: BTreeSet<&String> = self.held.iter().filter(|held| *held == HELD_RELAY || super::backup::valid_tag(held)).collect();
+        relays.len()
+    }
+
+    /// Which relay a "relay" in their own report means. While they hold a
+    /// session to the meeting place, the meeting place. Without one, the
+    /// backup they send to, or else the first backup they hold in the order
+    /// a join prefers them (by tag); with none, the meeting place still.
+    ///
+    /// **Inferred, not read.** A route's hop chain cannot tell the main relay
+    /// from a backup (both are a relay's hop we did not dial as a host), and
+    /// the library gives no way to read the far side's hop of a session, so
+    /// a receiver cannot say which of its sessions a "relay" hop came in on.
+    /// Someone whose session to the meeting place is down has only backups
+    /// left to be its relay. Someone holding both is taken to read through
+    /// the meeting place, whose routes are the cheaper. **Its known limit**:
+    /// when the room splits, someone holding both who reads a sender that is
+    /// on the backup alone reads them through the backup, and is drawn
+    /// reading them through the meeting place.
+    fn venue_of<'p>(&'p self, venue: Option<&'p str>) -> Option<&'p str> {
+        if self.held.iter().any(|held| held == HELD_RELAY) {
+            return venue;
+        }
+        if let Some(Sending::Backup(tag)) = &self.via {
+            return Some(tag);
+        }
+        self.held.iter().filter(|held| super::backup::valid_tag(held)).min().map(String::as_str).or(venue)
+    }
+}
+
+/// Which of everyone's backup relays are drawn, at most [`BACKUPS_DRAWN`]:
+/// those we name first, then those the most people name, then by tag. A
+/// sender naming many tags gives each one voice, so it cannot push out the
+/// ones two or more people name.
+fn drawn_backups(people: &[Person]) -> BTreeSet<String> {
+    let mut named: BTreeMap<&str, (bool, usize)> = BTreeMap::new();
+    for person in people {
+        let theirs: BTreeSet<&str> = person.backups().collect();
+        for tag in theirs {
+            let entry = named.entry(tag).or_default();
+            entry.0 |= person.me;
+            entry.1 += 1;
+        }
+    }
+    let mut order: Vec<(&str, (bool, usize))> = named.into_iter().collect();
+    order.sort_by(|a, b| (!a.1.0, std::cmp::Reverse(a.1.1), a.0).cmp(&(!b.1.0, std::cmp::Reverse(b.1.1), b.0)));
+    order.into_iter().take(BACKUPS_DRAWN).map(|(tag, _)| tag.to_string()).collect()
 }
 
 /// A relay server, as a node.
@@ -571,8 +649,9 @@ pub fn meeting(meets_at: Option<&MeetsAt>, me: &str, people: &[Person]) -> Meeti
 /// Each node's health put on the web: the meeting place takes the verdict on
 /// "the relay", which means wherever the room meets (a relay server, or the
 /// person who hosts a `--host` room), and a host takes the verdict on it by
-/// id. Nobody else has one: never us, never someone who does not host, never
-/// a relay the room does not meet at. Should the meeting place have a verdict
+/// id, and a backup relay the verdict on it by tag. Nobody else has one:
+/// never us, never someone who does not host, never a relay the room does
+/// not meet at and that is no backup. Should the meeting place have a verdict
 /// as a host too, the one on it as the meeting place wins: that is the
 /// session the room runs on.
 pub(crate) fn with_health(mut web: Web, venue: &str, health: &[Shown]) -> Web {
@@ -582,6 +661,8 @@ pub(crate) fn with_health(mut web: Web, venue: &str, health: &[Shown]) -> Web {
             None
         } else if node.id == venue {
             find(&HealthNode::Relay).or_else(|| find(&HealthNode::Host(node.id.clone())))
+        } else if node.kind == Kind::Backup {
+            find(&HealthNode::Backup(node.id.clone()))
         } else if node.kind == Kind::Participant && node.can_host {
             find(&HealthNode::Host(node.id.clone()))
         } else {
@@ -613,12 +694,32 @@ pub fn build(people: &[Person], relays: &[Relay], venue: Option<&str>) -> Web {
 }
 
 /// Who a hop is, from everyone's claims.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Claim<'p> {
     Person(&'p str),
-    Venue,
+    /// A relay the room meets at: the meeting place, or the backup its
+    /// author is on ([`Person::venue_of`]); `None` when there is none to
+    /// draw.
+    Venue(Option<&'p str>),
     /// Claimed by two: named by neither, and drawn as nobody.
     Contested,
+}
+
+/// Who a hop is, from every claim made of it, each with whether its author
+/// is sure: a person of their own hops always, an author of its meeting
+/// place's hops only while it holds at most one relay-like session, since
+/// one holding the main relay and a backup cannot say which hop is which.
+/// The sure claims decide if there are any; two that differ name nobody.
+/// The same claims give the same answer in any order.
+fn settle<'p>(said: &BTreeSet<(bool, Claim<'p>)>) -> Claim<'p> {
+    let sure: BTreeSet<Claim> = said.iter().filter(|(sure, _)| *sure).map(|(_, claim)| *claim).collect();
+    let all: BTreeSet<Claim> = said.iter().map(|(_, claim)| *claim).collect();
+    let deciding = if sure.is_empty() { all } else { sure };
+    let mut each = deciding.into_iter();
+    match (each.next(), each.next()) {
+        (Some(claim), None) => claim,
+        _ => Claim::Contested,
+    }
 }
 
 /// A step of a path once named.
@@ -653,26 +754,36 @@ fn resolve<'p>(
         found.next().is_none().then_some(*first)
     };
     let known = |id: &str| ids.binary_search(&id).is_ok();
-    let mut claims: BTreeMap<u64, Claim<'p>> = BTreeMap::new();
-    let mut claim = |hop: u64, who: Claim<'p>| {
-        claims.entry(hop).and_modify(|seen| if *seen != who { *seen = Claim::Contested }).or_insert(who);
+    // Which relay each person's "relay" means; the first of an id wins, as
+    // the nodes do.
+    let mut venues: BTreeMap<&str, (Option<&'p str>, bool)> = BTreeMap::new();
+    for person in people.iter().rev() {
+        venues.insert(&person.id, (person.venue_of(venue), person.relays_held() <= 1));
+    }
+    let venue_for = |id: &str| venues.get(id).map_or((venue, true), |&said| said);
+    let mut said: BTreeMap<u64, BTreeSet<(bool, Claim<'p>)>> = BTreeMap::new();
+    let mut claim = |hop: u64, sure: bool, who: Claim<'p>| {
+        said.entry(hop).or_default().insert((sure, who));
     };
     for person in people {
         if let Some(hop) = person.hop {
-            claim(hop, Claim::Person(&person.id));
+            claim(hop, true, Claim::Person(&person.id));
         }
     }
     for (author, report) in reported.iter().filter(|(author, _)| known(author)) {
         for &hop in report.origin.iter().chain(&report.gates) {
-            claim(hop, Claim::Person(author));
+            claim(hop, true, Claim::Person(author));
         }
+        let (theirs, sure) = venue_for(author);
         for &hop in &report.venue {
-            claim(hop, Claim::Venue);
+            claim(hop, sure, Claim::Venue(theirs));
         }
     }
+    let claims: BTreeMap<u64, Claim<'p>> = said.iter().map(|(&hop, said)| (hop, settle(said))).collect();
     let mut paths = Vec::new();
     for (receiver, report) in reported.iter().filter(|(author, _)| known(author)) {
         let receiver = receiver.as_str();
+        let (their_venue, _) = venue_for(receiver);
         // An exception whose prefix fits several people is nobody's, and
         // those it fits are left undrawn rather than given the default the
         // writer meant them not to have.
@@ -703,10 +814,10 @@ fn resolve<'p>(
                 .enumerate()
                 .filter_map(|(at, hop)| match hop {
                     Hop::Person(prefix) => matching(prefix).map(Step::Node),
-                    Hop::Venue => venue.map(Step::Node),
+                    Hop::Venue => their_venue.map(Step::Node),
                     Hop::Unnamed(hop) => match claims.get(hop) {
                         Some(Claim::Person(id)) => Some(Step::Node(id)),
-                        Some(Claim::Venue) => venue.map(Step::Node),
+                        Some(Claim::Venue(at)) => at.map(Step::Node),
                         Some(Claim::Contested) => None,
                         None if at == 0 && silent => None,
                         None => Some(Step::Unnamed(*hop)),
@@ -738,17 +849,32 @@ pub fn build_reported(
     venue: Option<&str>,
     reported: &BTreeMap<String, Reported>,
 ) -> Web {
-    // **Backup relays are not drawn yet.** Someone whose media goes to one,
-    // or who holds one, is drawn as a build without backups reads their
-    // presence: that `via` is nothing said, and a backup in `held` is no line.
-    let drawn: Vec<Person> = people.iter().map(Person::without_backups).collect();
-    let people = &drawn[..];
+    // **Backup relays are drawn by tag**, those anyone names in `via` or
+    // `held`, us included, so someone who holds none still sees one others
+    // are on. A tag past the cap is read as a build without backups reads
+    // it: that `via` is nothing said, and that tag in `held` is no line.
+    let backups = drawn_backups(people);
+    let kept: Vec<Person> = people.iter().map(|person| person.keeping(&backups)).collect();
+    let people = &kept[..];
     let mut base: BTreeMap<&str, Node> = BTreeMap::new();
     for relay in relays {
         base.entry(&relay.id).or_insert_with(|| Node {
             kind: Kind::Relay,
             id: relay.id.clone(),
             name: relay.name.clone(),
+            can_host: false,
+            me: false,
+            says: None,
+            health: None,
+        });
+    }
+    // A tag is never an id, the word or an unnamed hop, so it takes no
+    // other node's place; the name is left to the map, which says it.
+    for tag in &backups {
+        base.entry(tag).or_insert_with(|| Node {
+            kind: Kind::Backup,
+            id: tag.clone(),
+            name: None,
             can_host: false,
             me: false,
             says: None,
@@ -853,8 +979,10 @@ pub fn build_reported(
         let Some(at) = index(&person.id) else { continue };
         let to = match &person.via {
             Some(Sending::Relay) => venue_at,
-            Some(Sending::Host(id)) => index(id),
-            Some(Sending::Backup(_)) | Some(Sending::Guests) | None => None,
+            // Like a host: carried there, always forth, and back too when
+            // they report nothing of what they receive.
+            Some(Sending::Host(id)) | Some(Sending::Backup(id)) => index(id),
+            Some(Sending::Guests) | None => None,
         };
         let Some(to) = to.filter(|&to| to != at) else { continue };
         says.push((at, to));
@@ -1081,28 +1209,6 @@ mod tests {
     fn an_older_build_reads_a_backup_as_nothing_said() {
         assert_eq!(clean_via(Some(Sending::Host(TAG.to_string())), ""), None);
         assert!(!valid_id(TAG) && TAG != HELD_RELAY);
-    }
-
-    /// Until the map draws backup relays, someone on one is drawn exactly as
-    /// someone who says nothing, and a backup's verdict lands on no node.
-    #[test]
-    fn someone_on_a_backup_is_drawn_as_someone_who_says_nothing() {
-        use crate::net::health::Health;
-        let (me, b, c) = (id('a'), id('b'), id('c'));
-        let on_backup = vec![
-            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
-            says(&b, Some(Sending::Backup(TAG.to_string())), &[TAG]),
-            says(&c, Some(Sending::Backup(TAG.to_string())), &[TAG, HELD_RELAY]),
-        ];
-        let silent = vec![
-            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
-            says(&b, None, &[]),
-            says(&c, None, &[HELD_RELAY]),
-        ];
-        assert_eq!(build(&on_backup, &server(), Some(RELAY_ID)), build(&silent, &server(), Some(RELAY_ID)));
-        let health = vec![verdict(HealthNode::Backup(TAG.to_string()), Health::Sluggish)];
-        let web = with_health(build(&on_backup, &server(), Some(RELAY_ID)), RELAY_ID, &health);
-        assert!(web.nodes.iter().all(|node| node.health.is_none()), "a backup's verdict was put on a node");
     }
 
     #[test]
@@ -1690,5 +1796,255 @@ mod tests {
         let reversed: Vec<Person> = people.iter().rev().cloned().collect();
         assert_eq!(build_reported(&reversed, &server(), Some(RELAY_ID), &reported), web);
         assert!(web.flows.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    // Backup relays.
+
+    fn tag(n: u32) -> String {
+        format!("relay:{n:08x}")
+    }
+
+    fn backup(tag: &str) -> Option<Sending> {
+        Some(Sending::Backup(tag.to_string()))
+    }
+
+    fn kind_of(web: &Web, id: &str) -> Option<Kind> {
+        web.index_of(id).map(|at| web.nodes[at].kind)
+    }
+
+    fn touches(web: &Web, id: &str) -> usize {
+        web.edges.iter().filter(|edge| edge.from == id || edge.to == id).count()
+    }
+
+    #[test]
+    fn a_held_backup_is_a_node_of_its_own_with_a_grey_line() {
+        let (me, b) = (id('a'), id('b'));
+        let people = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY, TAG]) },
+            says(&b, Some(Sending::Relay), &[HELD_RELAY]),
+        ];
+        let web = build(&people, &server(), Some(RELAY_ID));
+        assert_eq!(kind_of(&web, TAG), Some(Kind::Backup));
+        assert_eq!(web.nodes[web.index_of(TAG).unwrap()].name, None, "named by the map, from its tag");
+        assert!(web.lines().contains(&edge(&me, TAG, State::Held)));
+        assert_eq!(touches(&web, TAG), 1);
+        // Right after the main relay in the nodes' order, so on the arc.
+        assert_eq!(web.index_of(TAG), web.index_of(RELAY_ID).map(|at| at + 1));
+    }
+
+    #[test]
+    fn a_backup_only_others_name_is_still_drawn() {
+        let (me, b) = (id('a'), id('b'));
+        let people = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
+            says(&b, Some(Sending::Relay), &[HELD_RELAY, TAG]),
+        ];
+        let web = build(&people, &server(), Some(RELAY_ID));
+        assert_eq!(kind_of(&web, TAG), Some(Kind::Backup));
+        assert!(web.lines().contains(&edge(&b, TAG, State::Held)));
+        assert!(!web.lines().iter().any(|line| line.0 == me && line.1 == TAG));
+    }
+
+    #[test]
+    fn a_via_to_a_backup_carries_to_it_as_a_host_does() {
+        let (me, b) = (id('a'), id('b'));
+        let people = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
+            says(&b, backup(TAG), &[TAG]),
+        ];
+        let web = build(&people, &server(), Some(RELAY_ID));
+        let at = web.index_of(TAG).unwrap();
+        assert_eq!(web.nodes[web.index_of(&b).unwrap()].says, Some(at));
+        // Nobody reports: forth, and back too, as from someone on a host.
+        assert!(carries(&web, &b, TAG) && carries(&web, TAG, &b));
+        assert!(!web.lines().iter().any(|line| line.0 == b && line.1 == RELAY_ID), "not assumed on the relay");
+    }
+
+    /// A relay room of three, each over several sessions, with one backup
+    /// whose hop is 88 and the main relay's 99. `failover`: nobody holds
+    /// the main relay and everyone is on the backup.
+    fn backup_room(failover: bool) -> (Vec<Person>, BTreeMap<String, Reported>) {
+        let (a, b, c) = (id('a'), id('b'), id('c'));
+        let roster = [a.as_str(), b.as_str(), c.as_str()];
+        let (via, held, hop, venue): (Option<Sending>, &[&str], u64, &[u64]) =
+            if failover { (backup(TAG), &[TAG], 88, &[88]) } else { (Some(Sending::Relay), &[HELD_RELAY, TAG], 99, &[99, 88]) };
+        let people = vec![
+            Person { me: true, ..person(&a, via.clone(), held) },
+            person(&b, via.clone(), held),
+            person(&c, via.clone(), held),
+        ];
+        let gate = |who: &str| match who.as_bytes()[0] { b'a' => 11, b'b' => 21, _ => 31 };
+        let reported = roster
+            .iter()
+            .enumerate()
+            .map(|(n, &author)| {
+                let paths: Vec<(&str, Option<Vec<Hop>>)> = roster
+                    .iter()
+                    .filter(|&&other| other != author)
+                    // c says the meeting place by the word, the others by its hop.
+                    .map(|&other| (other, Some(if n == 2 { vec![Hop::Unnamed(gate(other)), Hop::Venue] } else { vec![Hop::Unnamed(gate(other)), Hop::Unnamed(hop)] })))
+                    .collect();
+                report(author, 10 * (n as u64 + 1), &[gate(author)], venue, &paths, &roster)
+            })
+            .collect();
+        (people, reported)
+    }
+
+    #[test]
+    fn with_the_main_relay_down_the_media_goes_through_the_backup() {
+        let (people, reported) = backup_room(true);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        assert_eq!(web.nodes.len(), 5, "three people, the relay and the backup");
+        assert_eq!(touches(&web, RELAY_ID), 0, "nobody reaches the main relay");
+        let at = web.index_of(TAG).unwrap();
+        assert_eq!(web.flows.len(), 6);
+        assert!(web.flows.iter().all(|flow| flow.between() == [at]), "{:?}", web.flows);
+        for c in ['a', 'b', 'c'] {
+            assert!(carries(&web, &id(c), TAG) && carries(&web, TAG, &id(c)), "{c}");
+        }
+        assert!(people.iter().all(|person| disagreements(&web, &person.id).is_empty()));
+    }
+
+    #[test]
+    fn with_both_held_the_media_goes_through_the_main_relay_and_the_backup_is_held() {
+        let (people, reported) = backup_room(false);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        let relay = web.index_of(RELAY_ID).unwrap();
+        assert!(web.flows.iter().all(|flow| flow.between() == [relay]), "{:?}", web.flows);
+        let to_backup: Vec<&Edge> = web.edges.iter().filter(|edge| edge.to == TAG || edge.from == TAG).collect();
+        assert_eq!(to_backup.len(), 3);
+        assert!(to_backup.iter().all(|edge| edge.state == State::Held && edge.forth + edge.back == 0));
+    }
+
+    #[test]
+    fn a_sure_claim_on_a_hop_beats_an_unsure_one() {
+        // a holds both relays and cannot say which hop 88 is; b holds the
+        // backup alone, so its 88 is the backup. c's chain names 88.
+        let (a, b, c) = (id('a'), id('b'), id('c'));
+        let roster = [a.as_str(), b.as_str(), c.as_str()];
+        let people = vec![
+            Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY, TAG]) },
+            person(&b, backup(TAG), &[TAG]),
+            person(&c, Some(Sending::Relay), &[HELD_RELAY]),
+        ];
+        let claims = |a_sure_too: bool| {
+            let b_venue: &[u64] = if a_sure_too { &[] } else { &[88] };
+            BTreeMap::from([
+                report(&a, 10, &[], &[99, 88], &[], &roster),
+                report(&b, 20, &[], b_venue, &[], &roster),
+                report(&c, 30, &[], &[99], &[(&b, Some(vec![Hop::Unnamed(88)]))], &roster),
+            ])
+        };
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &claims(false));
+        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
+        assert_eq!(flow.between(), [web.index_of(TAG).unwrap()]);
+        // With only a's unsure word, 88 is the main relay.
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &claims(true));
+        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
+        assert_eq!(flow.between(), [web.index_of(RELAY_ID).unwrap()]);
+        // Two sure authors who differ name nobody.
+        let mut both = claims(false);
+        both.insert(c.clone(), report(&c, 30, &[], &[99, 88], &[(&b, Some(vec![Hop::Unnamed(88)]))], &roster).1);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &both);
+        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
+        assert!(flow.between().is_empty(), "contested, so no hop: {:?}", flow.path);
+    }
+
+    /// The inference's known limit: when the room splits, someone holding
+    /// both relays who reads a sender that is on the backup alone is drawn
+    /// reading them through the main relay, wherever they really did.
+    #[test]
+    fn someone_holding_both_reads_the_meeting_place_even_when_the_sender_is_on_the_backup() {
+        let (a, b) = (id('a'), id('b'));
+        let roster = [a.as_str(), b.as_str()];
+        let people = vec![
+            Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY, TAG]) },
+            person(&b, backup(TAG), &[TAG]),
+        ];
+        let reported = BTreeMap::from([report(&a, 10, &[], &[], &[(&b, Some(vec![Hop::Venue]))], &roster)]);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
+        assert_eq!(flow.between(), [web.index_of(RELAY_ID).unwrap()], "drawn through the main relay");
+        // So b's own word and what a sees part, and the map says so.
+        assert_eq!(disagreements(&web, &b).len(), 1);
+    }
+
+    #[test]
+    fn at_most_four_backups_ours_first_then_the_most_named_and_one_sender_cannot_crowd_them_out() {
+        let (me, b, c, hostile) = (id('a'), id('b'), id('c'), id('d'));
+        let flood: Vec<String> = (0..16).map(|n| tag(0x100 + n)).collect();
+        let mut flooded: Vec<&str> = flood.iter().map(String::as_str).collect();
+        let (ours, shared) = (tag(0xfff), tag(0xffe));
+        flooded.push(&shared);
+        let people = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY, &ours]) },
+            says(&b, Some(Sending::Relay), &[HELD_RELAY, &shared]),
+            says(&c, Some(Sending::Relay), &[HELD_RELAY, &shared]),
+            // Its via names a tag that does not make the cut.
+            says(&hostile, backup(&flood[15]), &flooded),
+        ];
+        let web = build(&people, &server(), Some(RELAY_ID));
+        let drawn: Vec<&str> = web.nodes.iter().filter(|node| node.kind == Kind::Backup).map(|node| node.id.as_str()).collect();
+        assert_eq!(drawn.len(), BACKUPS_DRAWN);
+        assert!(drawn.contains(&ours.as_str()) && drawn.contains(&shared.as_str()), "{drawn:?}");
+        // Then by tag: the hostile sender's lowest two.
+        assert!(drawn.contains(&flood[0].as_str()) && drawn.contains(&flood[1].as_str()), "{drawn:?}");
+        // An undrawn tag in `via` is nothing said, and in `held` no line.
+        assert_eq!(web.nodes[web.index_of(&hostile).unwrap()].says, None);
+        assert_eq!(touches(&web, &hostile), 3, "shared and two of the flood, nothing more: {:?}", web.lines());
+        // The same whatever order people arrive in.
+        let reversed: Vec<Person> = people.iter().rev().cloned().collect();
+        assert_eq!(build(&reversed, &server(), Some(RELAY_ID)), web);
+    }
+
+    #[test]
+    fn a_malformed_tag_is_nothing_said() {
+        let (me, b) = (id('a'), id('b'));
+        // Made without the cleaning, as a caller could.
+        let people = vec![
+            Person { me: true, ..says(&me, Some(Sending::Relay), &[HELD_RELAY]) },
+            says(&b, backup("relay:NOPE0000"), &["relay:0123", "relay:https://x"]),
+        ];
+        let web = build(&people, &server(), Some(RELAY_ID));
+        assert!(web.nodes.iter().all(|node| node.kind != Kind::Backup));
+        assert_eq!(web.nodes[web.index_of(&b).unwrap()].says, None);
+        // The bad `held` entries are no backups, and name nobody either.
+        assert_eq!(touches(&web, &b), 0);
+    }
+
+    #[test]
+    fn a_backup_takes_its_own_verdict_and_not_the_main_relays() {
+        use crate::net::health::Health;
+        let (people, reported) = backup_room(true);
+        let health = vec![
+            verdict(HealthNode::Relay, Health::Sluggish),
+            verdict(HealthNode::Backup(TAG.to_string()), Health::Good),
+            verdict(HealthNode::Backup(tag(7)), Health::Held),
+        ];
+        let web = with_health(build_reported(&people, &server(), Some(RELAY_ID), &reported), RELAY_ID, &health);
+        let of = |who: &str| web.nodes[web.index_of(who).unwrap()].health.as_ref().map(|shown| shown.shown);
+        assert_eq!(of(TAG), Some(Health::Good));
+        assert_eq!(of(RELAY_ID), Some(Health::Sluggish));
+        assert!(web.index_of(&tag(7)).is_none(), "a verdict draws no node");
+    }
+
+    #[test]
+    fn a_hundred_people_with_four_backups_build_quickly_and_the_same_every_time() {
+        let tags: Vec<String> = (0..4).map(tag).collect();
+        let people: Vec<Person> = (0..100)
+            .map(|n| {
+                let mut held: Vec<&str> = vec![HELD_RELAY];
+                held.extend(tags.iter().map(String::as_str));
+                let via = if n % 7 == 3 { backup(&tags[n % 4]) } else { Some(Sending::Relay) };
+                Person { me: n == 42, ..says(&numbered(n), via, &held) }
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let web = build(&people, &server(), Some(RELAY_ID));
+        let reversed: Vec<Person> = people.iter().rev().cloned().collect();
+        let again = build(&reversed, &server(), Some(RELAY_ID));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+        assert_eq!(web, again);
+        assert_eq!(web.nodes.iter().filter(|node| node.kind == Kind::Backup).count(), 4);
     }
 }
