@@ -331,7 +331,7 @@ pub fn BackupRelays(
                                     .rooms()
                                     .iter()
                                     .find(|entry| entry.key() == key)
-                                    .map(|entry| entry.invite(me.as_deref()));
+                                    .map(|entry| entry.invite(me.as_deref(), local.announced_backups()));
                                 if let Some(invite) = invite {
                                     copy_to_clipboard(&invite);
                                 }

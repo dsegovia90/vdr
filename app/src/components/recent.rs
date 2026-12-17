@@ -100,7 +100,7 @@ pub fn RecentRoomList(
                                         .rooms()
                                         .iter()
                                         .find(|room| room.key() == key)
-                                        .map(|room| room.invite(me.as_deref()));
+                                        .map(|room| room.invite(me.as_deref(), local.announced_backups()));
                                     if let Some(invite) = invite {
                                         copy_to_clipboard(&invite);
                                     }

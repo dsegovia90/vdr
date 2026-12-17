@@ -742,6 +742,10 @@ pub struct PeerStats {
     /// own entry only; set by `sessions` as it changes, for the Topology
     /// tab's list.
     backup_reach: std::sync::Mutex<BTreeMap<String, super::backup::Reach>>,
+    /// The links, tokens and all, of the backup relays our join holds that
+    /// work for us, for the `backups` field of our presence. Our own entry
+    /// only; set by `sessions` as it changes. Never logged or shown.
+    backups_said: std::sync::Mutex<Vec<String>>,
     /// Where the call is, as the winning choice we heard or made; repeated
     /// in our presence while `move_calls` is on. Our own entry only.
     call_on: std::sync::Mutex<Option<super::moves::CallOn>>,
@@ -969,6 +973,7 @@ impl Default for PeerStats {
             spare_route: AtomicBool::new(true),
             announced_backups: AtomicBool::new(true),
             backup_reach: std::sync::Mutex::new(BTreeMap::new()),
+            backups_said: std::sync::Mutex::new(Vec::new()),
             call_on: std::sync::Mutex::new(None),
             hosts_room: AtomicBool::new(false),
             link: std::sync::Mutex::new(None),
@@ -1512,6 +1517,21 @@ impl PeerStats {
         self.backup_reach.lock().is_ok_and(|mut slot| {
             let changed = *slot != reach;
             *slot = reach;
+            changed
+        })
+    }
+
+    /// The links of the backup relays we announce: secrets, for our
+    /// presence only. Empty outside a join.
+    pub(super) fn backups_said(&self) -> Vec<String> {
+        self.backups_said.lock().map(|said| said.clone()).unwrap_or_default()
+    }
+
+    /// Whether it changed.
+    pub(super) fn set_backups_said(&self, links: Vec<String>) -> bool {
+        self.backups_said.lock().is_ok_and(|mut slot| {
+            let changed = *slot != links;
+            *slot = links;
             changed
         })
     }

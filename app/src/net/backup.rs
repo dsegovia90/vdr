@@ -8,10 +8,20 @@
 //! its own token, because two relays sign their tokens with separate keys.
 //!
 //! **Where they come from**: an invite (as `host=` values that are links,
-//! which tells them from a host's `<id>.<door>`), and later the room's
-//! presence. Builds from v0.5.0 read every `host=` value as a host and drop
-//! one that is not an id and a door, so an invite carrying backups still
-//! works there, without them (pinned in `recent.rs`'s tests).
+//! which tells them from a host's `<id>.<door>`), the Topology tab, and the
+//! room's presence ([`Announced`]): everyone says the backups they hold that
+//! work for them, so someone who joined with an older link learns them
+//! during the call. Builds from v0.5.0 read every `host=` value as a host
+//! and drop one that is not an id and a door, so an invite carrying backups
+//! still works there, without them (pinned in `recent.rs`'s tests).
+//!
+//! **Anyone in the room can announce any relay, and everyone who uses
+//! announced backups dials it** (the Topology tab's switch says whether we
+//! do). That relay then sees every member's address and presence and can ask
+//! for the spare offer of their media. Accepted, and said where the switch
+//! is; the limits are that an announcement only fills a free place
+//! ([`takes`]), never displaces a backup chosen by link ([`settle`]), and a
+//! removed relay stays removed.
 //!
 //! **What is kept is cleaned first** ([`clean`]): an http, https or iroh link
 //! with no user, no fragment, and no query but its token, so nothing else a
@@ -20,10 +30,10 @@
 //! [`Backup`]'s `Debug` is written by hand and a backup is named by its
 //! [`tag`] wherever it has to be named.
 //!
-//! **One per relay, the newest heard winning** ([`heard`]): a relay is its
-//! identity, so a fresh token for one replaces the old. At most
-//! [`BACKUPS_KEPT`], the most recently heard; forgotten after [`EXPIRES`]
-//! unheard. **One removed here stays removed** ([`Dropped`]): its identity is
+//! **One per relay** ([`heard`]): a relay is its identity, so a fresh token
+//! for one replaces the old: the newest from a link, or an announced one
+//! that runs out later. At most [`BACKUPS_KEPT`], those from a link first;
+//! forgotten after [`EXPIRES`] unheard. **One removed here stays removed** ([`Dropped`]): its identity is
 //! kept, no token with it, and the same relay announced again is ignored. An
 //! invite is someone's deliberate choice and brings it back.
 //!
@@ -205,6 +215,16 @@ pub type Dropped = Vec<String>;
 
 /// Takes in a backup heard now, under the rules in the module doc. Returns
 /// whether the list changed.
+///
+/// **Which link a relay keeps depends on where the new one came from.** A
+/// link (an invite, or one pasted on the Topology tab) is someone's choice:
+/// the newest heard wins, and the relay counts as from a link from then on.
+/// One announced in presence replaces the kept link only when its token runs
+/// out later ([`outlasts`]): two members holding different tokens for one
+/// relay each say theirs every couple of seconds, and "newest heard" would
+/// swap between them for the whole call. A relay chosen by link keeps saying
+/// so when an announced token replaces its own: the relay was chosen, only
+/// its token moved on.
 pub fn heard(backups: &mut Vec<Backup>, dropped: &mut Dropped, backup: Backup, now: u64) -> bool {
     let identity = backup.identity();
     if dropped.contains(&identity) {
@@ -216,11 +236,19 @@ pub fn heard(backups: &mut Vec<Backup>, dropped: &mut Dropped, backup: Backup, n
     let before = backups.clone();
     match backups.iter_mut().find(|known| known.identity() == identity) {
         Some(known) => {
-            if backup.heard >= known.heard {
-                known.link = backup.link;
-                if backup.told_by.is_some() {
-                    known.told_by = backup.told_by;
+            match &backup.told_by {
+                None if backup.heard >= known.heard => {
+                    known.link = backup.link;
+                    known.told_by = None;
                 }
+                None => {}
+                Some(_) if backup.link != known.link && outlasts(&backup.link, &known.link) => {
+                    known.link = backup.link;
+                    if known.told_by.is_some() {
+                        known.told_by = backup.told_by;
+                    }
+                }
+                Some(_) => {}
             }
             known.heard = known.heard.max(backup.heard);
         }
@@ -228,6 +256,34 @@ pub fn heard(backups: &mut Vec<Backup>, dropped: &mut Dropped, backup: Backup, n
     }
     settle(backups, None, now);
     *backups != before
+}
+
+/// When the token in `link` runs out, in seconds since the Unix epoch: its
+/// JWT's `exp`, read without checking the signature, which only the relay
+/// can. `None` for a link without a token, a token that is not a JWT, or one
+/// that says no expiry. Never fails loudly and never says what it read: the
+/// token is a secret.
+pub fn expires(link: &str) -> Option<u64> {
+    use base64::Engine;
+    let url = url::Url::parse(link).ok()?;
+    let token = url.query_pairs().find(|(key, _)| key == "jwt").map(|(_, value)| value.into_owned())?;
+    let mut parts = token.split('.');
+    let (_header, claims, _signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(claims.trim_end_matches('=')).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = claims.get("exp")?;
+    exp.as_u64()
+        .or_else(|| exp.as_f64().filter(|exp| exp.is_finite() && *exp >= 0.0).map(|exp| exp as u64))
+}
+
+/// Whether the token in `new` runs out later than the one in `known`. Only
+/// when both can be read: a tie, or a token we cannot read on either side,
+/// keeps what is kept, so nothing swaps back and forth.
+pub fn outlasts(new: &str, known: &str) -> bool {
+    matches!((expires(new), expires(known)), (Some(new), Some(known)) if new > known)
 }
 
 /// Removes the relay with this identity and remembers that it was removed.
@@ -240,12 +296,16 @@ pub fn drop_relay(backups: &mut Vec<Backup>, dropped: &mut Dropped, identity: &s
 }
 
 /// Puts a list in the shape it is kept in: none expired by `now`, none that
-/// is the main relay (when given), one per identity (the most recently
-/// heard), most recently heard first, at most [`BACKUPS_KEPT`].
+/// is the main relay (when given), one per identity, at most
+/// [`BACKUPS_KEPT`]: those from a link first, then those announced in
+/// presence, each most recently heard first.
+///
+/// **A link outranks an announcement under the cap**, so four relays
+/// announced by others never push out one someone chose by link.
 pub fn settle(backups: &mut Vec<Backup>, main: Option<&url::Url>, now: u64) {
     let main = main.map(identity);
     backups.retain(|backup| now.saturating_sub(backup.heard) < EXPIRES && Some(backup.identity()) != main);
-    backups.sort_by_key(|backup| std::cmp::Reverse(backup.heard));
+    backups.sort_by_key(|backup| (backup.told_by.is_some(), std::cmp::Reverse(backup.heard)));
     let mut seen = std::collections::HashSet::new();
     backups.retain(|backup| seen.insert(backup.identity()));
     backups.truncate(BACKUPS_KEPT);
@@ -419,6 +479,118 @@ pub enum Reach {
     TurnedAway,
 }
 
+// What presence says: the backup relays someone holds, as full links.
+
+/// The `backups` field of presence: the links, tokens and all, of the backup
+/// relays the sender holds and that work for them, so that whoever joined
+/// without them can use them too.
+///
+/// **A secret field.** Everyone in the room and every relay carrying the
+/// document can read it; nothing here shows it anywhere else. Its `Debug`
+/// is written by hand and gives tags only.
+///
+/// Said cleaned, one per relay, sorted by tag, at most [`BACKUPS_KEPT`]
+/// ([`Announced::said`]); absent when empty, so a document from someone
+/// holding none is byte-for-byte an older build's.
+#[derive(Clone, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Announced(Vec<String>);
+
+/// By hand: every entry carries a token.
+impl std::fmt::Debug for Announced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|link| clean(link).map_or_else(|| "unreadable".to_string(), |url| tag(&identity(&url)))))
+            .finish()
+    }
+}
+
+impl Announced {
+    /// What a document says from these links, the same rules on the way out
+    /// and on the way in: each cleaned (one that does not clean is dropped),
+    /// one per relay (the first given), sorted by tag, at most
+    /// [`BACKUPS_KEPT`]. Sorted, so the same set is the same document and
+    /// the announcer's compare sees no change where there is none.
+    pub fn said(links: impl IntoIterator<Item = String>) -> Self {
+        let mut said: Vec<(String, String, String)> = Vec::new();
+        for link in links {
+            let Some(url) = clean(&link) else { continue };
+            let named = identity(&url);
+            if said.iter().any(|(_, known, _)| *known == named) {
+                continue;
+            }
+            said.push((tag(&named), named, url.to_string()));
+        }
+        said.sort();
+        said.truncate(BACKUPS_KEPT);
+        Self(said.into_iter().map(|(_, _, link)| link).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The links: for dialling and keeping only, never a log or a screen.
+    pub fn links(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// How many entries of someone's `backups` are looked at at all: what a
+/// well-behaved sender says at most, twice over.
+const ANNOUNCED_LOOKED_AT: usize = 2 * BACKUPS_KEPT;
+
+/// Reads the `backups` field of presence, and **never fails**: one parse
+/// error in a presence document ends listening to that peer, and the error's
+/// text, which the log keeps, would quote the field, token and all. Anything
+/// but an array is nothing said; an entry that is not a string, is over
+/// [`LINK_MAX`] or does not clean costs only itself; past the first
+/// [`ANNOUNCED_LOOKED_AT`] entries nothing is looked at; then [`Announced::said`].
+pub fn lenient_announced<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Announced, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    let serde_json::Value::Array(entries) = value else { return Ok(Announced::default()) };
+    Ok(Announced::said(entries.into_iter().take(ANNOUNCED_LOOKED_AT).filter_map(|entry| match entry {
+        serde_json::Value::String(link) if link.len() <= LINK_MAX => Some(link),
+        _ => None,
+    })))
+}
+
+/// The links in `sender`'s announcement that we would keep for the room
+/// whose main relay is `main`, cleaned again with the sender's id whatever
+/// their build did: each a [`Backup`] told by them (so not the main relay,
+/// and only from a sender whose id is an endpoint id), and never an `iroh://`
+/// link to the sender or to `me`: a person is a host, said with a door, not
+/// a relay. Sorted by tag, so among several the lowest tags are looked at
+/// first, by everyone alike.
+pub fn from_presence(announced: &Announced, main: &url::Url, sender: &str, me: &str) -> Vec<String> {
+    let mut kept: Vec<(String, String)> = announced
+        .links()
+        .iter()
+        .filter_map(|link| Backup::new(link, main, Some(sender), 0))
+        .filter(|backup| {
+            backup
+                .url()
+                .is_none_or(|url| url.scheme() != "iroh" || !matches!(url.host_str(), Some(host) if host == sender || host == me))
+        })
+        .map(|backup| (backup.tag(), backup.link))
+        .collect();
+    kept.sort();
+    kept.dedup_by(|a, b| a.0 == b.0);
+    kept.into_iter().map(|(_, link)| link).collect()
+}
+
+/// Whether a backup announced to a join is taken while it uses `used`: one
+/// it already uses (a fresh link for it, judged by [`heard`]), or a new one
+/// while it uses fewer than [`BACKUPS_KEPT`].
+///
+/// **An announced backup only fills a free place.** It never displaces one
+/// the join started with, one someone chose by link, or one whose session
+/// works: whatever is used stays.
+pub fn takes(used: &[Backup], announced: &Backup) -> bool {
+    let named = announced.identity();
+    used.iter().any(|backup| backup.identity() == named) || used.len() < BACKUPS_KEPT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,16 +687,216 @@ mod tests {
         );
     }
 
+    /// A backup from a link (an invite, or pasted on the tab).
+    fn linked(link: &str, heard: u64) -> Backup {
+        Backup::new(link, &main(), None, heard).expect("a backup")
+    }
+
     #[test]
     fn the_newest_heard_link_for_a_relay_wins_and_an_older_one_does_not() {
         let (mut backups, mut dropped) = (Vec::new(), Dropped::new());
-        assert!(heard(&mut backups, &mut dropped, backup("https://b.example.com/team?jwt=one", 10), 10));
-        assert!(heard(&mut backups, &mut dropped, backup("https://b.example.com/team?jwt=two", 20), 20));
+        assert!(heard(&mut backups, &mut dropped, linked("https://b.example.com/team?jwt=one", 10), 10));
+        assert!(heard(&mut backups, &mut dropped, linked("https://b.example.com/team?jwt=two", 20), 20));
         assert_eq!(backups.len(), 1);
         assert!(backups[0].link().ends_with("jwt=two"));
-        assert!(!heard(&mut backups, &mut dropped, backup("https://b.example.com/team?jwt=old", 15), 20), "older than what is kept");
+        assert!(!heard(&mut backups, &mut dropped, linked("https://b.example.com/team?jwt=old", 15), 20), "older than what is kept");
         assert!(backups[0].link().ends_with("jwt=two"));
-        assert!(!heard(&mut backups, &mut dropped, backup("https://b.example.com/team?jwt=two", 20), 20), "the same again");
+        assert!(!heard(&mut backups, &mut dropped, linked("https://b.example.com/team?jwt=two", 20), 20), "the same again");
+        // An invite for a relay first heard in presence makes it one from a link.
+        assert!(heard(&mut backups, &mut dropped, backup("https://c.example.com/team", 30), 30));
+        assert!(heard(&mut backups, &mut dropped, linked("https://c.example.com/team?jwt=x", 31), 31));
+        assert!(backups.iter().all(|kept| kept.told_by().is_none()));
+    }
+
+    /// A token as a relay's key would sign one, `exp` given or left out.
+    fn jwt(claims: &str) -> String {
+        use base64::Engine;
+        let encode = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+        format!("{}.{}.{}", encode(r#"{"alg":"HS256","typ":"JWT"}"#), encode(claims), encode("signature"))
+    }
+
+    fn expiring(at: u64) -> String {
+        jwt(&format!(r#"{{"root":"team","exp":{at},"iat":1}}"#))
+    }
+
+    #[test]
+    fn a_tokens_expiry_is_read_without_the_key_and_anything_else_is_none() {
+        assert_eq!(expires(&format!("https://b.example.com/team?jwt={}", expiring(1_900_000_000))), Some(1_900_000_000));
+        assert_eq!(expires(&format!("https://b.example.com/team?jwt={}", jwt(r#"{"exp":17.9}"#))), Some(17));
+        // Padded, as some signers write it.
+        let padded = format!("{}=", jwt(r#"{"exp":5}"#).split('.').take(2).collect::<Vec<_>>().join("."));
+        assert_eq!(expires(&format!("https://b.example.com/team?jwt={padded}.sig")), Some(5));
+        for link in [
+            "https://b.example.com/team".to_string(),
+            "https://b.example.com/team?jwt=".to_string(),
+            "https://b.example.com/team?jwt=plain-token".to_string(),
+            "https://b.example.com/team?jwt=a.b".to_string(),
+            "https://b.example.com/team?jwt=a.b.c.d".to_string(),
+            "https://b.example.com/team?jwt=a.!!!.c".to_string(),
+            format!("https://b.example.com/team?jwt={}", jwt(r#"{"root":"team"}"#)),
+            format!("https://b.example.com/team?jwt={}", jwt(r#"{"exp":"soon"}"#)),
+            format!("https://b.example.com/team?jwt={}", jwt(r#"{"exp":-4}"#)),
+            format!("https://b.example.com/team?jwt={}", jwt(r#"[1,2]"#)),
+            format!("https://b.example.com/team?jwt={}", jwt("not json")),
+            "not a link".to_string(),
+        ] {
+            assert_eq!(expires(&link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn an_announced_token_replaces_the_kept_one_only_when_it_runs_out_later() {
+        let at = |exp: u64| format!("https://b.example.com/team?jwt={}", expiring(exp));
+        let (mut backups, mut dropped) = (Vec::new(), Dropped::new());
+        heard(&mut backups, &mut dropped, backup(&at(100), 10), 10);
+        assert!(heard(&mut backups, &mut dropped, backup(&at(200), 11), 11), "later");
+        assert_eq!(backups[0].link(), at(200));
+        heard(&mut backups, &mut dropped, backup(&at(150), 12), 12);
+        assert_eq!(backups[0].link(), at(200), "earlier: kept, however recently heard");
+        assert_eq!(backups[0].heard_at(), 12, "but heard all the same");
+        let same_exp = format!("https://b.example.com/team?jwt={}", jwt(r#"{"exp":200,"other":1}"#));
+        heard(&mut backups, &mut dropped, backup(&same_exp, 13), 13);
+        assert_eq!(backups[0].link(), at(200), "a tie keeps what we have");
+        heard(&mut backups, &mut dropped, backup("https://b.example.com/team?jwt=unreadable", 14), 14);
+        assert_eq!(backups[0].link(), at(200), "unreadable: kept");
+        // Two holders saying theirs in turn: nothing swaps.
+        for n in 0..6 {
+            let link = if n % 2 == 0 { at(150) } else { at(200) };
+            heard(&mut backups, &mut dropped, backup(&link, 20 + n), 20 + n);
+            assert_eq!(backups[0].link(), at(200));
+        }
+        // Over an unreadable token kept, nothing announced wins either.
+        let (mut plain, mut dropped) = (vec![backup("https://c.example.com/team?jwt=plain", 1)], Dropped::new());
+        heard(&mut plain, &mut dropped, backup(&format!("https://c.example.com/team?jwt={}", expiring(9_999)), 2), 2);
+        assert!(plain[0].link().ends_with("jwt=plain"));
+        // A relay chosen by link takes the longer-lived announced token and
+        // still says it is from a link.
+        let mut chosen = vec![linked(&at(100), 1)];
+        heard(&mut chosen, &mut dropped, backup(&at(300), 2), 2);
+        assert_eq!((chosen[0].link(), chosen[0].told_by()), (at(300).as_str(), None));
+    }
+
+    #[test]
+    fn under_the_cap_a_backup_from_a_link_outranks_announced_ones_however_recent() {
+        let (mut backups, mut dropped) = (Vec::new(), Dropped::new());
+        heard(&mut backups, &mut dropped, linked("https://chosen.example.com/team", 1), 1);
+        for n in 0..BACKUPS_KEPT as u64 + 2 {
+            heard(&mut backups, &mut dropped, backup(&format!("https://a{n}.example.com/team"), 10 + n), 10 + n);
+        }
+        assert_eq!(backups.len(), BACKUPS_KEPT);
+        assert_eq!(backups[0].link(), "https://chosen.example.com/team");
+        assert!(backups[1..].iter().all(|kept| kept.told_by().is_some()));
+        assert_eq!(url(backups[1].link()).host_str(), Some("a5.example.com"), "then the announced, most recently heard first");
+    }
+
+    fn announced(links: &[&str]) -> Announced {
+        Announced::said(links.iter().map(|link| link.to_string()))
+    }
+
+    #[test]
+    fn what_is_said_is_cleaned_one_per_relay_sorted_by_tag_and_capped() {
+        let said = announced(&[
+            "https://b.example.com/team?jwt=one&door=x",
+            "https://b.example.com:443/team?jwt=two",
+            "ftp://c.example.com/team",
+            "https://c.example.com/team",
+            "https://d.example.com/team",
+            "https://e.example.com/team",
+            "https://f.example.com/team",
+        ]);
+        assert_eq!(said.links().len(), BACKUPS_KEPT);
+        assert!(said.links().contains(&"https://b.example.com/team?jwt=one".to_string()), "the first for a relay, cleaned");
+        let tags: Vec<String> = said.links().iter().map(|link| tag(&identity(&url(link)))).collect();
+        let mut sorted = tags.clone();
+        sorted.sort();
+        assert_eq!(tags, sorted);
+        let mut reversed = said.links().to_vec();
+        reversed.reverse();
+        assert_eq!(said, Announced::said(reversed), "the same set is the same document, in any order");
+        assert!(Announced::default().is_empty());
+        assert_eq!(serde_json::to_string(&announced(&["https://b.example.com/team"])).unwrap(), r#"["https://b.example.com/team"]"#);
+    }
+
+    #[test]
+    fn what_is_announced_never_shows_a_link() {
+        let said = announced(&[&format!("https://b.example.com/team?jwt={TOKEN}"), "https://c.example.com/team"]);
+        let shown = format!("{said:?}");
+        assert!(!shown.contains(TOKEN) && !shown.contains("backup-secret") && !shown.contains("example.com"), "{shown}");
+        assert!(shown.contains("relay:59a8c39c"), "{shown}");
+    }
+
+    #[test]
+    fn the_field_is_read_leniently_and_never_fails() {
+        #[derive(Deserialize)]
+        struct Document {
+            #[serde(default, deserialize_with = "lenient_announced")]
+            backups: Announced,
+            #[serde(default)]
+            name: Option<String>,
+        }
+        let read = |backups: &str| -> Document {
+            let text = format!(r#"{{"name":"Ada","backups":{backups}}}"#);
+            let document: Document = serde_json::from_str(&text).unwrap_or_else(|_| panic!("failed on {}", text.len()));
+            // The same through a `Value`, as moq-json decodes a document.
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let again = <Document as Deserialize>::deserialize(&value).unwrap_or_else(|_| panic!("failed on {}", text.len()));
+            assert!(again.backups == document.backups);
+            assert_eq!(document.name.as_deref(), Some("Ada"));
+            document
+        };
+        let long = format!(r#""https://b.example.com/team?jwt={}""#, "x".repeat(LINK_MAX));
+        let many: Vec<String> = (0..50).map(|n| format!(r#""https://b{n}.example.com/team""#)).collect();
+        for hostile in [
+            "5",
+            r#""https://b.example.com/team""#,
+            "{}",
+            r#"{"0":"https://b.example.com/team"}"#,
+            "null",
+            "true",
+            "[]",
+            r#"[1,null,"ftp://x",{},[],"not a link",""]"#,
+            &format!("[{long}]"),
+            r#"["https://user:pass@b.example.com/team","https://b.example.com/team#x","iroh://nobody/team"]"#,
+        ] {
+            assert!(read(hostile).backups.is_empty(), "{hostile}");
+        }
+        let kept = read(r#"[7,"https://b.example.com/team?jwt=t&door=d",null]"#).backups;
+        assert_eq!(kept.links(), ["https://b.example.com/team?jwt=t"]);
+        assert_eq!(read(&format!("[{}]", many.join(","))).backups.links().len(), BACKUPS_KEPT);
+        // Past the first entries looked at, nothing is.
+        let late = format!("[{},\"https://late.example.com/team\"]", ["1"; ANNOUNCED_LOOKED_AT].join(","));
+        assert!(read(&late).backups.is_empty());
+        let absent: Document = serde_json::from_str(r#"{"name":"Ada"}"#).unwrap();
+        assert!(absent.backups.is_empty());
+    }
+
+    #[test]
+    fn an_announcement_is_cleaned_with_the_senders_id() {
+        let sender = id('a');
+        let me = id('b');
+        let said = announced(&[
+            "https://relay.example.com/team?jwt=main-again",
+            "https://b.example.com/team?jwt=t",
+            &format!("iroh://{sender}/team"),
+            &format!("iroh://{me}/team"),
+            &format!("iroh://{}/team", id('c')),
+        ]);
+        let kept = from_presence(&said, &main(), &sender, &me);
+        assert_eq!(kept.len(), 2, "{}", kept.len());
+        assert!(kept.contains(&"https://b.example.com/team?jwt=t".to_string()));
+        assert!(kept.contains(&format!("iroh://{}/team", id('c'))));
+        let tags: Vec<String> = kept.iter().map(|link| tag(&identity(&url(link)))).collect();
+        assert!(tags.windows(2).all(|pair| pair[0] < pair[1]), "sorted by tag");
+        assert!(from_presence(&said, &main(), "not-an-id", &me).is_empty(), "a sender that is no endpoint id says nothing");
+    }
+
+    #[test]
+    fn an_announced_backup_only_fills_a_free_place() {
+        let used: Vec<Backup> = (0..BACKUPS_KEPT).map(|n| linked(&format!("https://b{n}.example.com/team"), 1)).collect();
+        assert!(takes(&used, &backup("https://b0.example.com/team?jwt=new", 2)), "one already used");
+        assert!(!takes(&used, &backup("https://x.example.com/team", 2)), "full");
+        assert!(takes(&used[..BACKUPS_KEPT - 1], &backup("https://x.example.com/team", 2)));
+        assert!(takes(&[], &backup("https://x.example.com/team", 2)));
     }
 
     #[test]

@@ -84,7 +84,11 @@ directories = "6"
 # compiled for the host through dozens of crates, so declaring it adds no
 # package.
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
+# Reading when a backup relay's token runs out (`net::backup::expires`), to
+# keep the longer-lived of two tokens heard for one relay. Already in the
+# tree through reqwest and others, so declaring it adds no package.
+base64 = "0.22.1"
+serde ={ version = "1", features = ["derive"] }
 serde_json = "1"
 # The decode pipeline calls `tokio::spawn`, so building one needs a runtime in
 # context even for the in-process loopback -- there is no non-async way in.

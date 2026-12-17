@@ -8983,6 +8983,7 @@ dependencies = [
  "anyrender",
  "arboard",
  "ashpd",
+ "base64 0.22.1",
  "blitz-dom",
  "bytes",
  "cameras",

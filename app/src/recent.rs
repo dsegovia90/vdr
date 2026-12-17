@@ -309,14 +309,24 @@ impl Room {
     /// recently heard, then its backup relays. **Carries the token, every
     /// door and every backup's token**: for the clipboard, never a screen or
     /// a log.
-    pub fn invite(&self, me: Option<&str>) -> String {
+    ///
+    /// With announced backups switched off (`announced_on` false) the
+    /// backups others announced are left out: an invite makes them "from a
+    /// link" at the other end, which would get round that person's switch
+    /// with relays we do not use ourselves.
+    pub fn invite(&self, me: Option<&str>, announced_on: bool) -> String {
         let Some(mut url) = self.url() else { return self.link.clone() };
         let ours = me.zip(self.door.as_deref()).and_then(|(me, door)| Host::new(me, door, None, 0));
         let hosts: Vec<String> = ours
             .iter()
             .chain(self.hosts.iter().filter(|host| Some(host.id.as_str()) != me))
             .map(Host::param)
-            .chain(self.backups.iter().map(|backup| backup.link().to_string()))
+            .chain(
+                self.backups
+                    .iter()
+                    .filter(|backup| backup::usable(backup.told_by(), announced_on))
+                    .map(|backup| backup.link().to_string()),
+            )
             .collect();
         if !hosts.is_empty() {
             let mut pairs = url.query_pairs_mut();
@@ -447,6 +457,14 @@ impl RecentRooms {
             }
         }
         found
+    }
+
+    /// Whether the relay with this identity was removed from the room with
+    /// this key here, and so stays removed whoever announces it.
+    pub fn dropped_backup(&self, key: &str, identity: &str) -> bool {
+        self.rooms
+            .iter()
+            .any(|room| room.key() == key && room.dropped_backups.iter().any(|gone| gone == identity))
     }
 
     /// Whether the backup tagged `tag` of the room with this key is due to
@@ -974,7 +992,7 @@ mod tests {
         list.heard(&key, host('b', OTHER_DOOR, 10), 10);
         list.heard(&key, host('c', DOOR, 20), 20);
         let me = hex('a');
-        let invite = list.rooms()[0].invite(Some(&me));
+        let invite = list.rooms()[0].invite(Some(&me), true);
         let parsed = url(&invite);
         let Invite { link, hosts, backups } = split_invite(&parsed, 99);
         assert!(backups.is_empty());
@@ -984,7 +1002,7 @@ mod tests {
         assert!(hosts.iter().all(|host| host.told_by.is_none() && host.heard == 99));
         assert_eq!(identity(&parsed), key, "an invite is the same room as its link");
 
-        let alone = list.rooms()[0].invite(None);
+        let alone = list.rooms()[0].invite(None, true);
         assert_eq!(split_invite(&url(&alone), 0).hosts.len(), 2, "without us, the hosts heard");
     }
 
@@ -1015,7 +1033,7 @@ mod tests {
     #[test]
     fn an_invite_carries_the_backups_as_hosts_that_are_links_and_splits_back_into_them() {
         let (list, key) = with_backups();
-        let invite = list.rooms()[0].invite(None);
+        let invite = list.rooms()[0].invite(None, true);
         assert!(invite.contains("&host=https%3A%2F%2Fbackup.example.com%2Fteam%3Fjwt%3D"), "percent-encoded: {}", invite.len());
         assert!(invite.contains(&format!("&host=iroh%3A%2F%2F{}%2Fteam", hex('c'))));
         let parsed = url(&invite);
@@ -1026,6 +1044,33 @@ mod tests {
         let links: Vec<&str> = backups.iter().map(Backup::link).collect();
         assert_eq!(links, [format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}"), format!("iroh://{}/team", hex('c'))]);
         assert!(backups.iter().all(|backup| backup.heard_at() == 99));
+    }
+
+    /// With announced backups switched off, our invite carries only the
+    /// backups that came to us in a link: passing on the others would make
+    /// them "from a link" to whoever we hand it to.
+    #[test]
+    fn an_invite_leaves_out_announced_backups_while_they_are_switched_off() {
+        let (mut list, key) = with_backups();
+        let main = url(list.rooms()[0].link());
+        let told = Backup::new("https://told.example.com/team?jwt=told", &main, Some(&hex('d')), 11).unwrap();
+        assert!(list.heard_backup(&key, told, 11));
+        let on = list.rooms()[0].invite(None, true);
+        let off = list.rooms()[0].invite(None, false);
+        assert!(on.contains("told.example.com"));
+        assert!(!off.contains("told.example.com"), "an announced backup passed on while switched off");
+        assert!(off.contains("backup.example.com") && off.contains(&hex('c')), "the linked ones stay");
+    }
+
+    #[test]
+    fn a_relay_removed_here_is_said_to_be_removed_by_identity() {
+        let (mut list, key) = with_backups();
+        let identity = "https://backup.example.com:443/team";
+        assert!(!list.dropped_backup(&key, identity));
+        let tag = crate::net::backup::tag(identity);
+        assert!(list.drop_backup(&key, &tag));
+        assert!(list.dropped_backup(&key, identity));
+        assert!(!list.dropped_backup("https://elsewhere.example.com:443/team", identity), "another room's");
     }
 
     #[test]
@@ -1054,7 +1099,7 @@ mod tests {
     #[test]
     fn an_older_build_drops_the_backups_an_invite_carries_and_keeps_its_hosts() {
         let (list, _) = with_backups();
-        let parsed = url(&list.rooms()[0].invite(None));
+        let parsed = url(&list.rooms()[0].invite(None, true));
         let values: Vec<String> = parsed.query_pairs().filter(|(key, _)| key == "host").map(|(_, value)| value.into_owned()).collect();
         assert_eq!(values.len(), 3);
         let read: Vec<bool> = values.iter().map(|value| invited(value, 0).is_some()).collect();
@@ -1184,7 +1229,7 @@ mod tests {
         let (tag, replaced) = list.add_backup(&key, "https://third.example.com/team?jwt=added", 20).unwrap();
         assert!(!replaced);
         assert_eq!(tag, backup::tag("https://third.example.com:443/team"));
-        let invite = list.rooms()[0].invite(None);
+        let invite = list.rooms()[0].invite(None, true);
         let Invite { backups, .. } = split_invite(&url(&invite), 21);
         assert!(backups.iter().any(|kept| kept.link() == "https://third.example.com/team?jwt=added"), "the next invite carries it");
 
@@ -1207,7 +1252,7 @@ mod tests {
         assert!(!list.drop_backup(&key, &gone), "gone already");
         let room = &list.rooms()[0];
         assert_eq!(room.dropped_backups, ["https://backup.example.com:443/team"], "by identity, no token");
-        let invite = room.invite(None);
+        let invite = room.invite(None, true);
         assert!(!invite.contains("backup.example.com") && !invite.contains(BACKUP_TOKEN), "the next invite leaves it out");
         let main = url(list.rooms()[0].link());
         let announced = Backup::new("https://backup.example.com/team?jwt=x", &main, Some(&hex('d')), 40).unwrap();
@@ -1245,7 +1290,7 @@ mod tests {
         list.keep_door(&key, DOOR);
         list.heard(&key, host('b', OTHER_DOOR, 10), 10);
         let room = &list.rooms()[0];
-        let invite = room.invite(Some(&hex('a')));
+        let invite = room.invite(Some(&hex('a')), true);
         for shown in [room.name(), room.host(), room.log_form(), room.key(), format!("{room:?}"), format!("{list:?}"), crate::net::redacted(&url(&invite))] {
             assert!(!shown.contains(DOOR) && !shown.contains(OTHER_DOOR), "{shown}");
         }

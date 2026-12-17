@@ -38,8 +38,10 @@
 //! should hold whenever it changes (a backup added or removed on the
 //! Topology tab), and the join dials the new ones and lets go of the rest,
 //! by the same make-before-break as a host it no longer wants. The
-//! interface alone decides what is in the set, so whatever later adds to it
-//! (the room's presence) goes through it and never comes here directly.
+//! interface alone decides what is in the set, so what the room's presence
+//! names goes through it and never comes here directly. What comes back out
+//! is what we announce ([`said_backups`]): the backups whose session works
+//! for us, for whoever joined without them.
 //!
 //! **Moving is make-before-break**: the new offer is made before the old one
 //! is withdrawn, so a viewer has a route to ask through again the moment the
@@ -1248,6 +1250,25 @@ fn reconcile_backups(
     changed
 }
 
+/// The links of the backup relays we announce in presence: those whose
+/// session is live and has been for [`HOLD`], at the link it was dialled
+/// with.
+///
+/// **Only a backup that works for us**, because everyone who hears it dials
+/// it. One that refused us is not live, and is never dialled again at that
+/// link; one a relay lets connect for an instant before turning its token
+/// away (moq-relay 0.17 does) never lasts the hold. One going away is not
+/// said either. What the join holds is what the interface handed it, so with
+/// announced backups switched off we pass on none that others announced.
+fn said_backups(members: &[Member], now: Instant) -> Vec<String> {
+    members
+        .iter()
+        .filter(|member| matches!(member.target.way, Way::Backup(_)))
+        .filter(|member| matches!(member.state, State::Live(since) if now.saturating_duration_since(since) >= HOLD))
+        .map(|member| member.target.url.to_string())
+        .collect()
+}
+
 /// How a session to a backup relay is doing, for the Topology tab; `None`
 /// for one let go.
 fn reach(state: State) -> Option<backup::Reach> {
@@ -1694,6 +1715,10 @@ pub(super) fn join(args: Join) -> Peer {
                         }),
                     "",
                 ));
+                // The backups we tell the room of, so that whoever joined
+                // without them can use them too: said at once when this
+                // changes, as `held` is.
+                local.set_backups_said(said_backups(&members, now));
                 // Until the relay has answered or failed once, a host with
                 // nobody else up is still joining, not cut off.
                 let relay_tried = states.first().is_some_and(|state| *state != State::Dialing);
@@ -4985,6 +5010,9 @@ mod socket_tests {
         let news = RoomNews {
             room: "team".to_string(),
             to: futures_channel::mpsc::unbounded().0,
+            main: at(0),
+            me: me.to_string(),
+            passed: Arc::default(),
             dial: Some(Dial {
                 to,
                 locate: Arc::new(locate),
@@ -5201,6 +5229,37 @@ mod socket_tests {
         assert_eq!(dials.get(), before + 1, "a burst dialled more than once");
         reconcile(&mut members, &mut hosts, burst + DOOR_SETTLE * 2, &new, &mut quiet, None, &mut dial);
         assert_eq!(dials.get(), before + 2, "the latest door of the burst was never dialled");
+    }
+
+    /// We announce a backup only while its session is live and has been for
+    /// the hold, at the link we dialled: never one dialling, refused,
+    /// resting, going away or let go, never the main relay or a host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_backup_live_for_the_hold_is_announced() {
+        let outbound = moq_tokio::origin::spawn();
+        let new = |target| super::Member::new(target, false, &outbound);
+        let link = |name: &str| -> url::Url { format!("https://{name}.example.com/team?jwt=t").parse().unwrap() };
+        let now = Instant::now() + HOLD * 4;
+        let states = [
+            State::Live(now - HOLD),
+            State::Live(now - HOLD / 2),
+            State::Dialing,
+            State::Refused,
+            State::Resting(now),
+            State::Redialling,
+            State::Draining,
+            State::Retired,
+        ];
+        let mut members = vec![new(relay_at(link("main"))), new(host_at('h', link("host")))];
+        members[0].state = State::Live(now - HOLD * 2);
+        members[1].state = State::Live(now - HOLD * 2);
+        for (n, state) in states.into_iter().enumerate() {
+            let mut member = new(backup_at(link(&format!("b{n}"))));
+            member.state = state;
+            members.push(member);
+        }
+        assert_eq!(said_backups(&members, now), ["https://b0.example.com/team?jwt=t"]);
+        assert!(said_backups(&members[..2], now).is_empty());
     }
 
     /// Backups added and removed mid-call, with dials counted: an added one
@@ -5771,6 +5830,134 @@ mod socket_tests {
         .await;
         m.sees_everyone(50, "m lost v when the main relay stopped").await;
         v.sees_everyone(50, "v lost m when the main relay stopped").await;
+    }
+
+    /// A member as a call wires one, on `targets`: its presence said (with
+    /// the backups its join announces), everyone's read, and the backups
+    /// presence names taken in as the interface takes them with the switch
+    /// on (`backup::takes`, then `backup::heard`) and handed to the join as
+    /// the whole set it should hold. Its id is `me`, an endpoint id, as a
+    /// sender's must be for its announcement to count.
+    struct Hearing {
+        on: OnBoth,
+        _control: moq_net::broadcast::Producer,
+        _announcing: Abort,
+        _attending: Abort,
+        _interface: Abort,
+    }
+
+    fn hearing(me: &str, targets: Vec<Target>, others: &[&str]) -> Hearing {
+        use super::super::{HostNews, RoomNews};
+        let main = targets[0].url.clone();
+        let local = Arc::new(PeerStats::default());
+        let outbound = moq_tokio::origin::spawn();
+        let (control, announcing) = saying(me, &outbound, &local);
+        let linked: Vec<url::Url> = targets
+            .iter()
+            .filter(|target| matches!(target.way, Way::Backup(_)))
+            .map(|target| target.url.clone())
+            .collect();
+        let member = member_sending(me, targets, patient_client(), local.clone(), outbound, 100);
+        let (to, mut from) = futures_channel::mpsc::unbounded::<HostNews>();
+        let hand = member.backups.clone();
+        let room = main.clone();
+        let interface = Abort(tokio::spawn(async move {
+            let now = crate::recent::now();
+            let mut used: Vec<backup::Backup> = linked.iter().filter_map(|url| backup::Backup::new(url.as_str(), &room, None, now)).collect();
+            let mut dropped = backup::Dropped::new();
+            while let Some(news) = from.next().await {
+                let HostNews::Backup { link, told_by, .. } = news else { continue };
+                let Some(heard) = backup::Backup::new(&link, &room, Some(&told_by), now) else { continue };
+                if backup::takes(&used, &heard) && backup::heard(&mut used, &mut dropped, heard, now) {
+                    hand.send_replace(used.iter().filter_map(|kept| kept.link().parse().ok()).collect());
+                }
+            }
+        }));
+        let news = RoomNews {
+            room: "team".to_string(),
+            to,
+            main,
+            me: me.to_string(),
+            passed: Arc::default(),
+            dial: None,
+        };
+        let attending = attending_with(me, &member.inbound, &local, Some(news));
+        let reads = others.iter().map(|who| tally(&member.inbound, who)).collect();
+        Hearing {
+            on: OnBoth { member, local, reads },
+            _control: control,
+            _announcing: announcing,
+            _attending: attending,
+            _interface: interface,
+        }
+    }
+
+    /// An older link (the main relay alone) and a newer one (with a backup)
+    /// in one room, through presence: the newer member announces the backup
+    /// once its session has held, the older one hears it, takes it in and
+    /// dials it. Returns the two once each sees the other and the older one
+    /// holds the backup.
+    async fn an_old_link_hearing_of(main: url::Url, backup_url: url::Url) -> (Hearing, Hearing) {
+        let (o, n) = (id('c'), id('d'));
+        let tag = backup::tag(&backup::identity(&backup_url));
+        let old = hearing(&o, vec![relay_at(main.clone())], &[n.as_str()]);
+        let new = hearing(&n, vec![relay_at(main), backup_at(backup_url.clone())], &[o.as_str()]);
+        old.on.sees_everyone(20, "the old link never saw the new").await;
+        new.on.sees_everyone(20, "the new link never saw the old").await;
+        until("the new link never announced its backup", || new.on.local.backups_said() == [backup_url.to_string()]).await;
+        until("the old link never dialled the backup it heard of", || old.on.local.held().contains(&tag)).await;
+        until("the old link never said it holds the backup", || old.on.local.backup_reach().get(&tag) == Some(&backup::Reach::Up)).await;
+        // Holding it for the hold, the old link announces it too: the same
+        // link, which the new link already uses, so nothing changes there.
+        until("the old link never passed the backup on", || old.on.local.backups_said() == [backup_url.to_string()]).await;
+        (old, new)
+    }
+
+    /// With the main relay gone, both go on on the backup the old link
+    /// learned of, and still see each other.
+    async fn both_go_on_on(old: &Hearing, new: &Hearing, backup_url: &url::Url) {
+        until("someone's media never moved to the backup", || {
+            [old, new].iter().all(|member| member.on.local.sending() == Some(backup_sending(backup_url)))
+        })
+        .await;
+        old.on.sees_everyone(50, "the old link lost the new when the main relay stopped").await;
+        new.on.sees_everyone(50, "the new link lost the old when the main relay stopped").await;
+    }
+
+    fn https_at(port: u16) -> url::Url {
+        format!("https://localhost:{port}/team").parse().unwrap()
+    }
+
+    /// The case `an_old_link_and_a_new_one_meet_on_the_main_relay_and_part_without_it`
+    /// leaves apart, through the call's own presence path: the old link
+    /// learns the backup from the new one's presence, and the room stays
+    /// whole when the main relay stops.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_link_learns_the_backup_from_presence_and_keeps_the_room_when_the_main_relay_stops() {
+        let a = Meeting::start().await;
+        let b = Meeting::start().await;
+        let (old, new) = an_old_link_hearing_of(https_at(a.port), https_at(b.port)).await;
+        a.stop().await;
+        both_go_on_on(&old, &new, &https_at(b.port)).await;
+    }
+
+    /// The same on two moq-relay processes, dialled as the app dials one
+    /// (`http://`, its certificate fetched and pinned), the main one stopped
+    /// politely. Needs `VDR_TEST_RELAY_BIN`; run with `--ignored`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_an_old_link_learns_the_backup_from_presence_and_goes_on_when_the_main_relay_stops() {
+        let (pa, pb) = (Reserved::new().release(), Reserved::new().release());
+        let Some(relay_a) = Process::start(pa) else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        let _relay_b = Process::start(pb).expect("the second relay");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let http = |port: u16| -> url::Url { format!("http://127.0.0.1:{port}/team").parse().unwrap() };
+        let (old, new) = an_old_link_hearing_of(http(pa), http(pb)).await;
+        relay_a.stop();
+        both_go_on_on(&old, &new, &http(pb)).await;
     }
 
     /// The backup carrying m's media while the main relay was down is
