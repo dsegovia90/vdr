@@ -1451,6 +1451,11 @@ async fn run(
             Peering::Join(url) => doors.hosts(&crate::recent::identity(url)),
             _ => Vec::new(),
         };
+        // Its backup relays, likewise: other relays the room can meet on.
+        let backups = match &peering {
+            Peering::Join(url) => doors.backups(&crate::recent::identity(url)),
+            _ => Vec::new(),
+        };
         let several = dials_several(&peering);
         // Where what we hear about hosts goes: only a join has a remembered
         // room to keep them with, and a join over several sessions also dials
@@ -1487,7 +1492,9 @@ async fn run(
             // over iroh: nothing then logs or reports which way that
             // session's traffic goes (direct or through iroh's relays).
             // Left so for now; it is figures, not the call.
-            Peering::Join(url) => url.scheme() == "iroh" || host_rooms || !known.is_empty(),
+            Peering::Join(url) => {
+                url.scheme() == "iroh" || host_rooms || !known.is_empty() || backups.iter().any(|backup| backup.scheme() == "iroh")
+            }
             Peering::Dial(_) | Peering::Listen | Peering::Host(_) => true,
             Peering::Loopback | Peering::Idle => false,
         };
@@ -1599,7 +1606,7 @@ async fn run(
                 sessions::join(sessions::Join {
                     client,
                     me: me.to_string(),
-                    targets: sessions::targets(url, &known, &me.to_string(), alongside.is_some()),
+                    targets: sessions::targets(url, &backups, &known, &me.to_string(), alongside.is_some()),
                     outbound: outbound.clone(),
                     inbound: inbound.clone(),
                     hosting: shared,
@@ -3277,7 +3284,7 @@ fn judge_nodes(
                 id: id.as_str(),
                 via: stats.sending().as_ref().and_then(health::node_of_sending),
                 seen: stats.seen(),
-                arrival: stats.arrival().as_ref().and_then(health::node_of_arrival),
+                arrival: stats.arrival().as_ref().and_then(|arrival| health::node_of_arrival(arrival, stats.sending().as_ref())),
             }
         })
         .collect();
@@ -5066,7 +5073,7 @@ mod presence_tests {
         say(State::Here, None);
         let told: Vec<String> = std::iter::from_fn(|| told.try_recv().ok())
             .map(|learned| match learned {
-                sessions::Learned::Host(target) => format!("host {} {}", target.host.unwrap_or_default() == id('h'), target.url.query().unwrap_or_default()),
+                sessions::Learned::Host(target) => format!("host {} {}", target.host().unwrap_or_default() == id('h'), target.url.query().unwrap_or_default()),
                 sessions::Learned::Stopped(who) => format!("stopped {}", who == id('h')),
                 sessions::Learned::Left(_) => "left".to_string(),
             })

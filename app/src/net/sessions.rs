@@ -22,6 +22,17 @@
 //! when the relay is down, everyone who can reach the same first host meets
 //! there, and nobody's media has to cross between hosts.
 //!
+//! **A room's backup relays come between the two** (`backup::Way`): the
+//! main relay, the backups by tag, then the hosts. A backup is a relay in
+//! every way that matters here: dialled with its own link and token and no
+//! door, unpriced as the main relay is (so a viewer prefers it over any
+//! host), and judged by the quiet detector, so one that freezes while it
+//! carries is left as the main relay is. What stays the main relay's alone:
+//! the start's [`HOLD`] for it to answer first, the word "relay" in what we
+//! say, and the room's identity. A member whose link names no backup is on
+//! the main relay only: with it down, nothing carries between it and the
+//! rest, as with a host nobody else reaches.
+//!
 //! **Moving is make-before-break**: the new offer is made before the old one
 //! is withdrawn, so a viewer has a route to ask through again the moment the
 //! path is bounced. A withdrawal with
@@ -175,6 +186,7 @@ use futures_channel::mpsc::UnboundedSender;
 use futures_util::StreamExt as _;
 
 use super::super::adapt;
+use super::super::backup::{self, Way};
 use super::super::door;
 use super::super::health;
 use super::super::quiet::{self, Quiet};
@@ -213,31 +225,76 @@ const TICK: Duration = Duration::from_millis(250);
 /// Where one session goes.
 #[derive(Clone, PartialEq)]
 pub(super) struct Target {
-    /// `None` for the room's relay, else the host's endpoint id.
-    pub(super) host: Option<String>,
-    /// What to dial. A host's carries its door: never logged.
+    /// Which way into the room: the main relay, a backup relay by its tag, or
+    /// a host by its endpoint id.
+    pub(super) way: Way,
+    /// What to dial. A host's carries its door and a relay's its token:
+    /// never logged, and each only ever sent to the place it names.
     pub(super) url: url::Url,
 }
 
-/// By hand: a host's URL carries its door.
+/// By hand: a host's URL carries its door, a relay's its token.
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Target").field("host", &self.host).finish_non_exhaustive()
+        f.debug_struct("Target").field("way", &self.way).finish_non_exhaustive()
     }
 }
 
-/// The sessions a join holds, in the order our media prefers them: the
-/// relay, then each host by endpoint id. Leaves out ourselves, a host that is
-/// the relay we were given, and a host whose door is not one. A host (`hosting`)
+impl Target {
+    /// The host's endpoint id, for a host.
+    pub(super) fn host(&self) -> Option<&str> {
+        match &self.way {
+            Way::Host(id) => Some(id),
+            Way::Main | Way::Backup(_) => None,
+        }
+    }
+
+    /// A relay server, the main one or a backup: dialled and judged as a
+    /// relay, never as a host.
+    pub(super) fn relay_like(&self) -> bool {
+        !matches!(self.way, Way::Host(_))
+    }
+
+    /// A backup relay at `url` (a cleaned link, its token alone in the query).
+    pub(super) fn backup(url: url::Url) -> Self {
+        Target {
+            way: Way::Backup(backup::tag(&backup::identity(&url))),
+            url,
+        }
+    }
+}
+
+/// The sessions a join holds, in the order our media prefers them: the main
+/// relay, then each backup relay by tag, then each host by endpoint id (see
+/// `backup::Way`). Leaves out ourselves, a host that is the relay we were
+/// given or one of its backups, a backup that is the main relay, a second
+/// link to one backup, and a host whose door is not one. A host (`hosting`)
 /// dials only hosts below its own id: the one above dials it.
-pub(super) fn targets(relay: &url::Url, hosts: &[door::Known], me: &str, hosting: bool) -> Vec<Target> {
-    let mut ids: Vec<&door::Known> = hosts.iter().filter(|host| dials(&host.id, relay, me, hosting)).collect();
+///
+/// **A backup is dialled with its own link and nothing else**: its token goes
+/// to it alone, as the main relay's goes to the main relay.
+pub(super) fn targets(relay: &url::Url, backups: &[url::Url], hosts: &[door::Known], me: &str, hosting: bool) -> Vec<Target> {
+    let main = backup::identity(relay);
+    let mut relays: Vec<Target> = backups
+        .iter()
+        .filter(|url| backup::identity(url) != main)
+        .map(|url| Target::backup(url.clone()))
+        .collect();
+    relays.sort_by(|a, b| a.way.cmp(&b.way));
+    relays.dedup_by(|a, b| a.way == b.way);
+    relays.truncate(backup::BACKUPS_KEPT);
+    let mut ids: Vec<&door::Known> = hosts
+        .iter()
+        .filter(|host| dials(&host.id, relay, me, hosting))
+        .filter(|host| !relays.iter().any(|backup| backup.url.host_str() == Some(host.id.as_str())))
+        .collect();
     ids.sort_by(|a, b| a.id.cmp(&b.id));
     ids.dedup_by(|a, b| a.id == b.id);
     let mut targets = vec![Target {
-        host: None,
+        way: Way::Main,
         url: relay.clone(),
     }];
+    targets.extend(relays);
     targets.extend(ids.into_iter().filter_map(|host| target(relay, host)).take(HOSTS_DIALLED));
     targets
 }
@@ -259,7 +316,7 @@ pub(super) fn target(relay: &url::Url, host: &door::Known) -> Option<Target> {
     url.set_path(relay.path());
     url.query_pairs_mut().append_pair(door::PARAM, &host.door);
     Some(Target {
-        host: Some(host.id.clone()),
+        way: Way::Host(host.id.clone()),
         url,
     })
 }
@@ -314,7 +371,7 @@ impl Hosts {
     pub(super) fn new(known: impl IntoIterator<Item = Target>) -> Self {
         let mut hosts = Self::default();
         for target in known {
-            if let Some(id) = target.host.clone() {
+            if let Some(id) = target.host().map(str::to_string) {
                 hosts.wanted.insert(id, target);
             }
         }
@@ -326,7 +383,7 @@ impl Hosts {
     pub(super) fn learn(&mut self, learned: Learned, now: Instant) -> bool {
         match learned {
             Learned::Host(target) => {
-                let Some(id) = target.host.clone() else { return false };
+                let Some(id) = target.host().map(str::to_string) else { return false };
                 let back = self.left.remove(&id);
                 self.pending.remove(&id);
                 match self.wanted.get(&id) {
@@ -413,12 +470,13 @@ pub(super) fn kept(wanted: &[&str], working: &[&str]) -> Vec<String> {
     kept
 }
 
-/// The order of `members` our media prefers: the relay, then the hosts by
-/// endpoint id, whatever order they were added in, with any retired last.
+/// The order of `members` our media prefers: the main relay, the backups by
+/// tag, then the hosts by endpoint id, whatever order they were added in,
+/// with any retired last.
 fn ranked(members: &[Member]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_by(|&a, &b| {
-        let key = |at: usize| (members[at].state == State::Retired, members[at].target.host.clone());
+        let key = |at: usize| (members[at].state == State::Retired, &members[at].target.way);
         key(a).cmp(&key(b))
     });
     order
@@ -537,8 +595,8 @@ pub(super) fn carries_price(version: moq_net::Version) -> bool {
     name.starts_with("moq-lite-") && !matches!(name, "moq-lite-01" | "moq-lite-02" | "moq-lite-03" | "moq-lite-04" | "moq-lite-05")
 }
 
-/// Where we say our media goes (`via` in presence), given the host the
-/// session carrying it reaches (`None` for the relay).
+/// Where we say our media goes (`via` in presence), given the way the
+/// session carrying it reaches.
 ///
 /// **A host the call has moved to says its guests**, though it still offers
 /// on the relay: everyone who follows the move reads it directly, so saying
@@ -546,12 +604,13 @@ pub(super) fn carries_price(version: moq_net::Version) -> bool {
 /// from. Anyone who does not follow the move and does read it through the
 /// relay says so in their own report of routes, which the map draws as it
 /// is. The session to the relay stays in what we say we hold.
-pub(super) fn says(carrier_host: Option<&str>, serving: bool, call_host: Option<&str>, me: &str) -> super::super::arrival::Sending {
+pub(super) fn says(carrier: &Way, serving: bool, call_host: Option<&str>, me: &str) -> super::super::arrival::Sending {
     use super::super::arrival::Sending;
-    match carrier_host {
+    match carrier {
         _ if serving && call_host == Some(me) => Sending::Guests,
-        None => Sending::Relay,
-        Some(id) => Sending::Host(id.to_string()),
+        Way::Main => Sending::Relay,
+        Way::Backup(tag) => Sending::Backup(tag.clone()),
+        Way::Host(id) => Sending::Host(id.clone()),
     }
 }
 
@@ -561,11 +620,14 @@ pub(super) fn keeps_spare(hosting: bool, switch: bool) -> bool {
     switch && !hosting
 }
 
-/// What the status line says about where we are.
-pub(super) fn via(states: &[State], hosting: bool) -> Via {
+/// What the status line says about where we are: `ways` beside `states`,
+/// one each.
+pub(super) fn via(states: &[State], ways: &[&Way], hosting: bool) -> Via {
+    let up = |kind: fn(&Way) -> bool| states.iter().zip(ways).filter(|(state, way)| state.up() && kind(way)).count();
     Via {
-        relay: states.first().is_some_and(|state| state.up()),
-        hosts: states.iter().skip(1).filter(|state| state.up()).count(),
+        relay: up(|way| *way == Way::Main) > 0,
+        backups: up(|way| matches!(way, Way::Backup(_))),
+        hosts: up(|way| matches!(way, Way::Host(_))),
         hosting,
     }
 }
@@ -903,7 +965,7 @@ fn reconcile(
     for id in members
         .iter()
         .filter(|member| matches!(member.state, State::Resting(_) | State::Refused))
-        .filter_map(|member| member.target.host.clone())
+        .filter_map(|member| member.target.host().map(str::to_string))
         .filter(|id| hosts.has_left(id))
         .collect::<Vec<_>>()
     {
@@ -911,22 +973,23 @@ fn reconcile(
         hosts.let_go(&id);
     }
     let wanted: Vec<Target> = hosts.want().into_iter().cloned().collect();
-    let ids: Vec<&str> = wanted.iter().filter_map(|target| target.host.as_deref()).collect();
+    let ids: Vec<&str> = wanted.iter().filter_map(Target::host).collect();
     let working: Vec<String> = members
         .iter()
         .filter(|member| member.state != State::Retired && member.state.up())
-        .filter_map(|member| member.target.host.clone())
+        .filter_map(|member| member.target.host().map(str::to_string))
         .collect();
     let working: Vec<&str> = working.iter().map(String::as_str).collect();
     let kept = kept(&ids, &working);
-    let want: Vec<Target> = wanted.iter().filter(|target| target.host.as_ref().is_some_and(|id| kept.contains(id))).cloned().collect();
+    let want: Vec<Target> = wanted.iter().filter(|target| target.host().is_some_and(|id| kept.iter().any(|kept| kept == id))).cloned().collect();
     let mut changed = false;
     for (index, member) in members.iter_mut().enumerate() {
         if member.state == State::Retired {
             continue;
         }
-        let Some(id) = member.target.host.clone() else { continue };
-        match want.iter().find(|target| target.host.as_deref() == Some(id.as_str())) {
+        // Only hosts come and go during a call; the relays are the join's.
+        let Some(id) = member.target.host().map(str::to_string) else { continue };
+        match want.iter().find(|target| target.host() == Some(id.as_str())) {
             None => {
                 if ids.contains(&id.as_str()) {
                     tracing::info!("letting {} go: more hosts than we hold, and its session is not up", spoken(member));
@@ -965,14 +1028,14 @@ fn reconcile(
     for target in want {
         if members
             .iter()
-            .any(|member| member.state != State::Retired && member.target.host == target.host)
+            .any(|member| member.state != State::Retired && member.target.way == target.way)
         {
             continue;
         }
         let mut member = new(target);
         // At its price from the start when the call is already on it, rather
         // than dialled at the usual price and again, free, a pass later.
-        member.free = call_host.is_some() && member.target.host.as_deref() == call_host;
+        member.free = call_host.is_some() && member.target.host() == call_host;
         let index = match members.iter().position(|slot| slot.free(now)) {
             Some(at) => {
                 member.generation = members[at].generation + 1;
@@ -995,27 +1058,32 @@ fn reconcile(
     changed
 }
 
-/// How the log names a session: the relay by its address, a host by its id.
+/// How the log names a session: the main relay by its redacted address, a
+/// backup by its tag alone (its link is a secret, and names a relay the room
+/// may not want named), a host by its id.
 fn named(member: &Member, relay: &str) -> String {
-    match &member.target.host {
-        None => relay.to_string(),
-        Some(id) => format!("host {id}"),
+    match &member.target.way {
+        Way::Main => relay.to_string(),
+        Way::Backup(_) | Way::Host(_) => spoken(member),
     }
 }
 
 /// The node a session goes to, for its health.
 fn node(member: &Member) -> health::Node {
-    match &member.target.host {
-        None => health::Node::Relay,
-        Some(id) => health::Node::Host(id.clone()),
+    match &member.target.way {
+        Way::Main => health::Node::Relay,
+        Way::Backup(tag) => health::Node::Backup(tag.clone()),
+        Way::Host(id) => health::Node::Host(id.clone()),
     }
 }
 
-/// How a sentence about a session names it: "the relay", or a host by its id.
+/// How a sentence about a session names it: "the relay", a backup as
+/// `backup <8 hex>`, or a host by its id.
 fn spoken(member: &Member) -> String {
-    match &member.target.host {
-        None => "the relay".to_string(),
-        Some(id) => format!("host {id}"),
+    match &member.target.way {
+        Way::Main => "the relay".to_string(),
+        Way::Backup(tag) => backup::spoken(tag),
+        Way::Host(id) => format!("host {id}"),
     }
 }
 
@@ -1072,7 +1140,9 @@ pub(super) fn join(args: Join) -> Peer {
             // to another session meanwhile (see `Event::Draining`), and the
             // relay is dialled again as after any drop once it has closed.
             let mut client = client.clone().with_restart(moq_tokio::Restart::Wait);
-            if member.target.host.is_some() {
+            // A backup is a relay: its links are priced as the main
+            // relay's are, by the library, one per link.
+            if member.target.host().is_some() {
                 client = client.with_cost(if chosen { CHOSEN_COST } else { HOST_COST });
             }
             let client = match &member.gate {
@@ -1154,8 +1224,13 @@ pub(super) fn join(args: Join) -> Peer {
     };
 
     let mut members: Vec<Member> = targets.into_iter().map(|target| Member::new(target, hosting, &outbound)).collect();
-    let hosts = members.len() - 1;
-    tracing::info!("dialling the relay and {hosts} saved hosts");
+    let backups = members.iter().filter(|member| matches!(member.target.way, Way::Backup(_))).count();
+    let hosts = members.iter().filter(|member| member.target.host().is_some()).count();
+    if backups > 0 {
+        tracing::info!("dialling the relay, {backups} backup relays and {hosts} saved hosts");
+    } else {
+        tracing::info!("dialling the relay and {hosts} saved hosts");
+    }
     // Said in our `routes.json`, so whoever reads it can tell our gates from
     // a relay in the chains of our media: to anyone else they look alike.
     local.set_gates(gates(&members));
@@ -1214,9 +1289,9 @@ pub(super) fn join(args: Join) -> Peer {
                                 if !priced && member.gate.is_some() && local.spare_route() {
                                     tracing::info!("{} carries no route price, so it holds no spare offer of ours", name(member));
                                 }
-                                match (&member.target.host, member.joined) {
-                                    (None, false) => tracing::info!("joined {relay_label}"),
-                                    (Some(id), false) => tracing::info!("joined {path} through host {id}"),
+                                match (&member.target.way, member.joined) {
+                                    (Way::Main, false) => tracing::info!("joined {relay_label}"),
+                                    (Way::Backup(_) | Way::Host(_), false) => tracing::info!("joined {path} through {}", spoken(member)),
                                     (_, true) => {
                                         tracing::info!("reconnected to {}", name(member));
                                         keyframe.ask();
@@ -1243,21 +1318,18 @@ pub(super) fn join(args: Join) -> Peer {
                             }
                             Event::Ended(error) => {
                                 member.give_up(error);
-                                match (&member.target.host, elsewhere) {
-                                    (None, true) => tracing::warn!("the relay is unreachable; trying again in 15s"),
-                                    (Some(id), true) => tracing::info!("host {id} is unreachable; trying again in 15s"),
-                                    (None, false) => tracing::warn!("the relay is unreachable"),
-                                    (Some(id), false) => tracing::info!("host {id} is unreachable"),
+                                match (member.target.relay_like(), elsewhere) {
+                                    (true, true) => tracing::warn!("{} is unreachable; trying again in 15s", spoken(member)),
+                                    (false, true) => tracing::info!("{} is unreachable; trying again in 15s", spoken(member)),
+                                    (true, false) => tracing::warn!("{} is unreachable", spoken(member)),
+                                    (false, false) => tracing::info!("{} is unreachable", spoken(member)),
                                 }
                             }
                             Event::Refused(error) => {
                                 member.session = None;
                                 member.error = Some(error);
                                 member.state = State::Refused;
-                                match &member.target.host {
-                                    None => tracing::warn!("turned away by the relay; not trying it again this call"),
-                                    Some(id) => tracing::warn!("turned away by host {id}; not trying it again this call"),
-                                }
+                                tracing::warn!("turned away by {}; not trying it again this call", spoken(member));
                             }
                         }
                         // A session coming, going or changing its price can
@@ -1273,7 +1345,7 @@ pub(super) fn join(args: Join) -> Peer {
                     } => match news {
                         None => learned = None,
                         // The same rule as at join: a host dials only below.
-                        Some(Learned::Host(target)) if !target.host.as_deref().is_some_and(|id| dials(id, &relay_url, &me, dials_below)) => {}
+                        Some(Learned::Host(target)) if !target.host().is_some_and(|id| dials(id, &relay_url, &me, dials_below)) => {}
                         Some(news) => {
                             hosts_wanted.learn(news, Instant::now());
                         }
@@ -1325,8 +1397,9 @@ pub(super) fn join(args: Join) -> Peer {
                         (Some(session), true) => {
                             let stats = session.monitor.stats();
                             let bytes = stats.as_ref().and_then(|stats| stats.bytes_received);
-                            // Only the relay is judged; a host is evidence.
-                            quiet.observe(index, bytes, member.limit, member.target.host.is_none(), now);
+                            // Only a relay (main or backup) is judged; a host
+                            // is evidence.
+                            quiet.observe(index, bytes, member.limit, member.target.relay_like(), now);
                             if let Some(stats) = stats.filter(|_| member.health.due(now)) {
                                 member.health.push(now, health::Sample::of(&stats));
                             }
@@ -1375,7 +1448,10 @@ pub(super) fn join(args: Join) -> Peer {
                     members
                         .iter()
                         .filter(|member| member.state.up())
-                        .map(|member| member.target.host.clone().unwrap_or_else(|| super::super::web::HELD_RELAY.to_string())),
+                        .map(|member| match &member.target.way {
+                            Way::Main => super::super::web::HELD_RELAY.to_string(),
+                            Way::Backup(tag) | Way::Host(tag) => tag.clone(),
+                        }),
                     "",
                 ));
                 // Until the relay has answered or failed once, a host with
@@ -1385,10 +1461,12 @@ pub(super) fn join(args: Join) -> Peer {
                 // what follows below applies it here like any other move.
                 if next_bounce.is_some_and(|due| now >= due) {
                     if local.move_calls() {
+                        // The relay and the hosts: a backup is no stop.
                         let stops: Vec<Option<String>> = ranked(&members)
                             .into_iter()
                             .filter(|&at| members[at].state != State::Retired)
-                            .map(|at| members[at].target.host.clone())
+                            .filter(|&at| !matches!(members[at].target.way, Way::Backup(_)))
+                            .map(|at| members[at].target.host().map(str::to_string))
                             .collect();
                         let on = local.call_host();
                         local.move_call(super::super::moves::next_stop(&stops, on.as_deref()), &me);
@@ -1408,7 +1486,7 @@ pub(super) fn join(args: Join) -> Peer {
                         if member.session.is_none() || member.free == free {
                             continue;
                         }
-                        let id = member.target.host.clone().unwrap_or_default();
+                        let id = member.target.host().unwrap_or_default().to_string();
                         if free {
                             tracing::info!("the call is on host {id}; dialling it again, free");
                         } else {
@@ -1458,10 +1536,7 @@ pub(super) fn join(args: Join) -> Peer {
                 if next.is_some() && next != carrier {
                     let index = next.unwrap_or_default();
                     let member = &members[index];
-                    match &member.target.host {
-                        None => tracing::info!("our media goes through the relay"),
-                        Some(id) => tracing::info!("our media goes through host {id}"),
-                    }
+                    tracing::info!("our media goes through {}", spoken(member));
                     if let Some(session) = &member.session {
                         _following = Some(follow(session, &estimate, &metrics));
                     }
@@ -1491,7 +1566,7 @@ pub(super) fn join(args: Join) -> Peer {
                 // set only on a change, since the announcer acts on it.
                 if let Some(carrier) = carrier.filter(|_| !on_guests) {
                     let call_host = local.call_host();
-                    let now = says(members[carrier].target.host.as_deref(), serving, call_host.as_deref(), &me);
+                    let now = says(&members[carrier].target.way, serving, call_host.as_deref(), &me);
                     if local.sending().as_ref() != Some(&now) {
                         if now == super::super::arrival::Sending::Guests {
                             tracing::info!("the call is on us: our media goes to our guests");
@@ -1512,8 +1587,9 @@ pub(super) fn join(args: Join) -> Peer {
                         .collect(),
                 );
 
-                let now_via = via(&states, serving);
-                if now_via.relay || now_via.hosts > 0 || (now_via.hosting && relay_tried) {
+                let ways: Vec<&Way> = members.iter().map(|member| &member.target.way).collect();
+                let now_via = via(&states, &ways, serving);
+                if now_via.relay || now_via.backups > 0 || now_via.hosts > 0 || (now_via.hosting && relay_tried) {
                     if said != Some(now_via) {
                         let _ = status.unbounded_send(RemoteStatus::InRoom {
                             room: room.clone(),
@@ -1610,7 +1686,7 @@ fn chosen_member(members: &[Member], local: &PeerStats) -> Option<usize> {
     let host = local.call_host()?;
     members
         .iter()
-        .position(|member| member.state != State::Retired && member.target.host.as_deref() == Some(host.as_str()))
+        .position(|member| member.state != State::Retired && member.target.host() == Some(host.as_str()))
 }
 
 /// Our gates' hops, said in our `routes.json`, so whoever reads it can tell
@@ -1677,13 +1753,13 @@ mod tests {
     }
 
     fn hosts_of(targets: &[Target]) -> Vec<Option<String>> {
-        targets.iter().map(|target| target.host.as_ref().map(|id| id[..1].to_string())).collect()
+        targets.iter().map(|target| target.host().map(|id| id[..1].to_string())).collect()
     }
 
     #[test]
     fn the_relay_comes_first_then_hosts_by_id_whatever_order_they_were_heard_in() {
-        let one = targets(&relay(), &[known('c'), known('a'), known('b')], &id('f'), false);
-        let other = targets(&relay(), &[known('b'), known('c'), known('a'), known('a')], &id('f'), false);
+        let one = targets(&relay(), &[], &[known('c'), known('a'), known('b')], &id('f'), false);
+        let other = targets(&relay(), &[], &[known('b'), known('c'), known('a'), known('a')], &id('f'), false);
         assert_eq!(hosts_of(&one), [None, Some("a".into()), Some("b".into()), Some("c".into())]);
         assert_eq!(hosts_of(&one), hosts_of(&other));
         assert_eq!(one[1].url.as_str(), format!("iroh://{}/team?door={DOOR}", id('a')));
@@ -1696,7 +1772,7 @@ mod tests {
             id: id('d'),
             door: "not a door".to_string(),
         };
-        let found = targets(&relay, &[known('a'), known('b'), known('c'), bad], &id('c'), false);
+        let found = targets(&relay, &[], &[known('a'), known('b'), known('c'), bad], &id('c'), false);
         assert_eq!(hosts_of(&found), [None, Some("a".into())]);
     }
 
@@ -1711,7 +1787,7 @@ mod tests {
             for c in order {
                 hosts.learn(Learned::Host(target(&relay(), &known(*c)).unwrap()), Instant::now());
             }
-            let ids: Vec<String> = hosts.want().into_iter().map(|target| target.host.clone().unwrap()).collect();
+            let ids: Vec<String> = hosts.want().into_iter().map(|target| target.host().unwrap().to_string()).collect();
             kept(&ids.iter().map(String::as_str).collect::<Vec<_>>(), &[])
         };
         let forwards = heard(&nine);
@@ -1746,7 +1822,7 @@ mod tests {
     #[test]
     fn hosts_follow_what_presence_says() {
         let now = Instant::now();
-        let mut hosts = Hosts::new(targets(&relay(), &[known('a')], &id('z'), false));
+        let mut hosts = Hosts::new(targets(&relay(), &[], &[known('a')], &id('z'), false));
         let a = || target(&relay(), &known('a')).unwrap();
         assert!(!hosts.learn(Learned::Host(a()), now), "heard again as it was known");
         let mut moved = a();
@@ -1772,7 +1848,7 @@ mod tests {
     #[test]
     fn a_burst_of_doors_is_acted_on_once_and_the_latest_wins() {
         let start = Instant::now();
-        let mut hosts = Hosts::new(targets(&relay(), &[known('a')], &id('z'), false));
+        let mut hosts = Hosts::new(targets(&relay(), &[], &[known('a')], &id('z'), false));
         let door = |n: u8| {
             let mut at = target(&relay(), &known('a')).unwrap();
             at.url.set_query(Some(&format!("door={}", format!("{n:02x}").repeat(16))));
@@ -1792,15 +1868,83 @@ mod tests {
         assert!(!hosts.settle(start + DOOR_SETTLE * 3), "and only once");
     }
 
+    fn ways_of(targets: &[Target]) -> Vec<Way> {
+        targets.iter().map(|target| target.way.clone()).collect()
+    }
+
+    /// The main relay, the backups by tag (whatever order the link listed
+    /// them in), then the hosts by id; the main relay given again as a
+    /// backup, a second link to one backup, a host that is a backup's
+    /// endpoint and backups past the cap are left out.
+    #[test]
+    fn backups_come_after_the_main_relay_by_tag_and_before_the_hosts() {
+        let backup = |text: &str| -> url::Url { text.parse().unwrap() };
+        let relay_b = format!("iroh://{}/team", id('b'));
+        let listed = [
+            backup("https://c.example.com/team?jwt=one"),
+            backup("http://localhost:4443/team?jwt=again"),
+            backup(&relay_b),
+            backup("https://c.example.com:443/team?jwt=two"),
+        ];
+        let found = targets(&relay(), &listed, &[known('e'), known('b'), known('a')], &id('f'), false);
+        let tags: Vec<String> = [backup("https://c.example.com/team"), backup(&relay_b)].iter().map(|url| backup::tag(&backup::identity(url))).collect();
+        let mut sorted = tags.clone();
+        sorted.sort();
+        let mut want = vec![Way::Main];
+        want.extend(sorted.into_iter().map(Way::Backup));
+        want.extend([Way::Host(id('a')), Way::Host(id('e'))]);
+        assert_eq!(ways_of(&found), want, "the main relay again and the host that is backup b are left out");
+        let c = found.iter().find(|target| target.way == Way::Backup(tags[0].clone())).unwrap();
+        assert_eq!(c.url.as_str(), "https://c.example.com/team?jwt=one", "the first link listed for a relay, its own token");
+        assert!(found.iter().filter(|target| target.way != Way::Backup(tags[0].clone())).all(|target| !target.url.as_str().contains("jwt=one")));
+        let many: Vec<url::Url> = (0..6).map(|n| backup(&format!("https://b{n}.example.com/team"))).collect();
+        let found = targets(&relay(), &many, &[], &id('f'), false);
+        assert_eq!(found.len(), 1 + backup::BACKUPS_KEPT);
+        assert!(found.iter().all(|target| target.relay_like()));
+        assert!(!format!("{found:?}").contains("example.com"), "a target never shows its link");
+    }
+
+    /// With a backup the spare goes to it, the first priced live session
+    /// after the main relay; with the main relay down the backup carries and
+    /// the spare is the next one.
+    #[test]
+    fn the_spare_goes_to_the_first_backup_and_the_call_goes_to_it_when_the_main_relay_is_down() {
+        use State::*;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Main relay, a backup, a host: in `ranked` order.
+        let priced = [true; 3];
+        assert_eq!(spare(&[Live(at(0)), Live(at(0)), Live(at(0))], &priced, 0, None), Some(1));
+        let pick = |states: &[State], current, now, preferred| pick(states, current, now, start, preferred, &[]);
+        assert_eq!(pick(&[Resting(at(0)), Live(at(0)), Live(at(0))], None, at(100), None), Some(1), "the backup before any host");
+        assert_eq!(spare(&[Resting(at(0)), Live(at(0)), Live(at(0))], &priced, 1, None), Some(2));
+        assert_eq!(pick(&[Dialing, Live(at(0)), Live(at(0))], None, at(500), None), None, "the main relay first gets its moment");
+        assert_eq!(pick(&[Live(at(9000)), Live(at(0)), Live(at(0))], Some(1), at(10_000), None), Some(1), "back only once it has held");
+        assert_eq!(pick(&[Live(at(9000)), Live(at(0)), Live(at(0))], Some(1), at(11_000), None), Some(0));
+    }
+
+    /// A move is to a host, never to a backup. While the call is on a
+    /// backup, a move to a host we hold takes our media there, as from the
+    /// main relay; when that host is not live the backup keeps it.
+    #[test]
+    fn a_move_in_force_while_on_a_backup_goes_to_its_host_or_stays_on_the_backup() {
+        use State::*;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let pick = |states: &[State], current, preferred| pick(states, current, at(10_000), start, preferred, &[]);
+        assert_eq!(pick(&[Resting(at(0)), Live(at(0)), Live(at(0))], Some(1), Some(2)), Some(2));
+        assert_eq!(pick(&[Resting(at(0)), Live(at(0)), Resting(at(0))], Some(1), Some(2)), Some(1));
+    }
+
     #[test]
     fn a_host_dials_only_the_hosts_below_it() {
-        let found = targets(&relay(), &[known('a'), known('c'), known('e')], &id('d'), true);
+        let found = targets(&relay(), &[], &[known('a'), known('c'), known('e')], &id('d'), true);
         assert_eq!(hosts_of(&found), [None, Some("a".into()), Some("c".into())]);
     }
 
     #[test]
     fn a_host_target_never_shows_its_door() {
-        let found = targets(&relay(), &[known('a')], &id('f'), false);
+        let found = targets(&relay(), &[], &[known('a')], &id('f'), false);
         assert!(!format!("{found:?}").contains(DOOR));
     }
 
@@ -1873,7 +2017,7 @@ mod tests {
         let priced = [true; 3];
         assert_eq!(spare(&[Live(at(0)), Draining, Live(at(0))], &priced, 0, None), Some(2));
         assert_eq!(spare(&[Live(at(0)), Draining], &priced[..2], 0, None), None, "never a spare on it, even alone");
-        assert_eq!(via(&[Draining, Live(at(0))], false), Via { relay: true, hosts: 1, hosting: false });
+        assert_eq!(via(&[Draining, Live(at(0))], &[&Way::Main, &Way::Host(id('h'))], false), Via { relay: true, backups: 0, hosts: 1, hosting: false });
         assert_eq!(ended(&[Draining, Refused], false, &[None, None]), None, "the call goes on through it");
     }
 
@@ -1905,12 +2049,16 @@ mod tests {
     fn a_host_the_call_is_on_says_its_guests_and_everyone_else_their_carrier() {
         use super::super::super::arrival::Sending;
         let (me, other) = (id('c'), id('d'));
-        assert_eq!(says(None, true, Some(&me), &me), Sending::Guests, "the call is on us");
-        assert_eq!(says(None, true, None, &me), Sending::Relay, "the call is on the relay");
-        assert_eq!(says(None, true, Some(&other), &me), Sending::Relay, "the call is on another host we reach through the relay");
-        assert_eq!(says(Some(&other), true, Some(&other), &me), Sending::Host(other.clone()));
-        assert_eq!(says(None, false, Some(&me), &me), Sending::Relay, "not serving: nobody reads us as a host");
-        assert_eq!(says(Some(&other), false, None, &me), Sending::Host(other.clone()));
+        let host = Way::Host(other.clone());
+        assert_eq!(says(&Way::Main, true, Some(&me), &me), Sending::Guests, "the call is on us");
+        assert_eq!(says(&Way::Main, true, None, &me), Sending::Relay, "the call is on the relay");
+        assert_eq!(says(&Way::Main, true, Some(&other), &me), Sending::Relay, "the call is on another host we reach through the relay");
+        assert_eq!(says(&host, true, Some(&other), &me), Sending::Host(other.clone()));
+        assert_eq!(says(&Way::Main, false, Some(&me), &me), Sending::Relay, "not serving: nobody reads us as a host");
+        assert_eq!(says(&host, false, None, &me), Sending::Host(other.clone()));
+        let backup = Way::Backup("relay:0123abcd".to_string());
+        assert_eq!(says(&backup, false, None, &me), Sending::Backup("relay:0123abcd".to_string()), "a backup by its tag");
+        assert_eq!(says(&backup, true, Some(&me), &me), Sending::Guests);
     }
 
     #[test]
@@ -1939,8 +2087,15 @@ mod tests {
     fn the_status_says_where_we_are() {
         use State::*;
         let now = Instant::now();
-        assert_eq!(via(&[Live(now), Dialing], false), Via { relay: true, hosts: 0, hosting: false });
-        assert_eq!(via(&[Resting(now), Live(now), Live(now)], true), Via { relay: false, hosts: 2, hosting: true });
+        let (main, host) = (Way::Main, Way::Host(id('h')));
+        let backup = Way::Backup("relay:0123abcd".to_string());
+        assert_eq!(via(&[Live(now), Dialing], &[&main, &host], false), Via { relay: true, backups: 0, hosts: 0, hosting: false });
+        assert_eq!(via(&[Resting(now), Live(now), Live(now)], &[&main, &host, &host], true), Via { relay: false, backups: 0, hosts: 2, hosting: true });
+        assert_eq!(
+            via(&[Resting(now), Live(now), Live(now)], &[&main, &backup, &host], false),
+            Via { relay: false, backups: 1, hosts: 1, hosting: false },
+            "a backup is no host"
+        );
     }
 }
 
@@ -2262,11 +2417,11 @@ mod socket_tests {
     }
 
     fn relay_at(url: url::Url) -> Target {
-        Target { host: None, url }
+        Target { way: Way::Main, url }
     }
 
     fn host_at(c: char, url: url::Url) -> Target {
-        Target { host: Some(id(c)), url }
+        Target { way: Way::Host(id(c)), url }
     }
 
     /// Waits for `path` to be announced (`active`) or retracted at `origin`.
@@ -2327,7 +2482,7 @@ mod socket_tests {
         let started = Instant::now();
         let mut m = member("m", vec![relay_at(down.url()), host_at('a', host.url())]);
         becomes(&host.origin, &camera_path("m"), true).await;
-        assert_eq!(next_via(&mut m).await, Via { relay: false, hosts: 1, hosting: false });
+        assert_eq!(next_via(&mut m).await, Via { relay: false, backups: 0, hosts: 1, hosting: false });
         // The relay's moment to answer first, and no more: its own retries
         // would take the whole budget.
         assert!(started.elapsed() < Duration::from_secs(4), "it waited on the relay: {:?}", started.elapsed());
@@ -2354,7 +2509,7 @@ mod socket_tests {
         while via.hosts == 0 || !via.relay {
             via = next_via(&mut m).await;
         }
-        assert_eq!(via, Via { relay: true, hosts: 1, hosting: false });
+        assert_eq!(via, Via { relay: true, backups: 0, hosts: 1, hosting: false });
         // Nothing of theirs is lost by not offering there: the relay's room
         // still reaches us through the session we only listen on.
         drop(relay);
@@ -4499,7 +4654,7 @@ mod socket_tests {
             let mut url = at(*ports.get(&known.id)?);
             url.query_pairs_mut().append_pair(door::PARAM, &known.door);
             Some(Target {
-                host: Some(known.id.clone()),
+                way: Way::Host(known.id.clone()),
                 url,
             })
         };
@@ -4870,11 +5025,20 @@ mod socket_tests {
 
     impl Process {
         fn start(port: u16) -> Option<Process> {
+            Self::start_with(port, None)
+        }
+
+        /// The same, asking `moq auth serve` on `auth` about every session
+        /// instead of letting everyone in (0.17 only).
+        fn start_with(port: u16, auth: Option<u16>) -> Option<Process> {
             let bin = std::env::var("VDR_TEST_RELAY_BIN").ok()?;
             let dir = std::env::temp_dir().join(format!("vdr-test-relay-{port}"));
             std::fs::create_dir_all(&dir).ok()?;
             let version = std::process::Command::new(&bin).arg("--version").output().ok()?;
-            let toml = relay_config(&String::from_utf8_lossy(&version.stdout), port);
+            let mut toml = relay_config(&String::from_utf8_lossy(&version.stdout), port);
+            if let Some(auth) = auth {
+                toml = toml.replace("public = \"**\"", &format!("url = \"http://127.0.0.1:{auth}\""));
+            }
             std::fs::write(dir.join("relay.toml"), toml).ok()?;
             let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("relay.log")).ok()?;
             let child = std::process::Command::new(bin)
@@ -4997,6 +5161,173 @@ mod socket_tests {
             }
         }
         assert!(stuck.is_empty(), "the second host after the guests moved back: {stuck:?}");
+    }
+
+    // Backup relays: a second relay the room can meet on, dialled beside the
+    // main one as a relay (no door, no host's price, judged when quiet).
+    // Two in-process relays as A (main) and B (backup). Final states only,
+    // polled with ceilings well past what each takes: no timing assertion.
+
+    fn backup_at(url: url::Url) -> Target {
+        Target::backup(url)
+    }
+
+    /// What `url` is said as, as a backup: its tag.
+    fn backup_sending(url: &url::Url) -> super::super::super::arrival::Sending {
+        super::super::super::arrival::Sending::Backup(backup::tag(&backup::identity(url)))
+    }
+
+    /// The most any of these waits for a state: far past the hold, the quiet
+    /// limit, a rest and a redial, on a busy machine.
+    const CEILING: Duration = Duration::from_secs(40);
+
+    async fn until(what: &str, test: impl Fn() -> bool) {
+        let deadline = Instant::now() + CEILING;
+        while !test() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A member of a room with a backup, its entry, and its reads of the
+    /// others' frames.
+    struct OnBoth {
+        member: Member,
+        local: Arc<PeerStats>,
+        reads: Vec<(Abort, Tally)>,
+    }
+
+    fn on_both(me: &str, targets: Vec<Target>, others: &[&str]) -> OnBoth {
+        let local = Arc::new(PeerStats::default());
+        let member = member_as(me, targets, patient_client(), local.clone());
+        let reads = others.iter().map(|who| tally(&member.inbound, who)).collect();
+        OnBoth { member, local, reads }
+    }
+
+    impl OnBoth {
+        /// Waits for `more` frames from every other member.
+        async fn sees_everyone(&self, more: usize, what: &str) {
+            for (_, read) in &self.reads {
+                read.more(more, what).await;
+            }
+        }
+    }
+
+    /// The main relay is down when everyone joins: the call forms on the
+    /// backup, everyone says so, and the status line says it in words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_main_relay_down_at_join_the_call_forms_on_the_backup() {
+        let down = Reserved::new();
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(down.url()), backup_at(b.url())];
+        let mut m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        m.sees_everyone(20, "m never saw v on the backup").await;
+        v.sees_everyone(20, "v never saw m on the backup").await;
+        until("m never said its media goes to the backup", || m.local.sending() == Some(backup_sending(&b.url()))).await;
+        assert!(heard_within(&b.origin, &camera_path("m"), WITHIN).await);
+        let mut via = next_via(&mut m.member).await;
+        while via.backups == 0 {
+            via = next_via(&mut m.member).await;
+        }
+        assert_eq!(via, Via { relay: false, backups: 1, hosts: 0, hosting: false });
+        assert!(m.local.held().contains(&backup::tag(&backup::identity(&b.url()))));
+    }
+
+    /// Everyone on both relays; the main one dies: everyone ends up on the
+    /// backup and still sees everyone. It comes back: our media goes back to
+    /// it once it has held, and everyone still sees everyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn when_the_main_relay_dies_the_call_goes_on_on_the_backup_and_comes_back() {
+        let a = Meeting::start().await;
+        let port = a.port;
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(at(port)), backup_at(b.url())];
+        let m = on_both("m", targets(), &["v", "w"]);
+        let v = on_both("v", targets(), &["m", "w"]);
+        let w = on_both("w", targets(), &["m", "v"]);
+        let all = [&m, &v, &w];
+        for member in all {
+            member.sees_everyone(20, "not everyone was seen on the main relay").await;
+        }
+        let relay = super::super::super::arrival::Sending::Relay;
+        until("someone's media never went to the main relay", || all.iter().all(|member| member.local.sending() == Some(relay.clone()))).await;
+        assert!(heard_within(&b.origin, &camera_path("m"), WITHIN).await, "the backup never held m's spare");
+
+        a.stop().await;
+        until("someone's media never moved to the backup", || {
+            all.iter().all(|member| member.local.sending() == Some(backup_sending(&b.url())))
+        })
+        .await;
+        for member in all {
+            member.sees_everyone(50, "not everyone was seen on the backup").await;
+        }
+
+        let a_again = relay_again(port).await;
+        until("someone's media never went back to the main relay", || all.iter().all(|member| member.local.sending() == Some(relay.clone()))).await;
+        for member in all {
+            member.sees_everyone(50, "not everyone was seen once the main relay was back").await;
+        }
+        routed_through(&m.member.inbound, &camera_path("v"), a_again.origin.hop(), "v never came back through the main relay").await;
+    }
+
+    /// The main relay stops answering without a word (its path drops every
+    /// packet): the backup is heard, so the main relay is left as quiet and
+    /// the call goes on on the backup. The gap is printed, not asserted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_main_relay_that_goes_silent_is_left_for_the_backup() {
+        let a = Meeting::start().await;
+        let to_a = Path::to(a.port).await;
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(to_a.url()), backup_at(b.url())];
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        v.sees_everyone(30, "v never saw m on the main relay").await;
+        let relay = super::super::super::arrival::Sending::Relay;
+        until("m's media never went to the main relay", || m.local.sending() == Some(relay.clone())).await;
+        let cut = Instant::now();
+        to_a.set(DROP);
+        until("m's media never left the silent main relay", || m.local.sending() == Some(backup_sending(&b.url()))).await;
+        v.sees_everyone(50, "v lost m when the main relay went silent").await;
+        eprintln!("silent main relay: v's longest gap for m {:?}", v.reads[0].1.longest_gap(cut));
+        m.sees_everyone(50, "m lost v when the main relay went silent").await;
+    }
+
+    /// A backup carrying the call goes silent too while a host is heard: it
+    /// is left the same way, and the call goes on through the host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_carrying_the_call_that_goes_silent_is_left_for_a_host() {
+        let down = Reserved::new();
+        let b = Meeting::start().await;
+        let to_b = Path::to(b.port).await;
+        let host = Meeting::start().await;
+        let targets = || vec![relay_at(down.url()), backup_at(to_b.url()), host_at('h', host.url())];
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        until("m's media never went to the backup", || m.local.sending() == Some(backup_sending(&to_b.url()))).await;
+        v.sees_everyone(30, "v never saw m on the backup").await;
+        to_b.set(DROP);
+        let host_sending = super::super::super::arrival::Sending::Host(id('h'));
+        until("m's media never left the silent backup", || m.local.sending() == Some(host_sending.clone())).await;
+        v.sees_everyone(50, "v lost m when the backup went silent").await;
+    }
+
+    /// One member joined with an older link (no backup), one with the new:
+    /// on a live main relay they see each other. With the main relay gone
+    /// the older one has nowhere to go and is simply absent: accepted, as a
+    /// partition with no host is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_link_and_a_new_one_meet_on_the_main_relay_and_part_without_it() {
+        let a = Meeting::start().await;
+        let b = Meeting::start().await;
+        let old = on_both("o", vec![relay_at(a.url())], &["n"]);
+        let new = on_both("n", vec![relay_at(a.url()), backup_at(b.url())], &["o"]);
+        old.sees_everyone(20, "the old link never saw the new").await;
+        new.sees_everyone(20, "the new link never saw the old").await;
+        a.stop().await;
+        until("n's media never moved to the backup", || new.local.sending() == Some(backup_sending(&b.url()))).await;
+        past_the_grace(Instant::now()).await;
+        assert!(!heard_within(&new.member.inbound, &camera_path("o"), Duration::from_secs(2)).await, "o reached n with no way to the backup");
     }
 
     // A room that meets on two independent relays: what the library and two
@@ -5353,22 +5684,37 @@ mod socket_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_stops() {
-        on_two_real_relays_a_join(false).await;
+        on_two_real_relays_a_join(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_a_join_holding_both_goes_on_when_the_first_freezes() {
-        on_two_real_relays_a_join(true).await;
+        on_two_real_relays_a_join(true, false).await;
     }
 
-    async fn on_two_real_relays_a_join(freeze: bool) {
+    /// The same with the second relay given as what it is, a backup: dialled
+    /// as a relay and judged when quiet, as the main one is.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_with_a_backup_goes_on_when_the_main_relay_stops() {
+        on_two_real_relays_a_join(false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_with_a_backup_goes_on_when_the_main_relay_freezes() {
+        on_two_real_relays_a_join(true, true).await;
+    }
+
+    async fn on_two_real_relays_a_join(freeze: bool, as_backup: bool) {
         use super::super::super::arrival::Sending;
         let Some(((a, pa), (b, pb))) = two_relays().await else {
             eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
             return;
         };
-        let targets = || vec![relay_at(at(pa)), host_at('b', at(pb))];
+        let second = || if as_backup { backup_at(at(pb)) } else { host_at('b', at(pb)) };
+        let targets = || vec![relay_at(at(pa)), second()];
         let local = Arc::new(PeerStats::default());
         let outbound = moq_tokio::origin::spawn();
         let mut camera = camera("m", &outbound);
@@ -5420,6 +5766,110 @@ mod socket_tests {
         );
         assert_eq!(arrivals.left(), 0, "m's tile was taken down");
         drop((a, b));
+    }
+
+    /// `moq auth serve` answering one relay with one key: what makes that
+    /// relay take only tokens signed with it. Needs `VDR_TEST_MOQ_BIN`.
+    struct Auth {
+        child: std::process::Child,
+        port: u16,
+        key: std::path::PathBuf,
+    }
+
+    impl Auth {
+        fn start(name: &str) -> Option<Auth> {
+            let bin = std::env::var("VDR_TEST_MOQ_BIN").ok()?;
+            let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+            let dir = std::env::temp_dir().join(format!("vdr-test-auth-{name}-{port}"));
+            std::fs::create_dir_all(&dir).ok()?;
+            let key = dir.join("key.jwk");
+            let made = std::process::Command::new(&bin).args(["auth", "generate", "--out"]).arg(&key).output().ok()?;
+            if !made.status.success() {
+                return None;
+            }
+            let log = std::fs::File::create(dir.join("auth.log")).ok()?;
+            let child = std::process::Command::new(&bin)
+                .args(["auth", "serve", "--listen", &format!("127.0.0.1:{port}"), "--key"])
+                .arg(&key)
+                .stdout(log.try_clone().ok()?)
+                .stderr(log)
+                .spawn()
+                .ok()?;
+            Some(Auth { child, port, key })
+        }
+
+        /// A token for the room `team`, publishing and subscribing anywhere
+        /// in it. Never printed.
+        fn token(&self) -> String {
+            let bin = std::env::var("VDR_TEST_MOQ_BIN").expect("VDR_TEST_MOQ_BIN");
+            let signed = std::process::Command::new(bin)
+                // `**`, not the empty pattern: moq 0.19's `sign` writes an
+                // empty one as new-style `publish`/`subscribe` claims under
+                // which no media flowed here (seen), where `**` comes out as
+                // the older `put`/`get` whole-room grant the production
+                // tokens carry.
+                .args(["auth", "sign", "--root", "team", "--publish", "**", "--subscribe", "**", "--key"])
+                .arg(&self.key)
+                .output()
+                .expect("moq auth sign");
+            assert!(signed.status.success(), "moq auth sign failed");
+            String::from_utf8(signed.stdout).expect("a token").trim().to_string()
+        }
+    }
+
+    impl Drop for Auth {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Two real relays, each taking only tokens signed with its own key, as
+    /// two relays run by different people do. A room's main link carries A's
+    /// token and its backup B's: both sessions come up, so each relay was
+    /// given its own; the call moves to B when A stops. A member whose
+    /// backup link carries A's token is turned away by B and stays on A.
+    /// Needs `VDR_TEST_RELAY_BIN` (0.17) and `VDR_TEST_MOQ_BIN`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_with_tokens_each_relay_gets_its_own() {
+        let (Some(auth_a), Some(auth_b)) = (Auth::start("a"), Auth::start("b")) else {
+            eprintln!("VDR_TEST_MOQ_BIN is not set; nothing to run");
+            return;
+        };
+        let (pa, pb) = (Reserved::new().release(), Reserved::new().release());
+        let Some(a) = Process::start_with(pa, Some(auth_a.port)) else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        let b = Process::start_with(pb, Some(auth_b.port)).expect("B");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let with = |port: u16, token: &str| {
+            let mut url = at(port);
+            url.query_pairs_mut().append_pair("jwt", token);
+            url
+        };
+        let (token_a, token_b) = (auth_a.token(), auth_b.token());
+        let targets = || vec![relay_at(with(pa, &token_a)), backup_at(with(pb, &token_b))];
+        let tag = backup::tag(&backup::identity(&at(pb)));
+        let m = on_both("m", targets(), &["v"]);
+        let v = on_both("v", targets(), &["m"]);
+        let wrong = on_both("x", vec![relay_at(with(pa, &token_a)), backup_at(with(pb, &token_a))], &["m"]);
+        v.sees_everyone(30, "v never saw m").await;
+        until("m never held both relays", || {
+            let held = m.local.held();
+            held.contains(&super::super::super::web::HELD_RELAY.to_string()) && held.contains(&tag)
+        })
+        .await;
+        wrong.sees_everyone(30, "x never saw m on the main relay").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!wrong.local.held().contains(&tag), "B let in a session with A's token");
+        let cut = Instant::now();
+        a.stop();
+        until("m never moved to the backup", || m.local.sending() == Some(backup_sending(&at(pb)))).await;
+        v.sees_everyone(50, "v lost m when A stopped").await;
+        eprintln!("tokens, A stopped: v's longest gap for m {:?}", v.reads[0].1.longest_gap(cut));
+        drop(b);
     }
 
     /// Three members who hold different relays: x both, y only B, z only A.

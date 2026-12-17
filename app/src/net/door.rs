@@ -218,11 +218,13 @@ pub(crate) fn lenient_offer<'de, D: serde::Deserializer<'de>>(deserializer: D) -
 /// **It also carries the room's hosts the same way**: the ones `rooms.json`
 /// keeps for it and the ones its invite listed, put here by the interface
 /// with the decision, so a join can dial them beside the relay without the
-/// call ever reading the file.
+/// call ever reading the file. **And its backup relays**, each a cleaned link
+/// with its own token.
 #[derive(Default)]
 pub(crate) struct Doors {
     ours: std::sync::Mutex<std::collections::HashMap<String, String>>,
     hosts: std::sync::Mutex<std::collections::HashMap<String, Vec<Known>>>,
+    backups: std::sync::Mutex<std::collections::HashMap<String, Vec<url::Url>>>,
 }
 
 /// A host the room can meet at: its endpoint id and the door to present.
@@ -275,6 +277,18 @@ impl Doors {
     /// The room's hosts, as the interface last put them here.
     pub(crate) fn hosts(&self, room: &str) -> Vec<Known> {
         self.hosts.lock().ok().and_then(|known| known.get(room).cloned()).unwrap_or_default()
+    }
+
+    /// Replaces the room's backup relays, for the join about to start.
+    pub(crate) fn set_backups(&self, room: String, backups: Vec<url::Url>) {
+        if let Ok(mut known) = self.backups.lock() {
+            known.insert(room, backups);
+        }
+    }
+
+    /// The room's backup relays, as the interface last put them here.
+    pub(crate) fn backups(&self, room: &str) -> Vec<url::Url> {
+        self.backups.lock().ok().and_then(|known| known.get(room).cloned()).unwrap_or_default()
     }
 }
 

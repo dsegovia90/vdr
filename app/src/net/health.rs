@@ -149,18 +149,22 @@ impl Why {
     }
 }
 
-/// A node: the relay (or wherever the room meets), or a host by endpoint id.
+/// A node: the relay (or wherever the room meets), a backup relay by its
+/// tag, or a host by endpoint id.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Node {
     Relay,
+    /// A backup relay, by `backup::tag`: never its link.
+    Backup(String),
     Host(String),
 }
 
 impl Node {
-    /// From the key views use: `"relay"` or an id.
+    /// From the key views use: `"relay"`, a backup's tag, or an id.
     fn from_key(key: &str) -> Node {
         match key {
             RELAY => Node::Relay,
+            tag if super::backup::valid_tag(tag) => Node::Backup(tag.to_string()),
             id => Node::Host(id.to_string()),
         }
     }
@@ -168,14 +172,17 @@ impl Node {
     pub(crate) fn key(&self) -> &str {
         match self {
             Node::Relay => RELAY,
+            Node::Backup(tag) => tag,
             Node::Host(id) => id,
         }
     }
 
-    /// How a sentence names it: never an address, a host by its short id.
+    /// How a sentence names it: never an address; a backup as
+    /// `backup <8 hex>`, a host by its short id.
     pub(crate) fn spoken(&self) -> String {
         match self {
             Node::Relay => "the relay".to_string(),
+            Node::Backup(tag) => super::backup::spoken(tag),
             Node::Host(id) => format!("host {}", crate::name::short(id)),
         }
     }
@@ -306,18 +313,30 @@ pub(crate) struct View {
 pub(crate) fn node_of_sending(sending: &Sending) -> Option<String> {
     match sending {
         Sending::Relay => Some(RELAY.to_string()),
+        Sending::Backup(tag) => Some(tag.clone()),
         Sending::Host(id) => Some(id.clone()),
         // Straight to their guests: they are the node, and a person.
         Sending::Guests => None,
     }
 }
 
-/// The node someone's media reached us through.
-pub(crate) fn node_of_arrival(arrival: &Arrival) -> Option<String> {
-    match arrival {
-        Arrival::Direct => None,
-        Arrival::Relay { .. } => Some(RELAY.to_string()),
-        Arrival::Host { id, .. } => Some(id.clone()),
+/// The node someone's media reached us through, given where they say it
+/// goes (`their_via`).
+///
+/// **A route's chain cannot tell the main relay from a backup**: both are a
+/// relay's hop we did not dial as a host, so both read as
+/// [`Arrival::Relay`]. A sender who says their media goes to a backup is
+/// read through it: they are on a backup only while the main relay is not
+/// live for them, and then they offer nothing there, not even a spare.
+/// Wrong when a host bridges their media from the backup onto the main
+/// relay and we read it there: the view is then credited to the backup.
+/// Inferred, not observed.
+pub(crate) fn node_of_arrival(arrival: &Arrival, their_via: Option<&Sending>) -> Option<String> {
+    match (arrival, their_via) {
+        (Arrival::Direct, _) => None,
+        (Arrival::Relay { .. }, Some(Sending::Backup(tag))) => Some(tag.clone()),
+        (Arrival::Relay { .. }, _) => Some(RELAY.to_string()),
+        (Arrival::Host { id, .. }, _) => Some(id.clone()),
     }
 }
 
@@ -735,6 +754,22 @@ pub(crate) fn stats(entry: &Entry) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_is_its_own_node_named_by_its_tag() {
+        let tag = "relay:0123abcd";
+        assert_eq!(Node::from_key(tag), Node::Backup(tag.to_string()));
+        assert_eq!(Node::from_key("relay:nope"), Node::Host("relay:nope".to_string()), "not a tag: as before");
+        assert_eq!(Node::Backup(tag.to_string()).key(), tag);
+        assert_eq!(Node::Backup(tag.to_string()).spoken(), "backup 0123abcd");
+        assert_eq!(node_of_sending(&Sending::Backup(tag.to_string())).as_deref(), Some(tag));
+        let through = Arrival::Relay { from: None };
+        assert_eq!(node_of_arrival(&through, Some(&Sending::Backup(tag.to_string()))).as_deref(), Some(tag), "they are on a backup");
+        assert_eq!(node_of_arrival(&through, Some(&Sending::Relay)).as_deref(), Some(RELAY));
+        assert_eq!(node_of_arrival(&through, None).as_deref(), Some(RELAY));
+        let host = Arrival::Host { id: "h".repeat(64), from: None };
+        assert_eq!(node_of_arrival(&host, Some(&Sending::Backup(tag.to_string()))), Some("h".repeat(64)));
+    }
 
     fn id(c: char) -> String {
         c.to_string().repeat(64)

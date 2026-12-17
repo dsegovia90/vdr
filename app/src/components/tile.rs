@@ -560,7 +560,8 @@ fn host_mark(who: &str, mine: bool, seat: &Seat, through: &BTreeMap<String, Vec<
                 Some(MeetsAt::Endpoint(id)) => Some(id),
                 _ => None,
             },
-            Some(Sending::Guests) | None => None,
+            // A backup relay is a server, never a person's tile.
+            Some(Sending::Backup(_)) | Some(Sending::Guests) | None => None,
         };
         ours.is_some_and(|id| id == who) || through.values().any(|hosts| hosts.iter().any(|host| host == who))
     };

@@ -98,6 +98,11 @@ room holds as many people as the relay's bandwidth allows.
 
 A relay that requires tokens takes one as `…/<room>?jwt=<token>`.
 
+A room link can also name backup relays, each with its own token: the app
+dials them beside the room's relay and carries on through the first one when
+the relay is down, returning once it is back. There is no way to add one from
+the app yet; such a link is the only way in.
+
 An `iroh://` relay needs no certificate, no DNS name and no open port: it
 works from behind a home router. Everyone finds the relay through iroh's
 public relay servers and then talks to it directly where NAT allows; where it

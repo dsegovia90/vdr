@@ -84,11 +84,22 @@ pub fn tag(identity: &str) -> String {
     format!("relay:{hex}")
 }
 
+/// Whether `text` is a [`tag`]: `relay:` and eight lowercase hex characters.
+/// What `via` and `held` carry for a backup, so anything else is not one.
+pub fn valid_tag(text: &str) -> bool {
+    text.strip_prefix("relay:")
+        .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// How the log and the health lines name a backup: `backup <8 hex>`.
+pub fn spoken(tag: &str) -> String {
+    format!("backup {}", tag.strip_prefix("relay:").unwrap_or(tag))
+}
+
 /// One way into a room, in the order a join prefers them: the main relay,
 /// then the backups by tag, then the hosts by endpoint id. Everyone works the
 /// same order out from the same names without asking anyone.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)] // Its caller arrives with the join that dials backups.
 pub enum Way {
     Main,
     /// A backup relay, by its [`tag`].
@@ -316,6 +327,16 @@ mod tests {
         // everyone has to agree on it.
         assert_eq!(named, "relay:59a8c39c");
         assert_eq!(one.identity(), "https://b.example.com:443/team");
+    }
+
+    #[test]
+    fn a_tag_is_relay_and_eight_lowercase_hex_and_is_spoken_without_the_word() {
+        assert!(valid_tag("relay:59a8c39c"));
+        assert!(valid_tag(&tag("https://b.example.com:443/team")));
+        for bad in ["relay:59A8C39C", "relay:59a8c39", "relay:59a8c39c0", "relay", "59a8c39c", "relay:59a8c39g", ""] {
+            assert!(!valid_tag(bad), "{bad}");
+        }
+        assert_eq!(spoken("relay:59a8c39c"), "backup 59a8c39c");
     }
 
     #[test]

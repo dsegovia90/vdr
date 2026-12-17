@@ -414,7 +414,6 @@ impl RecentRooms {
 
     /// The backup relays the room with this key keeps, leaving out any not
     /// heard for `net::backup::EXPIRES` by `now`.
-    #[allow(dead_code)] // Its caller arrives with the join that dials backups.
     pub fn backups_for(&self, key: &str, now: u64) -> Vec<Backup> {
         self.rooms
             .iter()
