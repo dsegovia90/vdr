@@ -187,6 +187,36 @@ relay.
   call while the relay is unreachable). People who cannot reach the host stay
   on the relay, and the host carries them across.
 
+### Backup relays
+
+Under those, *Backup relays* lists the other relays the room you are in can
+meet on while its own relay is down, each with its own token. Outside a room
+on a relay it says why there is nothing to list.
+
+- Each row shows the backup's tag (`relay:` and eight characters), its host
+  and scheme, where it came from, and how your session to it is doing:
+  *Connecting*, *Connected*, *Carrying your video*, *Unreachable, trying
+  again* or *Turned away: its token was refused*. Never its link or token. A
+  backup is forgotten after a month unheard, and your session to it coming up
+  counts as hearing it; in its last week the row says when.
+- **Add**: paste a relay link for this room, with its token, and press Add or
+  Enter. The call dials it at once. A link for a relay already listed replaces
+  its token. The field is emptied once the link is taken, when the window
+  closes and when the room changes, and a refusal says why without quoting
+  what was pasted: the room's own relay, one already listed, a fifth (a room
+  keeps four), or a link that is not a relay's.
+- **Remove** hangs up its session at once (your video moves first if it went
+  that way) and remembers the relay as removed, so the room announcing it
+  again does not bring it back; pasting it again does. The backup carrying
+  the call while the relay is unreachable cannot be removed until the relay
+  is back.
+- **Copy invite** copies the room's link with its hosts and every backup and
+  its token in it, as the recent rooms list does. It is for people who should
+  join, never for a screen or a log.
+
+A backup only some members can reach splits the room when the relay is down,
+unless someone hosts.
+
 ## Experimental
 
 A switch per feature still being tried out; they may change or go away.
