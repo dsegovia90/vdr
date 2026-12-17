@@ -17,9 +17,10 @@
 //!
 //! **Anyone in the room can announce any relay, and everyone who uses
 //! announced backups dials it** (the Topology tab's switch says whether we
-//! do). That relay then sees every member's address and presence and can ask
-//! for the spare offer of their media. Accepted, and said where the switch
-//! is; the limits are that an announcement only fills a free place
+//! do). That relay then sees every member's address and presence, and
+//! carries their media once the call fails over to it; it is never given the
+//! standing spare offer of anyone's media (`Handed`). Accepted, and said
+//! where the switch is; the limits are that an announcement only fills a free place
 //! ([`takes`]), never displaces a backup chosen by link ([`settle`]), and a
 //! removed relay stays removed.
 //!
@@ -382,8 +383,8 @@ impl Refused {
 /// identity is `room`, already keeping `kept`; `None` when it would.
 ///
 /// **It agrees with [`clean`]** on what is a link at all (a test pins it),
-/// and adds what only a room can say: its own relay, one already kept, and
-/// the cap. The cap is checked here because [`settle`] would otherwise push
+/// and adds what only a room can say: its own relay, one already kept as
+/// our own choice, and the cap. The cap is checked here because [`settle`] would otherwise push
 /// the oldest out without a word. The same relay with another token is no
 /// refusal: the newest link for a relay wins, as everywhere else.
 pub fn refused(link: &str, room: &str, kept: &[Backup]) -> Option<Refused> {
@@ -398,7 +399,9 @@ pub fn refused(link: &str, room: &str, kept: &[Backup]) -> Option<Refused> {
     if named == room {
         return Some(Refused::MainRelay);
     }
-    if kept.iter().any(|backup| backup.link == url.as_str()) {
+    // One we only heard announced is no refusal: pasting it makes it our
+    // own choice, which may then hold our spare offer (`Handed`).
+    if kept.iter().any(|backup| backup.link == url.as_str() && backup.told_by.is_none()) {
         return Some(Refused::Already);
     }
     if kept.len() >= BACKUPS_KEPT && !kept.iter().any(|backup| backup.identity() == named) {
@@ -434,6 +437,52 @@ pub fn in_use<'a>(invited: impl IntoIterator<Item = &'a Backup>, kept: &'a [Back
         }
     }
     used
+}
+
+/// What the interface hands a join: the backup relays to hold, as links, and
+/// which of them we know of only because someone's presence named them
+/// (by tag).
+///
+/// **The difference is where our spare offer may go.** A backup from our
+/// invite link, or kept with the room as our own choice, is a relay we
+/// chose, and it may hold the standing spare copy of our media. One we only
+/// heard announced is a relay anyone in the room could have named: we still
+/// dial it, and our media still moves to it when the call fails over there
+/// (what the switch for announced backups consents to), but it is never
+/// handed a standing copy while another way carries us.
+#[derive(Clone, Default, PartialEq)]
+pub struct Handed {
+    pub links: Vec<url::Url>,
+    pub announced: std::collections::BTreeSet<String>,
+}
+
+/// By hand: the links carry tokens.
+impl std::fmt::Debug for Handed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tags: Vec<String> = self.links.iter().map(|url| tag(&identity(url))).collect();
+        f.debug_struct("Handed").field("tags", &tags).field("announced", &self.announced).finish()
+    }
+}
+
+impl Handed {
+    /// The backups in use ([`in_use`]): every link, and as announced those
+    /// that came only from someone's presence. One both chosen and
+    /// announced is kept as chosen ([`heard`]), so it is not among them.
+    pub fn of(used: &[Backup]) -> Self {
+        Self {
+            links: used.iter().filter_map(|backup| backup.url()).collect(),
+            announced: used.iter().filter(|backup| backup.told_by().is_some()).map(Backup::tag).collect(),
+        }
+    }
+
+    /// Links alone, all chosen.
+    #[cfg(test)]
+    pub fn chosen(links: Vec<url::Url>) -> Self {
+        Self {
+            links,
+            announced: Default::default(),
+        }
+    }
 }
 
 /// How long a kept backup goes before its session coming up counts as
@@ -1084,5 +1133,48 @@ mod tests {
         assert_eq!(room.dropped_backups, ["https://f.example.com:443/team"]);
         let wrong: Room = serde_json::from_str(r#"{"backups":"x","dropped_backups":{}}"#).unwrap();
         assert!(wrong.backups.is_empty() && wrong.dropped_backups.is_empty());
+    }
+
+    /// Where the spare may go rests on where a backup came from: a join is
+    /// handed as announced only what came from someone's presence alone. A
+    /// relay both chosen by us and announced is chosen, whichever came
+    /// first, and pasting an announced one on the tab makes it chosen.
+    #[test]
+    fn a_join_is_told_which_backups_it_only_heard_announced() {
+        let chosen = |link: &str, heard: u64| Backup::new(link, &main(), None, heard).expect("a backup");
+        let (mut kept, mut dropped) = (Vec::new(), Dropped::new());
+        heard(&mut kept, &mut dropped, chosen("https://b.example.com/team?jwt=mine", 10), 10);
+        heard(&mut kept, &mut dropped, backup("https://c.example.com/team?jwt=theirs", 10), 10);
+        let handed = Handed::of(&kept);
+        assert_eq!(handed.links.len(), 2);
+        assert_eq!(handed.announced, [tag("https://c.example.com:443/team")].into(), "{handed:?}");
+        assert!(!format!("{handed:?}").contains("jwt"));
+
+        // Chosen, then announced by someone: still chosen.
+        heard(&mut kept, &mut dropped, backup("https://b.example.com/team?jwt=theirs", 11), 11);
+        // Announced, then pasted on the tab: chosen from then on.
+        assert_eq!(refused("https://c.example.com/team?jwt=theirs", "https://relay.example.com:443/team", &kept), None, "an announced one can be adopted");
+        heard(&mut kept, &mut dropped, chosen("https://c.example.com/team?jwt=theirs", 12), 12);
+        assert!(Handed::of(&kept).announced.is_empty(), "{:?}", Handed::of(&kept));
+        assert_eq!(refused("https://c.example.com/team?jwt=theirs", "https://relay.example.com:443/team", &kept), Some(Refused::Already));
+    }
+
+    /// Where a backup came from survives a restart: kept with the room as
+    /// it was, and a file from before announcements were kept reads as
+    /// chosen.
+    #[test]
+    fn where_a_backup_came_from_is_kept_in_the_file() {
+        let announced = backup("https://c.example.com/team?jwt=theirs", 10);
+        let saved = serde_json::to_string(&vec![announced.clone(), Backup::new("https://b.example.com/team", &main(), None, 10).unwrap()]).unwrap();
+        #[derive(Deserialize)]
+        struct Room {
+            #[serde(deserialize_with = "lenient_backups")]
+            backups: Vec<Backup>,
+        }
+        let back: Room = serde_json::from_str(&format!(r#"{{"backups":{saved}}}"#)).unwrap();
+        assert_eq!(Handed::of(&back.backups).announced, [announced.tag()].into());
+        let older: Room = serde_json::from_str(r#"{"backups":[{"link":"https://c.example.com/team","heard":10}]}"#).unwrap();
+        assert_eq!(older.backups.len(), 1);
+        assert!(Handed::of(&older.backups).announced.is_empty(), "no told_by means chosen");
     }
 }

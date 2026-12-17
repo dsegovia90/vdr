@@ -28,12 +28,6 @@
 //! the borders; the routes are read and logged either way, in more detail
 //! than a border can say.
 //!
-//! Keeping a spare route (**on** by default: it costs an announcement, not an
-//! upload, and does nothing in a room without hosts): in a room with hosts,
-//! our video is also offered through a second way in, priced so nobody uses
-//! it until the first goes, so the relay stopping does not take our tile
-//! away from everyone for a moment. A join reads it as it goes.
-//!
 //! Moving the call (**off** by default, because a move sends everyone's
 //! video through someone's computer): we follow where the room says the call
 //! is, and can move it to a host from that person's tile menu. Off, we
@@ -86,7 +80,7 @@ pub fn TopologyTab(local: Arc<PeerStats>, participants: Signal<Vec<Participant>>
     }
 }
 
-/// Hosting, host borders, the spare route and moving the call. `me`: our
+/// Hosting, host borders and moving the call. `me`: our
 /// endpoint id, which a move we make is said under.
 #[component]
 fn Routing(local: Arc<PeerStats>, me: String) -> Element {
@@ -103,11 +97,6 @@ fn Routing(local: Arc<PeerStats>, me: String) -> Element {
         let local = local.clone();
         move || local.move_calls()
     });
-    let mut spare = use_signal({
-        let local = local.clone();
-        move || local.spare_route()
-    });
-    let spares = local.clone();
     let mut call_on = use_signal({
         let local = local.clone();
         move || local.call_host()
@@ -185,21 +174,6 @@ fn Routing(local: Arc<PeerStats>, me: String) -> Element {
                         marks.set_show_routes(next);
                         tracing::info!("host borders {}", if next { "on" } else { "off" });
                         Settings::update(move |settings| settings.show_routes = Some(next));
-                    },
-                }
-            }
-            Row {
-                title: "Keep a spare route",
-                first: false,
-                description: "In a room with hosts, also offers your video through a second way into the room, priced so that nobody uses it while the first works. If the relay stops, everyone switches to it at once instead of losing your video for a moment. It uses no upload until it is needed.",
-                Switch {
-                    on: spare(),
-                    onclick: move |_| {
-                        let next = !*spare.peek();
-                        spare.set(next);
-                        spares.set_spare_route(next);
-                        tracing::info!("spare route {}", if next { "on" } else { "off" });
-                        Settings::update(move |settings| settings.spare_route = Some(next));
                     },
                 }
             }

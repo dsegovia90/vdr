@@ -317,7 +317,7 @@ cargo install moq-token-cli --version 0.5.46 --locked   # `moq-token`, to make t
 moq-relay 0.22 and later have no iroh transport and serve `https://` rooms
 only, so 0.17.19 with these two tools is the pairing the app is tested
 against. With it the app speaks moq-lite-06, which carries the route prices
-*Keep a spare route* relies on. moq-relay 0.14 read a different config file
+the standby copy of your video relies on. moq-relay 0.14 read a different config file
 (`[server]` where 0.17 has `[listen]`, and tokens checked by the relay
 itself), and each version refuses the other's.
 

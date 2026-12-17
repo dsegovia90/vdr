@@ -271,14 +271,6 @@ pub struct Settings {
     /// **off** ([`shows_routes`](Self::shows_routes)): it is a debugging aid.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
     pub show_routes: Option<bool>,
-    /// Whether a join that can meet in several places keeps a spare offer of
-    /// our media on a second one, so a relay going away is a splice rather
-    /// than everyone's tiles leaving and coming back. `None` is the default,
-    /// which is **on** ([`keeps_spare_route`](Self::keeps_spare_route)): it
-    /// costs an announcement, not an upload, and does nothing in a room
-    /// without hosts.
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_flag")]
-    pub spare_route: Option<bool>,
     /// Whether backup relays that others in a room announce are used, kept
     /// with the room and passed on. `None` is the default, which is **on**
     /// ([`uses_announced_backups`](Self::uses_announced_backups)): a room's
@@ -397,11 +389,6 @@ impl Settings {
     /// Whether each video is marked with the way it arrives.
     pub fn shows_routes(&self) -> bool {
         self.show_routes.unwrap_or(false)
-    }
-
-    /// Whether we keep a spare offer of our media beside the one in use.
-    pub fn keeps_spare_route(&self) -> bool {
-        self.spare_route.unwrap_or(true)
     }
 
     /// Whether backup relays others announce are used.
@@ -1274,7 +1261,7 @@ mod tests {
     #[test]
     fn the_map_animates_unless_turned_off_and_is_read_leniently() {
         assert!(Settings::default().animates_map());
-        let older: Settings = serde_json::from_str(r#"{"camera":"abc","spare_route":false}"#).expect("valid");
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc","move_calls":true}"#).expect("valid");
         assert!(older.animates_map(), "a file from before the setting means on");
         let off: Settings = serde_json::from_str(r#"{"animate_map":false}"#).expect("valid");
         assert!(!off.animates_map());
@@ -1287,26 +1274,29 @@ mod tests {
         assert!(bad.animates_map(), "a malformed flag costs only itself");
     }
 
+    /// A file saved while the spare route switch existed still loads, with
+    /// everything else in it kept, and the key goes at the next save.
     #[test]
-    fn a_spare_route_is_kept_unless_turned_off_and_read_leniently() {
-        assert!(Settings::default().keeps_spare_route());
-        let older: Settings = serde_json::from_str(r#"{"camera":"abc","move_calls":true}"#).expect("valid");
-        assert!(older.keeps_spare_route(), "a file from before the setting means on");
-        let off: Settings = serde_json::from_str(r#"{"spare_route":false}"#).expect("valid");
-        assert!(!off.keeps_spare_route());
-        let back: Settings = serde_json::from_str(&serde_json::to_string(&off).expect("serialises")).expect("deserialises");
-        assert_eq!(back, off);
-        let json = serde_json::to_string(&Settings::default()).expect("serialises");
-        assert!(!json.contains("spare_route"), "left out until changed: {json}");
-        let bad: Settings = serde_json::from_str(r#"{"camera":"abc","spare_route":"no"}"#).expect("still valid");
-        assert_eq!(bad.camera.as_deref(), Some("abc"));
-        assert!(bad.keeps_spare_route(), "a malformed flag costs only itself");
+    fn a_file_from_when_there_was_a_spare_route_switch_still_loads() {
+        let dir = std::env::temp_dir().join(format!("vdr-settings-spare-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test folder writable");
+        for old in [r#"{"camera":"abc","spare_route":false,"move_calls":true}"#, r#"{"camera":"abc","spare_route":"no","move_calls":true}"#] {
+            std::fs::write(&path, old).expect("test fixture writable");
+            let loaded = Settings::load_from(&path);
+            assert_eq!(loaded.camera.as_deref(), Some("abc"), "{old}");
+            assert!(loaded.moves_calls(), "{old}");
+            let json = serde_json::to_string(&loaded).expect("serialises");
+            assert!(!json.contains("spare_route"), "not written back: {json}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn announced_backups_are_used_unless_turned_off_and_read_leniently() {
         assert!(Settings::default().uses_announced_backups());
-        let older: Settings = serde_json::from_str(r#"{"camera":"abc","spare_route":false}"#).expect("valid");
+        let older: Settings = serde_json::from_str(r#"{"camera":"abc","move_calls":true}"#).expect("valid");
         assert!(older.uses_announced_backups(), "a file from before the setting means on");
         let off: Settings = serde_json::from_str(r#"{"announced_backups":false}"#).expect("valid");
         assert!(!off.uses_announced_backups());

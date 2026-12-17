@@ -237,8 +237,7 @@ pub(crate) fn refresh_backups(
     let invited = waiting.iter().filter(|(room, _)| room == key).map(|(_, backup)| backup);
     let kept = recent.backups_for(key, crate::recent::now());
     let used = backup::in_use(invited, &kept, announced_on);
-    let urls = used.iter().filter_map(|backup| url::Url::parse(backup.link()).ok()).collect();
-    doors.set_backups(key.to_string(), urls);
+    doors.set_backups(key.to_string(), backup::Handed::of(&used));
     used
 }
 
@@ -556,9 +555,6 @@ pub fn use_remote() -> Remote {
         // Whether tiles show the way each video arrives; the Topology tab
         // changes it from here on.
         local.set_show_routes(saved.shows_routes() || crate::args::Args::get().show_routes);
-        // Whether a join keeps a spare offer of our media; the flag wins
-        // either way for its run, and the Topology tab changes it.
-        local.set_spare_route(crate::args::Args::get().spare_route.unwrap_or(saved.keeps_spare_route()));
         // Whether backups others announce are used; the flag wins either way
         // for its run. Read only on this side (`backup::usable`).
         local.set_announced_backups(crate::args::Args::get().announced_backups.unwrap_or(saved.uses_announced_backups()));

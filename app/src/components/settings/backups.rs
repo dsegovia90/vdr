@@ -274,7 +274,7 @@ pub fn BackupRelays(
             SettingRow {
                 title: "Use backup relays the room announces",
                 first: true,
-                description: "Everyone in the room tells the others the backup relays that work for them, link and token, so that someone who joined with an older link can use them too. Anyone in the room can announce any relay, and with this on you connect to it: that relay sees your address and the room's presence, and can receive your video. Off, you use only backups from a link, pass none on, and leave announced ones out of the invites you copy.",
+                description: "Everyone in the room tells the others the backup relays that work for them, link and token, so that someone who joined with an older link can use them too. Anyone in the room can announce any relay, and with this on you connect to it: that relay sees your address and the room's presence, and carries your video only if the call fails over to it: it never holds a standby copy of your video. Off, you use only backups from a link, pass none on, and leave announced ones out of the invites you copy.",
                 Switch {
                     on: announced(),
                     onclick: move |_| {

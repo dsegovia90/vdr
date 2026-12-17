@@ -39,7 +39,6 @@
 //! vdr --move-call relay                   # move the call as the join starts: relay or a host's id
 //! vdr --bounce 30                         # move it round the relay and the hosts every 30 s (10 at least)
 //! vdr --show-routes                       # border hosts' videos, brighter while they carry the call
-//! vdr --no-spare-route                    # no spare offer beside the one in use (--spare-route: one)
 //! vdr --no-announced-backups              # use only backup relays from a link, none others announce (--announced-backups: both)
 //! vdr --fake-web 100,50                   # the Topology tab's room map draws a made-up room of 100 people, 50 relays
 //! vdr --fake-web 12,1,2                   # ... of 12 people, 1 relay and 2 backup relays
@@ -303,11 +302,6 @@ pub struct Args {
     /// (`--show-routes`). For looking at a scripted
     /// run; the routes are logged whether or not this is on.
     pub show_routes: bool,
-    /// Keep a spare offer of our media on a second session, or not, for
-    /// this run, without saving it (`--spare-route`, `--no-spare-route`).
-    /// `None` leaves it to the setting, which is on by default; a scripted
-    /// run compares the two.
-    pub spare_route: Option<bool>,
     /// Draw a made-up room on the Topology tab's map in place of the real
     /// one (`--fake-web <people>,<relays>[,<backups>]`): for looking at a
     /// big room without gathering a hundred people. Changes nothing else.
@@ -377,7 +371,6 @@ impl Args {
         let mut move_call = None;
         let mut bounce = None;
         let mut show_routes = false;
-        let mut spare_route = None;
         let mut fake_web = None;
         let mut transcribe = None;
         let mut tools = false;
@@ -460,8 +453,6 @@ impl Args {
                     bounce = Some(crate::net::moves::bounce_every(secs.and_then(Result::ok)));
                 }
                 "--show-routes" => show_routes = true,
-                "--spare-route" => spare_route = Some(true),
-                "--no-spare-route" => spare_route = Some(false),
                 "--fake-web" => match args.next().as_deref().map(fake_web_counts) {
                     Some(Ok(counts)) => fake_web = Some(counts),
                     Some(Err(error)) => tracing::error!("--fake-web {error}"),
@@ -509,7 +500,6 @@ impl Args {
             move_call,
             bounce,
             show_routes,
-            spare_route,
             fake_web,
             transcribe,
             tools,
