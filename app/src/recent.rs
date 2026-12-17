@@ -19,8 +19,10 @@
 //! and never displayed or logged.
 //!
 //! **And the room's backup relays** (`net::backup`): other relays it can
-//! meet on, each a link with its own token, from an invite. Kept, and passed
-//! on in the invite, under the same secrecy. Nothing dials them yet.
+//! meet on, each a link with its own token, from an invite or added on the
+//! Topology tab. Kept, dialled by every join beside the main relay, and
+//! passed on in the invite, under the same secrecy. One removed on the tab
+//! is remembered as removed, by identity alone.
 //!
 //! Nothing here panics, for the reasons [`crate::settings`] gives: a missing or
 //! corrupt file is an empty list, and a failed write is a log line.
@@ -32,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dioxus_native::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::net::backup::{Backup, Dropped};
+use crate::net::backup::{self, Backup, Dropped};
 
 /// The file, beside the settings.
 const FILE: &str = "rooms.json";
@@ -412,6 +414,58 @@ impl RecentRooms {
         found
     }
 
+    /// Adds a backup relay by hand, from the Topology tab: `link` as pasted,
+    /// for the room with this key. Refused in words ([`backup::refused`])
+    /// rather than dropped, and never for a room not in the list, which has
+    /// nowhere to keep it. The same relay with a new token replaces the old
+    /// one, and one removed before is taken back: a link pasted here is as
+    /// deliberate as an invite. Returns its tag, and whether it replaced one.
+    pub fn add_backup(&mut self, key: &str, link: &str, now: u64) -> Result<(String, bool), backup::Refused> {
+        let Some(room) = self.rooms.iter_mut().find(|room| room.key() == key) else { return Err(backup::Refused::NoRoom) };
+        if let Some(refusal) = backup::refused(link, key, &room.backups) {
+            return Err(refusal);
+        }
+        let main = room.url().ok_or(backup::Refused::NoRoom)?;
+        let added = Backup::new(link, &main, None, now).ok_or(backup::Refused::StrayParts)?;
+        let tag = added.tag();
+        let replaced = room.backups.iter().any(|kept| kept.tag() == tag);
+        backup::heard(&mut room.backups, &mut room.dropped_backups, added, now);
+        room.expire(now);
+        Ok((tag, replaced))
+    }
+
+    /// Removes the backup tagged `tag` from the room with this key, and
+    /// remembers its relay as removed, so that one announced again is not
+    /// taken back. Whether it was there.
+    pub fn drop_backup(&mut self, key: &str, tag: &str) -> bool {
+        let mut found = false;
+        for room in self.rooms.iter_mut().filter(|room| room.key() == key) {
+            let identities: Vec<String> = room.backups.iter().filter(|backup| backup.tag() == tag).map(Backup::identity).collect();
+            for identity in identities {
+                backup::drop_relay(&mut room.backups, &mut room.dropped_backups, &identity);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Whether the backup tagged `tag` of the room with this key is due to
+    /// count as heard at `now`, its session having come up.
+    pub fn backup_due(&self, key: &str, tag: &str, now: u64) -> bool {
+        self.rooms.iter().any(|room| room.key() == key && backup::due(&room.backups, tag, now))
+    }
+
+    /// Counts it as heard: it still works, so its month starts again. Never
+    /// adds a backup, and never brings back one removed.
+    pub fn backup_reached(&mut self, key: &str, tag: &str, now: u64) -> bool {
+        let mut changed = false;
+        for room in self.rooms.iter_mut().filter(|room| room.key() == key) {
+            changed |= backup::reached(&mut room.backups, tag, now);
+            room.expire(now);
+        }
+        changed
+    }
+
     /// The backup relays the room with this key keeps, leaving out any not
     /// heard for `net::backup::EXPIRES` by `now`.
     pub fn backups_for(&self, key: &str, now: u64) -> Vec<Backup> {
@@ -672,7 +726,7 @@ pub fn relative(then: u64, now: u64) -> String {
 
 /// `YYYY-MM-DD` in UTC, by Howard Hinnant's `civil_from_days`, which saves a
 /// date crate for one string.
-fn date(seconds: u64) -> String {
+pub(crate) fn date(seconds: u64) -> String {
     let days = (seconds / 86_400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days - era * 146_097;
@@ -1115,6 +1169,67 @@ mod tests {
         let again = Backup::new(&format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}"), &main, Some(&hex('e')), 30).unwrap();
         list.heard_backup(&key, again, 30);
         assert!(list.rooms()[0].backups.iter().all(|backup| backup.identity() != gone));
+    }
+
+    #[test]
+    fn a_backup_added_by_hand_is_refused_in_words_or_kept_and_carried_by_the_invite() {
+        let (mut list, key) = with_backups();
+        let refuse = |list: &mut RecentRooms, link: &str| list.add_backup(&key, link, 20).err();
+        assert_eq!(refuse(&mut list, "https://relay.example.com/team?jwt=x"), Some(backup::Refused::MainRelay));
+        assert_eq!(refuse(&mut list, &format!("https://backup.example.com/team?jwt={BACKUP_TOKEN}")), Some(backup::Refused::Already));
+        assert_eq!(refuse(&mut list, "ftp://x.example.com/team"), Some(backup::Refused::NotARelayLink));
+        assert_eq!(list.add_backup("https://nowhere.example.com:443/team", "https://b.example.com/team", 20), Err(backup::Refused::NoRoom));
+        assert_eq!(list.rooms()[0].backups.len(), 2, "nothing refused was kept");
+
+        let (tag, replaced) = list.add_backup(&key, "https://third.example.com/team?jwt=added", 20).unwrap();
+        assert!(!replaced);
+        assert_eq!(tag, backup::tag("https://third.example.com:443/team"));
+        let invite = list.rooms()[0].invite(None);
+        let Invite { backups, .. } = split_invite(&url(&invite), 21);
+        assert!(backups.iter().any(|kept| kept.link() == "https://third.example.com/team?jwt=added"), "the next invite carries it");
+
+        let (again, replaced) = list.add_backup(&key, "https://third.example.com/team?jwt=newer", 30).unwrap();
+        assert!(replaced, "a new token for one kept replaces it");
+        assert_eq!(again, tag);
+        let thirds: Vec<&str> = list.rooms()[0].backups.iter().map(Backup::link).filter(|link| link.contains("third")).collect();
+        assert_eq!(thirds, ["https://third.example.com/team?jwt=newer"]);
+
+        list.add_backup(&key, "https://fourth.example.com/team", 31).unwrap();
+        assert_eq!(refuse(&mut list, "https://fifth.example.com/team"), Some(backup::Refused::Full), "a fifth is refused, not pushing one out");
+        assert_eq!(list.rooms()[0].backups.len(), backup::BACKUPS_KEPT);
+    }
+
+    #[test]
+    fn a_backup_removed_by_hand_is_remembered_by_identity_and_leaves_the_invite_until_added_again() {
+        let (mut list, key) = with_backups();
+        let gone = backup::tag("https://backup.example.com:443/team");
+        assert!(list.drop_backup(&key, &gone));
+        assert!(!list.drop_backup(&key, &gone), "gone already");
+        let room = &list.rooms()[0];
+        assert_eq!(room.dropped_backups, ["https://backup.example.com:443/team"], "by identity, no token");
+        let invite = room.invite(None);
+        assert!(!invite.contains("backup.example.com") && !invite.contains(BACKUP_TOKEN), "the next invite leaves it out");
+        let main = url(list.rooms()[0].link());
+        let announced = Backup::new("https://backup.example.com/team?jwt=x", &main, Some(&hex('d')), 40).unwrap();
+        list.heard_backup(&key, announced, 40);
+        assert!(list.rooms()[0].backups.iter().all(|kept| kept.tag() != gone), "announced again, it stays removed");
+        list.add_backup(&key, "https://backup.example.com/team?jwt=back", 41).unwrap();
+        assert!(list.rooms()[0].dropped_backups.is_empty(), "pasted again, it is taken back");
+        assert!(list.rooms()[0].backups.iter().any(|kept| kept.tag() == gone));
+    }
+
+    #[test]
+    fn a_backup_whose_session_came_up_is_heard_again_but_never_added() {
+        let (mut list, key) = with_backups();
+        let tag = backup::tag("https://backup.example.com:443/team");
+        let later = 10 + backup::REFRESHED_AFTER;
+        assert!(!list.backup_due(&key, &tag, 11));
+        assert!(list.backup_due(&key, &tag, later));
+        assert!(list.backup_reached(&key, &tag, later));
+        assert!(list.backups_for(&key, later).iter().any(|kept| kept.tag() == tag && kept.heard_at() == later));
+        list.drop_backup(&key, &tag);
+        assert!(!list.backup_reached(&key, &tag, later * 2), "a removed one is not brought back");
+        assert!(list.backups_for(&key, later * 2).iter().all(|kept| kept.tag() != tag));
     }
 
     #[test]
