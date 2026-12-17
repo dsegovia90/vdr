@@ -5760,7 +5760,7 @@ mod socket_tests {
         }
         until("m never held the backup added", || m.local.held().contains(&tag)).await;
         until("m never said the backup is up", || m.local.backup_reach().get(&tag) == Some(&backup::Reach::Up)).await;
-        assert_eq!(*m.member.reached.lock().unwrap(), [tag.clone()], "told once that it came up");
+        assert_eq!(*m.member.reached.lock().unwrap(), std::slice::from_ref(&tag), "told once that it came up");
         assert!(heard_within(&b.origin, &camera_path("m"), WITHIN).await, "the backup never held m's spare");
         until("v never held the backup added", || v.local.held().contains(&tag)).await;
 
