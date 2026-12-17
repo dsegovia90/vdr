@@ -405,11 +405,23 @@ focus.
   by id only, never a door, backups by tag only, never a link, plus
   `"relay"` while the session to where the room meets is up; at most
   `web::HELD_MAX`). A peer that says neither is drawn with an assumed line to
-  the meeting place. **A backup is not drawn yet**: someone on one is drawn
-  exactly as someone who says nothing, which is also how a build without
-  backups reads them (its `lenient_via` makes the tag nothing said and its
-  `lenient_held` drops it; both pinned in `web.rs`), and a backup's health
-  verdict lands on no node. They are what the Topology tab's map of the room is built
+  the meeting place. **A backup is drawn by its tag**, as a node of its own
+  (`web::Kind::Backup`), for every tag anyone names in either field, us
+  included, at most `web::BACKUPS_DRAWN` (ours first, then the most named,
+  then by tag, so one sender naming many cannot crowd out the rest); a tag
+  past that is read as a build without backups reads every tag (its
+  `lenient_via` makes it nothing said and its `lenient_held` drops it; both
+  pinned in `web.rs`). A saved backup nobody holds or names is not drawn.
+  **Which relay a receiver's "relay" hop was is inferred, not read**
+  (`Person::venue_of`): a hop chain cannot tell the main relay from a
+  backup and the library cannot name a session's far hop, so someone
+  without `"relay"` in `held` is taken to read through the backup they send
+  to, or else the first they hold by tag; anyone holding the main relay,
+  through it. A meeting-place hop is named by the authors sure of it (at
+  most one relay-like session) before the unsure. Its known limit: when the
+  room splits, someone holding both who reads a sender on the backup alone
+  is drawn reading them through the main relay (tested). Nothing new on the
+  wire: `routes.json` is unchanged. They are what the Topology tab's map of the room is built
   from (`net/web.rs`), so they go out at once when they change, in the
   announcer's existing poll, not at the clock refresh. Read leniently and
   cleaned with the sender's id, like `seen`. **"relay" means wherever the room
@@ -545,14 +557,25 @@ focus.
   mounted only then. Blitz-shell then redraws once per display refresh
   (`AutoVsync`), repainting the whole window each time. Over
   `web_layout::MOVING_MAX` carrying lines only the focus's paths move.
-- **The map shows how healthy the meeting place and each host look from
-  here** (`net/health.rs`'s verdicts): a badge at the node's top right on a
+- **A backup relay on the map is a relay's square framed twice**, on the
+  arc at six o'clock right after the main relay (id order: a tag sorts just
+  after `relay`), named `backup <8 hex>` (`backup::spoken`) and never by a
+  link. **Never a colour**: the host colour means "can host" and the four
+  health colours are the badges'; and never dashed, which is a relay nobody
+  reaches. While the room is on a backup the main relay is that lonely
+  square, and its readout says which backup took over. `--fake-web
+  <people>,<relays>,<backups>` draws them, falling over to the first backup
+  every fourth phase; a test pins the map of every made-up room without
+  backups to a digest, so drawing them changed nothing there.
+- **The map shows how healthy the meeting place, each backup relay and each
+  host look from here** (`net/health.rs`'s verdicts): a badge at the node's top right on a
   disc of the square's background, its colour the tiles' signal bars'
   (`colour::GOOD`, `HELD`, `POOR`, `UNKNOWN`, the bars' classes converted
   to sRGB, since the widget cannot take `oklch()`) and its shape a second
   cue (disc, half disc, triangle, hollow ring). Selecting the node says the
   verdict, why and the figures behind it. Nobody else gets a badge: never
-  us, never someone who does not host. **It costs nothing while the map is
+  us, never someone who does not host, never a relay that is neither the
+  meeting place nor a backup. **It costs nothing while the map is
   closed**: the call writes `PeerStats::set_health` on its stats tick only
   while `map_open` is set, and empties it once as the map closes. The
   figures are rounded in `health::shown` (round trip to 10 ms, loss to a
@@ -740,8 +763,8 @@ focus.
 | `net/sessions.rs` | every join: the main relay, its backup relays and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids), and the backups as the interface's set changes (`Backups`, `reconcile_backups`), each backup's state for the Topology tab (`PeerStats::backup_reach`), the backups we announce (`said_backups`): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
 | `net/arrival.rs` | through whom each person's video arrives, read off its route's hop chain, and where ours goes, for the log and the host borders on tiles (`read` and `through` are pure) |
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
-| `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry, with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
-| `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports and every health verdict included) |
+| `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry (backup relays by tag, at most four, and which relay each receiver's "relay" means, inferred), with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
+| `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays, backups among them, at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports, every health verdict and, if asked, backup relays and a fall-over to the first included) |
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure); `Doors`, what the interface hands the call for a join (our door, the room's hosts, its backups as a watch) |
 | `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link (and how a log line says it), the order of ways in (`Way`), which link wins (newest from a link, the later JWT `exp` when announced: `expires`), expiry, removed ones staying removed, caps (links before announced ones), the `backups` field of presence (`Announced`, read so it cannot fail, cleaned with the sender's id, `takes`), what the Topology tab refuses and why (`refused`), how a backup is shown (`shown`), the switch on announced ones (`usable`) and the set a join uses (`in_use`) (pure) |
@@ -750,7 +773,7 @@ focus.
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |
 | `components/` | `call_screen.rs` (the page and its key handler, the room keys and the open tile menu's included, compact view's switch), `layout.rs` (rows, share mode and compact view), `measure.rs` (the tile area's size, for compact view), `tile.rs`, `tile_menu.rs` (a person's menu, its items' key hints), `participant.rs`, `bar.rs`, `microphone.rs`, `share.rs`, `subroom.rs` (the subroom panel, with each row's key hint), `device_menu.rs`, `connect.rs`, `recent.rs` (the recent rooms list), `keys.rs`, `icons.rs`, `button.rs`, `stats.rs`, `signal.rs` (signal bars) |
-| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `backups.rs` is the Topology tab's backup relays section (list, add field, Remove, Copy invite); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it, a health badge on the meeting place and each host, and the readout of the selected node |
+| `components/settings/` | the settings window: a `Tab` variant plus a component per tab (`profile.rs`, `keyboard.rs`, `updates.rs`, `network.rs`, `topology.rs`, `experimental.rs` (transcription, and the tool socket's switch, disabled while transcription is off), `about.rs`); `backups.rs` is the Topology tab's backup relays section (list, add field, Remove, Copy invite); `room_map.rs` is the Topology tab's map, a blitz `Widget` painting lines and shapes with names and click targets over it, a health badge on the meeting place, each backup relay and each host, and the readout of the selected node |
 
 Frames never touch the DOM:
 `cameras::pump` → `FrameSlot` → `VideoPaintSource` → vello.

@@ -129,7 +129,7 @@ impl Place {
     /// further than a circle's edge.
     pub fn reach(&self, kind: Kind) -> f64 {
         match kind {
-            Kind::Relay => self.size * SQRT_2 / 2.0,
+            Kind::Relay | Kind::Backup => self.size * SQRT_2 / 2.0,
             Kind::Participant => self.size / 2.0,
         }
     }
@@ -211,8 +211,10 @@ pub fn layout(web: &Web, selected: Option<&str>) -> Vec<Place> {
     if web.nodes.is_empty() {
         return places;
     }
-    // Already sorted by id.
-    let relays: Vec<usize> = (0..web.nodes.len()).filter(|&at| web.nodes[at].kind == Kind::Relay).collect();
+    // Already sorted by id. Backups are relays here: on the arc at six
+    // o'clock, in id order, which puts a tag (`relay:…`) right after the
+    // main relay (`relay`).
+    let relays: Vec<usize> = (0..web.nodes.len()).filter(|&at| web.nodes[at].kind != Kind::Participant).collect();
     let mut people: Vec<usize> = (0..web.nodes.len()).filter(|&at| web.nodes[at].kind == Kind::Participant).collect();
     // Us first, then by id: the sort is stable and the nodes are in id order.
     people.sort_by_key(|&at| !web.nodes[at].me);
@@ -220,7 +222,7 @@ pub fn layout(web: &Web, selected: Option<&str>) -> Vec<Place> {
     let (sequence, angles, radius, sizes, inner, inner_radius) = rings(&people, &relays);
 
     let size_of = |at: usize| match web.nodes[at].kind {
-        Kind::Relay => sizes.relay,
+        Kind::Relay | Kind::Backup => sizes.relay,
         Kind::Participant => sizes.person,
     };
     let around = |angle: f64, ring: f64| (CENTRE + ring * angle.cos(), CENTRE + ring * angle.sin());
@@ -835,20 +837,50 @@ pub fn moving(web: &Web, shown: &Shown, selected: Option<usize>, on: bool) -> Ve
 /// first three hosts held, sluggish and unknown, in turns that move with the
 /// media; any further host good. Like the media it changes only every few
 /// seconds, so a phase is one picture.
-pub fn fake(participants: usize, relays: usize, tick: u64) -> Web {
-    let (people, servers, venue, reported) = fake_room(participants, relays, tick);
+///
+/// With `backups` backup relays as well (at most [`web::BACKUPS_DRAWN`] are
+/// drawn), everyone holds every backup, but for one person per backup, who
+/// leaves it to the others' word. With a relay, every fourth phase the room
+/// is on the first backup instead: nobody holds the main relay, everyone's
+/// media goes through the backup, the older builds are gone (they cannot
+/// follow the room there), and the main relay's verdict is unknown.
+/// Without a relay there are no backups. Without backups it is the room it
+/// always was, which a test pins.
+pub fn fake_with(participants: usize, relays: usize, backups: usize, tick: u64) -> Web {
+    let (people, servers, venue, reported) = fake_room(participants, relays, backups, tick);
     let web = web::build_reported(&people, &servers, venue.as_deref(), &reported);
     match venue {
         Some(venue) => {
             let hosts: Vec<&str> = people.iter().filter(|person| person.can_host && !person.me).map(|person| person.id.as_str()).collect();
-            web::with_health(web, &venue, &fake_health(&hosts, tick))
+            let failover = fake_failover(relays, backups, tick);
+            web::with_health(web, &venue, &fake_health(&hosts, &fake_tags(relays, backups), failover, tick))
         }
         None => web,
     }
 }
 
-/// The made-up verdicts of [`fake`]: on the meeting place, then on `hosts`.
-fn fake_health(hosts: &[&str], tick: u64) -> Vec<health::Shown> {
+/// The fake room's backup relays' tags: made-up hex, never a link. None
+/// without a relay: a backup is the main relay's.
+fn fake_tags(relays: usize, backups: usize) -> Vec<String> {
+    let backups = if relays > 0 { backups } else { 0 };
+    (0..backups).map(|k| format!("relay:b0c{:05x}", k + 1)).collect()
+}
+
+/// Whether the fake room is on its first backup at `tick`: every fourth
+/// phase, when it has a relay and a backup.
+fn fake_failover(relays: usize, backups: usize, tick: u64) -> bool {
+    relays > 0 && backups > 0 && (tick / 4) % 4 == 3
+}
+
+/// The made-up room without backups, as most tests lay it out.
+#[cfg(test)]
+pub fn fake(participants: usize, relays: usize, tick: u64) -> Web {
+    fake_with(participants, relays, 0, tick)
+}
+
+/// The made-up verdicts of [`fake_with`]: on the meeting place, then on `hosts`,
+/// then on the backups `tags`.
+fn fake_health(hosts: &[&str], tags: &[String], failover: bool, tick: u64) -> Vec<health::Shown> {
     use health::{Health, Node, Session, Shown, Why};
     let phase = (tick / 4) as usize;
     let session = |rtt_ms: u32, loss_pct: Option<u32>, carrier: bool| Session {
@@ -857,14 +889,19 @@ fn fake_health(hosts: &[&str], tick: u64) -> Vec<health::Shown> {
         idle: !carrier,
         carrier,
     };
-    let mut out = vec![Shown {
-        node: Node::Relay,
-        shown: Health::Good,
-        raw: Health::Good,
-        why: Why::OwnRtt,
-        session: Some(session(40, Some(0), true)),
-        views: 0,
-        bad: 0,
+    let mut out = vec![if failover {
+        // Down: no session of ours, and nobody receives through it.
+        Shown { node: Node::Relay, shown: Health::Unknown, raw: Health::Unknown, why: Why::None, session: None, views: 0, bad: 0 }
+    } else {
+        Shown {
+            node: Node::Relay,
+            shown: Health::Good,
+            raw: Health::Good,
+            why: Why::OwnRtt,
+            session: Some(session(40, Some(0), true)),
+            views: 0,
+            bad: 0,
+        }
     }];
     for (k, host) in hosts.iter().enumerate() {
         let node = Node::Host(host.to_string());
@@ -909,6 +946,16 @@ fn fake_health(hosts: &[&str], tick: u64) -> Vec<health::Shown> {
             },
         });
     }
+    // The first backup good, carrying while the room is on it; the rest
+    // held, slow to answer and idle.
+    for (k, tag) in tags.iter().enumerate() {
+        let node = Node::Backup(tag.clone());
+        out.push(if k == 0 {
+            Shown { node, shown: Health::Good, raw: Health::Good, why: Why::OwnRtt, session: Some(session(50, Some(0), failover)), views: 0, bad: 0 }
+        } else {
+            Shown { node, shown: Health::Held, raw: Health::Held, why: Why::OwnRtt, session: Some(session(240, None, false)), views: 0, bad: 0 }
+        });
+    }
     out
 }
 
@@ -916,11 +963,13 @@ fn fake_health(hosts: &[&str], tick: u64) -> Vec<health::Shown> {
 const FAKE_UNNAMED: u64 = 9_999;
 /// The meeting place's hop, which every reporter on it claims.
 const FAKE_VENUE: u64 = 7;
+/// The first backup's hop, claimed the same way while the room is on it.
+const FAKE_BACKUP: u64 = 8;
 
 /// The fake room's parts, before they are built into a web.
 type FakeRoom = (Vec<Person>, Vec<Relay>, Option<String>, BTreeMap<String, web::Reported>);
 
-fn fake_room(participants: usize, relays: usize, tick: u64) -> FakeRoom {
+fn fake_room(participants: usize, relays: usize, backups: usize, tick: u64) -> FakeRoom {
     // Ids that look like endpoint ids but do not sort in the order made, so
     // us being first is the layout's doing, not the ids'.
     let id = |n: usize| {
@@ -933,6 +982,9 @@ fn fake_room(participants: usize, relays: usize, tick: u64) -> FakeRoom {
     let phase = (tick / 4) as usize;
     // Someone on an older build says nothing and reports nothing.
     let older = |n: usize| n % 11 == 7;
+    let tags = fake_tags(relays, backups);
+    let failover = fake_failover(relays, backups, tick);
+    let venue_hop = if failover { FAKE_BACKUP } else { FAKE_VENUE };
 
     let people: Vec<Person> = (0..participants)
         .map(|n| {
@@ -960,6 +1012,20 @@ fn fake_room(participants: usize, relays: usize, tick: u64) -> FakeRoom {
             }
             if relays > 1 {
                 held.push(relay_ids[1 + n % (relays - 1)].clone());
+            }
+            // Backup k is held by all but person k + 1; while the room is
+            // on the first, everyone holds that one.
+            for (k, tag) in tags.iter().enumerate() {
+                if n != k + 1 || (failover && k == 0) {
+                    held.push(tag.clone());
+                }
+            }
+            let via = match via {
+                Some(Sending::Relay) if failover => Some(Sending::Backup(tags[0].clone())),
+                via => via,
+            };
+            if failover {
+                held.retain(|held| held != web::HELD_RELAY);
             }
             let (via, held) = if older(n) { (None, Vec::new()) } else { (via, held) };
             Person {
@@ -994,27 +1060,31 @@ fn fake_room(participants: usize, relays: usize, tick: u64) -> FakeRoom {
         let mut paths = BTreeMap::new();
         for (s, sender) in people.iter().enumerate().filter(|&(s, _)| s != r) {
             let on_relay = |hops: Vec<Hop>| if relays > 0 { hops } else { Vec::new() };
-            let path = match &sender.via {
+            // On a backup is on a relay, as the chains read it.
+            let via = match &sender.via {
+                Some(Sending::Backup(_)) => Some(Sending::Relay),
+                via => via.clone(),
+            };
+            let path = match &via {
                 _ if s % 13 == 5 && r == (s + 1) % participants => None,
                 _ if is_host(s) && receiver.held.contains(&sender.id) && straight_from_hosts(r) => Some(Vec::new()),
                 Some(Sending::Host(host)) if receiver.via.as_ref() == Some(&Sending::Host(host.clone())) => {
                     Some(vec![Hop::Person(host.clone())])
                 }
                 Some(Sending::Host(host)) if host.starts_with("relay-") => Some(vec![Hop::Unnamed(gate(s)), Hop::Venue]),
-                Some(Sending::Host(host)) => Some(on_relay(vec![Hop::Person(host.clone()), Hop::Unnamed(FAKE_VENUE)])),
+                Some(Sending::Host(host)) => Some(on_relay(vec![Hop::Person(host.clone()), Hop::Unnamed(venue_hop)])),
                 // Says the relay; arrives through the first host.
                 Some(Sending::Relay) if s == 2 && !hosts.is_empty() => {
-                    Some(on_relay(vec![Hop::Person(id(hosts[0])), Hop::Unnamed(FAKE_VENUE)]))
+                    Some(on_relay(vec![Hop::Person(id(hosts[0])), Hop::Unnamed(venue_hop)]))
                 }
                 Some(Sending::Relay) if s == 4 => Some(on_relay(vec![Hop::Unnamed(gate(s)), Hop::Unnamed(FAKE_UNNAMED), Hop::Venue])),
                 // A host has no gates; anyone else's first hop is theirs.
-                Some(Sending::Relay) if is_host(s) => Some(on_relay(vec![Hop::Unnamed(FAKE_VENUE)])),
-                Some(Sending::Relay) => Some(on_relay(vec![Hop::Unnamed(gate(s)), Hop::Unnamed(FAKE_VENUE)])),
+                Some(Sending::Relay) if is_host(s) => Some(on_relay(vec![Hop::Unnamed(venue_hop)])),
+                Some(Sending::Relay) => Some(on_relay(vec![Hop::Unnamed(gate(s)), Hop::Unnamed(venue_hop)])),
                 Some(Sending::Guests) => Some(Vec::new()),
+                Some(Sending::Backup(_)) => None,
                 // Some older builds' media is reported, so their guessed
                 // line is confirmed; the rest stay guessed.
-                // The made-up room has no backup relays.
-                Some(Sending::Backup(_)) => None,
                 None if s % 22 == 7 => None,
                 None => Some(on_relay(vec![Hop::Venue])),
             };
@@ -1023,13 +1093,22 @@ fn fake_room(participants: usize, relays: usize, tick: u64) -> FakeRoom {
         let routes = web::Routes {
             origin: 1_000 + r as u64,
             gates: if is_host(r) { Vec::new() } else { vec![gate(r)] },
-            venue: if relays > 0 { vec![FAKE_VENUE] } else { Vec::new() },
+            venue: if relays > 0 { vec![venue_hop] } else { Vec::new() },
             paths,
         };
         let document = web::say_routes(&routes, &roster);
         if let Some(report) = web::read_routes(&document, &receiver.id) {
             reported.insert(receiver.id.clone(), report);
         }
+    }
+    // An older build cannot follow the room to a backup: it has left.
+    let mut people = people;
+    if failover {
+        let mut n = 0;
+        people.retain(|_| {
+            n += 1;
+            !older(n - 1)
+        });
     }
     (people, servers, venue, reported)
 }
@@ -1042,6 +1121,8 @@ mod tests {
     /// Every pairing the layout is held to.
     const PEOPLE: [usize; 5] = [1, 2, 5, 20, 100];
     const RELAYS: [usize; 4] = [0, 1, 5, 50];
+    /// And with none, one, and as many backup relays as are drawn.
+    const BACKUPS: [usize; 3] = [0, 1, web::BACKUPS_DRAWN];
 
     fn me_of(web: &Web) -> usize {
         web.nodes.iter().position(|node| node.me).unwrap()
@@ -1130,12 +1211,12 @@ mod tests {
     #[test]
     fn nothing_overlaps_and_everything_fits_names_included() {
         for participants in PEOPLE {
-            for relays in RELAYS {
-                let web = fake(participants, relays, 0);
+            for (relays, backups) in RELAYS.into_iter().flat_map(|relays| BACKUPS.map(|backups| (relays, backups))) {
+                let web = fake_with(participants, relays, backups, 0);
                 // Everyone named, as if each were selected in turn.
                 let places: Vec<Place> =
                     web.nodes.iter().enumerate().map(|(at, node)| layout(&web, Some(&node.id))[at]).collect();
-                let what = format!("{participants} people, {relays} relays");
+                let what = format!("{participants} people, {relays} relays, {backups} backups");
                 for (a, (node, place)) in web.nodes.iter().zip(&places).enumerate() {
                     let reach = place.reach(node.kind);
                     assert!(place.x - reach >= 0.0 && place.x + reach <= 1.0, "{what}: {place:?}");
@@ -1262,19 +1343,20 @@ mod tests {
     #[test]
     fn sizes_stay_within_their_limits() {
         for participants in PEOPLE {
-            for relays in RELAYS {
-                let web = fake(participants, relays, 0);
+            for (relays, backups) in RELAYS.into_iter().flat_map(|relays| BACKUPS.map(|backups| (relays, backups))) {
+                let web = fake_with(participants, relays, backups, 0);
                 for (node, place) in web.nodes.iter().zip(layout(&web, None)) {
                     match node.kind {
                         // Eight pixels on a 400 px square, or nearly five
-                        // for the hundred and fifty of the largest fake room.
+                        // for the hundred and fifty of the largest fake room
+                        // (a hair under with four backups as well).
                         Kind::Participant => {
-                            let least = if web.nodes.len() > 140 { 0.012 } else { RING_FLOOR };
+                            let least = if web.nodes.len() > 140 { 0.0115 } else { RING_FLOOR };
                             assert!((least..=PERSON_LARGE).contains(&place.size), "{place:?}");
                         }
                         // A square's diagonal is a circle's diameter.
-                        Kind::Relay => {
-                            let least = if web.nodes.len() > 140 { 0.012 } else { RING_FLOOR } / SQRT_2;
+                        Kind::Relay | Kind::Backup => {
+                            let least = if web.nodes.len() > 140 { 0.0115 } else { RING_FLOOR } / SQRT_2;
                             assert!((least..=RELAY_LARGE).contains(&place.size), "{place:?}");
                         }
                     }
@@ -1309,10 +1391,14 @@ mod tests {
     fn no_line_crosses_a_node_it_does_not_end_at() {
         let mut bowed = 0;
         let mut total = 0;
+        // Rooms with backups apart: their held lines to the arc at six
+        // bow round the relays beside the one they end at, so more of
+        // them bow.
+        let (mut bowed_backed, mut total_backed) = (0, 0);
         for participants in PEOPLE {
-            for relays in RELAYS {
-                let web = fake(participants, relays, 0);
-                let what = format!("{participants} people, {relays} relays");
+            for (relays, backups) in RELAYS.into_iter().flat_map(|relays| BACKUPS.map(|backups| (relays, backups))) {
+                let web = fake_with(participants, relays, backups, 0);
+                let what = format!("{participants} people, {relays} relays, {backups} backups");
                 // Every edge, not only those drawn unselected: whoever is
                 // selected, theirs are a subset.
                 let index_of = |id: &str| web.nodes.iter().position(|node| node.id == id).unwrap();
@@ -1324,9 +1410,10 @@ mod tests {
                     let lines = every;
                     let bent = bows(&kinds(&web), &places, &lines);
                     for (&(a, b), &k) in lines.iter().zip(&bent) {
-                        total += 1;
+                        let (bowed, total) = if backups == 0 { (&mut bowed, &mut total) } else { (&mut bowed_backed, &mut total_backed) };
+                        *total += 1;
                         if k != 0.0 {
-                            bowed += 1;
+                            *bowed += 1;
                         }
                         for (at, (node, place)) in web.nodes.iter().zip(&places).enumerate() {
                             if at == a || at == b {
@@ -1347,6 +1434,8 @@ mod tests {
         }
         // The rule is exercised, and most lines stay straight.
         assert!(bowed > 0 && bowed * 2 < total, "{bowed} of {total} bowed");
+        // With backups, still at most two in three.
+        assert!(bowed_backed * 3 < total_backed * 2, "{bowed_backed} of {total_backed} bowed with backups");
     }
 
     #[test]
@@ -1368,16 +1457,18 @@ mod tests {
 
     #[test]
     fn bowing_the_largest_room_is_cheap() {
-        let web = fake(100, 50, 0);
-        let places = layout(&web, None);
-        let index_of = |id: &str| web.nodes.iter().position(|node| node.id == id).unwrap();
-        // Every edge, not only the drawn ones: well past the 450 at most drawn.
-        let lines: Vec<(usize, usize)> = web.edges.iter().map(|edge| (index_of(&edge.from), index_of(&edge.to))).collect();
-        let started = std::time::Instant::now();
-        let _ = bows(&kinds(&web), &places, &lines);
-        // Generous for a debug build on a busy machine; a release build is
-        // a few milliseconds.
-        assert!(started.elapsed() < std::time::Duration::from_millis(500), "{} lines: {:?}", lines.len(), started.elapsed());
+        for backups in [0, web::BACKUPS_DRAWN] {
+            let web = fake_with(100, 50, backups, 0);
+            let places = layout(&web, None);
+            let index_of = |id: &str| web.nodes.iter().position(|node| node.id == id).unwrap();
+            // Every edge, not only the drawn ones: well past the 450 at most drawn.
+            let lines: Vec<(usize, usize)> = web.edges.iter().map(|edge| (index_of(&edge.from), index_of(&edge.to))).collect();
+            let started = std::time::Instant::now();
+            let _ = bows(&kinds(&web), &places, &lines);
+            // Generous for a debug build on a busy machine; a release build is
+            // a few milliseconds.
+            assert!(started.elapsed() < std::time::Duration::from_millis(500), "{} lines: {:?}", lines.len(), started.elapsed());
+        }
     }
 
     #[test]
@@ -1692,28 +1783,95 @@ mod tests {
     fn a_frame_of_the_largest_room_is_bounded() {
         // Every carrying line of the 150-person fake room as if all moved,
         // on a 400 px square: what a frame costs at the worst the cap allows
-        // and then some.
-        let web = fake(150, 3, 0);
-        let places = layout(&web, None);
-        let index_of = |id: &str| web.index_of(id).unwrap();
-        let started = std::time::Instant::now();
-        let mut total = 0;
-        let mut lines = 0;
-        for edge in web.edges.iter().filter(|edge| edge.state == State::Flowing) {
-            let (a, b) = (&places[index_of(&edge.from)], &places[index_of(&edge.to)]);
-            let (from, to) = ((a.x * 400.0, a.y * 400.0), (b.x * 400.0, b.y * 400.0));
-            let middle = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
-            for (way, offset) in lanes(edge.forth, edge.back) {
-                let (start, end) = if way == Way::Forth { (from, to) } else { (to, from) };
-                total += dashes(Bend { from: start, control: middle, to: end }, (6.0, 6.0), offset, 0.0, 1.0).len();
+        // and then some, with as many backups as are drawn as well.
+        for backups in [0, web::BACKUPS_DRAWN] {
+            let web = fake_with(150, 3, backups, 0);
+            let places = layout(&web, None);
+            let index_of = |id: &str| web.index_of(id).unwrap();
+            let started = std::time::Instant::now();
+            let mut total = 0;
+            let mut lines = 0;
+            for edge in web.edges.iter().filter(|edge| edge.state == State::Flowing) {
+                let (a, b) = (&places[index_of(&edge.from)], &places[index_of(&edge.to)]);
+                let (from, to) = ((a.x * 400.0, a.y * 400.0), (b.x * 400.0, b.y * 400.0));
+                let middle = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+                for (way, offset) in lanes(edge.forth, edge.back) {
+                    let (start, end) = if way == Way::Forth { (from, to) } else { (to, from) };
+                    total += dashes(Bend { from: start, control: middle, to: end }, (6.0, 6.0), offset, 0.0, 1.0).len();
+                }
+                lines += 1;
             }
-            lines += 1;
+            let took = started.elapsed();
+            assert!(lines > MOVING_MAX);
+            // Per line, at most a two-way line's worth across the square.
+            assert!(total < lines * 2 * (400.0 / DASH_PERIOD) as usize, "{total} dashes on {lines} lines");
+            eprintln!("{total} dashes on {lines} lines in {took:?}");
         }
-        let took = started.elapsed();
-        assert!(lines > MOVING_MAX);
-        // Per line, at most a two-way line's worth across the square.
-        assert!(total < lines * 2 * (400.0 / DASH_PERIOD) as usize, "{total} dashes on {lines} lines");
-        eprintln!("{total} dashes on {lines} lines in {took:?}");
+    }
+
+    /// Which nodes sit where round the ring, clockwise from twelve.
+    fn round_of(web: &Web) -> Vec<usize> {
+        let places = layout(web, None);
+        let mut round: Vec<(f64, usize)> = (0..web.nodes.len()).map(|at| (turn(&places[at]), at)).collect();
+        round.sort_by(|a, b| a.0.total_cmp(&b.0));
+        round.into_iter().map(|(_, at)| at).collect()
+    }
+
+    #[test]
+    fn backups_sit_on_the_arc_right_after_the_main_relay() {
+        for backups in BACKUPS {
+            let web = fake_with(12, 1, backups, 0);
+            let places = layout(&web, None);
+            let round = round_of(&web);
+            let squares: Vec<usize> = round.iter().copied().filter(|&at| web.nodes[at].kind != Kind::Participant).collect();
+            let ids: Vec<&str> = squares.iter().map(|&at| web.nodes[at].id.as_str()).collect();
+            // The unnamed relay, the main relay, then the backups by tag.
+            assert_eq!(ids.len(), 2 + backups, "{ids:?}");
+            assert!(web::is_unnamed(ids[0]) && ids[1] == "relay-00", "{ids:?}");
+            assert!(squares[2..].iter().all(|&at| web.nodes[at].kind == Kind::Backup));
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+            // One arc, nobody between, centred at six.
+            let first = round.iter().position(|&at| at == squares[0]).unwrap();
+            assert_eq!(&round[first..first + squares.len()], &squares[..]);
+            let middle = (turn(&places[squares[0]]) + turn(&places[*squares.last().unwrap()])) / 2.0;
+            assert!((middle - PI).abs() < 1e-9, "{backups}: {middle}");
+            // A backup is the size of a relay.
+            assert!(squares.iter().all(|&at| (places[at].size - places[squares[1]].size).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn the_fake_room_falls_over_to_its_first_backup_every_fourth_phase() {
+        use crate::net::health::Health;
+        let (first, second) = ("relay:b0c00001", "relay:b0c00002");
+        let touching = |web: &Web, id: &str| web.edges.iter().filter(|edge| edge.from == id || edge.to == id).cloned().collect::<Vec<Edge>>();
+        let health = |web: &Web, id: &str| web.nodes[web.index_of(id).unwrap()].health.as_ref().map(|shown| shown.shown);
+        // Steady: the main relay carries, the backups are held, and person 1
+        // leaves the first backup to the others' word.
+        let steady = fake_with(12, 1, 2, 0);
+        assert!(touching(&steady, "relay-00").iter().any(|edge| edge.state == State::Flowing));
+        for tag in [first, second] {
+            let lines = touching(&steady, tag);
+            assert!(!lines.is_empty() && lines.iter().all(|edge| edge.state == State::Held), "{tag}: {lines:?}");
+        }
+        let one = steady.nodes.iter().find(|node| node.name.as_deref() == Some("Person 1")).unwrap().id.clone();
+        let linked = |tag: &str| touching(&steady, tag).iter().any(|edge| edge.from == one || edge.to == one);
+        assert!(!linked(first) && linked(second), "person 1 holds the second backup only");
+        assert_eq!((health(&steady, "relay-00"), health(&steady, first), health(&steady, second)), (Some(Health::Good), Some(Health::Good), Some(Health::Held)));
+        // On the backup: nobody reaches the main relay, the first backup
+        // carries, the second stays held, and the older builds have left.
+        let fallen = fake_with(12, 1, 2, 12);
+        assert_eq!(fallen, fake_with(12, 1, 2, 15), "a phase is one picture");
+        assert!(touching(&fallen, "relay-00").is_empty(), "{:?}", touching(&fallen, "relay-00"));
+        assert!(touching(&fallen, first).iter().any(|edge| edge.forth + edge.back > 0));
+        let at = fallen.index_of(first).unwrap();
+        assert!(fallen.flows.iter().filter(|flow| flow.path.len() > 2).any(|flow| flow.between().contains(&at)));
+        assert!(touching(&fallen, second).iter().all(|edge| edge.state == State::Held));
+        assert_eq!(health(&fallen, "relay-00"), Some(Health::Unknown));
+        assert_eq!(fallen.nodes.iter().filter(|node| node.kind == Kind::Participant).count(), 11, "person 7 is on an older build");
+        // The other phases are steady, and without a relay there are none.
+        assert!(!touching(&fake_with(12, 1, 2, 8), "relay-00").is_empty());
+        assert_eq!(fake_with(5, 0, 3, 12), fake(5, 0, 12));
     }
 
     #[test]
