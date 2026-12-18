@@ -5,6 +5,12 @@ authors = ["Daniel Segovia <segoarce90@gmail.com>"]
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+# The app is the workspace root, so its lock file and target folder serve the
+# crates beside it. `vdr-p2p` (peer-to-peer sessions) is a member, not yet a
+# dependency: test it with `cargo test -p vdr-p2p`, or `--workspace`.
+[workspace]
+members = [".", "../crates/vdr-p2p"]
+
 [features]
 # Screen sharing on Wayland: moq-video's portal + PipeWire capture. It is the
 # only way to capture a Wayland screen; without it a Wayland session falls
