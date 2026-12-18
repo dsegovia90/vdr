@@ -784,12 +784,23 @@ async fn next_frame(consumer: &mut decode::Consumer) -> Result<Option<moq_audio:
     }
 }
 
-/// The decoder settings, which differ from the defaults in exactly one place.
+/// The decoder settings, which differ from the defaults in two places.
 ///
 /// Built field by field because [`decode::Options`] is `#[non_exhaustive]`, so
 /// there is no struct literal to write. `delay.max` is what moq-audio once
 /// called `latency_max` and then `max_age`, with the same trap: unset, it
 /// skips a stalled group the moment a newer one exists.
+///
+/// **No measured playout delay (`estimate = false`, no `delay.min`).** This
+/// is load-bearing for catch-up, whose thresholds were measured with nothing
+/// between the decoder and the sink holding audio back; a jitter buffer of
+/// the decoder's own on top of the sink's has not been measured against it.
+/// Today the estimate would hold nothing anyway (read in moq-audio 0.22.4's
+/// `decode/consumer.rs`): only a `backpressure` gate, which we never take,
+/// holds a packet back (`admit`), and a subscription starting at the oldest
+/// group (our `start`) states no minimum, whatever the estimate. Off, the
+/// target is fixed at `delay.min`, zero, so taking a gate or a live start
+/// later cannot quietly add one.
 ///
 /// Catch-up (`audio::catchup`) was measured against moq-audio 0.1's sink,
 /// which resampled at a fixed ratio; 0.22's stretches toward its own latency.
@@ -797,12 +808,23 @@ async fn next_frame(consumer: &mut decode::Consumer) -> Result<Option<moq_audio:
 fn decode_config() -> decode::Options {
     let mut options = decode::Options::default();
     options.delay.max = Some(LATENCY_MAX);
+    options.estimate = false;
     options
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catch-up assumes nothing before the sink holds audio back.
+    #[test]
+    fn the_decoder_holds_no_playout_delay_of_its_own() {
+        let options = decode_config();
+        assert!(!options.estimate);
+        assert_eq!(options.delay.min, None);
+        assert_eq!(options.delay.max, Some(LATENCY_MAX));
+        assert_eq!(options.start, decode::Start::Oldest);
+    }
 
     /// Waits until the track's demand is `want`, or fails.
     async fn settles(track: &moq_net::track::Producer, want: bool) {
