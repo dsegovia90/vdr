@@ -363,9 +363,10 @@ fetches the certificate's fingerprint from; join it with
 listen = "[::]:4443"                # TCP, beside QUIC's UDP on the same port
 ```
 
-`just relay` is another quick local relay, but it builds whatever moq
-checkout you have and runs its own `demo/relay/localhost.toml`, which need not
-be the version above.
+For development, `just relay` builds and runs this repository's own relay
+(`relay/`, binary `vdr-relay`) on `localhost:4443`, self-signed and anonymous;
+[docs/testing.md](docs/testing.md#a-relay-on-this-machine) says how, with
+tokens too.
 
 **Tokens.** To keep a relay private, replace `public` with the address of an
 auth service, which checks each connection's token for the relay. The
@@ -449,8 +450,8 @@ Three things to know:
 - **Measure on a release build.** A debug build encodes far too slowly to
   tell you anything about performance.
 - **`just` lists the common commands** from the root `justfile`: `just build`
-  for a release bundle, `just loopback`, `just relay` for a local relay, and
-  `just package-mac` for a zip of the macOS app.
+  for a release bundle, `just loopback`, `just relay` for a local relay (our
+  own, from `relay/`), and `just package-mac` for a zip of the macOS app.
 
 To run several instances on one machine without touching its camera or
 audio: `vdr --ephemeral --camera-off --no-audio …`.

@@ -1,7 +1,7 @@
 # A relay for development on this machine: self-signed, anonymous, localhost only.
 # moq-relay's own format: every key is documented for moq-relay 0.22, and a key it
 # does not know stops startup. The peer-to-peer listener is set by flags
-# (`vdr-relay --help`), as `just vdr-relay` does.
+# (`vdr-relay --help`), as `just relay` does.
 
 [listen]
 # QUIC on UDP. `[::]` takes IPv4 and IPv6, so `localhost` reaches it either way.

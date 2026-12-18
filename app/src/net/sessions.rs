@@ -5762,42 +5762,35 @@ mod socket_tests {
         drop(relay);
     }
 
-    /// A moq-relay process run from its binary, for what only a real relay
-    /// shows: `VDR_TEST_RELAY_BIN` names the binary, and the relay listens on
-    /// `port` with anonymous access and a self-signed certificate.
+    /// Our relay (`vdr-relay`) run from its binary, for what only a real
+    /// relay shows: `VDR_TEST_RELAY_BIN` names the binary, and the relay
+    /// listens on `port` (QUIC on UDP, the certificate's fingerprint over
+    /// HTTP on TCP) with a self-signed certificate.
     struct Process {
         child: std::process::Child,
     }
 
-    /// The configuration for an open relay on `port`, in the shape the
-    /// binary's version reads (`moq-relay 0.17.19` from `--version`).
-    ///
-    /// From 0.17 the section is `[listen]`, an HTTP listener is wanted beside
-    /// it, and `public = ""` opens nothing: `"**"` opens every path (tried
-    /// by hand on 0.17.19). Older relays keep the shape the tests were
-    /// written against.
-    fn relay_config(version: &str, port: u16) -> String {
-        let minor = version
-            .split_whitespace()
-            .nth(1)
-            .and_then(|number| number.split('.').nth(1))
-            .and_then(|minor| minor.parse::<u32>().ok())
-            .unwrap_or(0);
-        if minor >= 17 {
-            format!(
-                "[log]\nlevel = \"debug\"\n[listen]\nbind = \"127.0.0.1:{port}\"\ntls.generate = [\"localhost\"]\n[web.http]\nlisten = \"127.0.0.1:{port}\"\n[auth]\npublic = \"**\"\n"
-            )
-        } else {
-            format!("[log]\nlevel = \"debug\"\n[server]\nlisten = \"127.0.0.1:{port}\"\ntls.generate = [\"localhost\"]\n[auth]\npublic = \"\"\n")
-        }
+    /// Our relay's config file for `port`: open to every path, or asking the
+    /// auth server on `auth` about every session. moq-relay's own format,
+    /// which refuses a key it does not know and a wildcard prefix: the empty
+    /// prefix is everything.
+    fn relay_config(port: u16, auth: Option<u16>) -> String {
+        let auth = match auth {
+            Some(auth) => format!("url = \"http://127.0.0.1:{auth}\""),
+            None => "public = \"\"".to_string(),
+        };
+        format!(
+            "[log]\nlevel = \"debug\"\n[listen]\nbind = \"127.0.0.1:{port}\"\ntls.generate = [\"localhost\"]\n[web.http]\nlisten = \"127.0.0.1:{port}\"\n[auth]\n{auth}\n"
+        )
     }
 
     #[test]
-    fn a_relay_is_configured_in_the_shape_its_version_reads() {
-        assert!(relay_config("moq-relay 0.17.19", 1).contains("[listen]"));
-        assert!(relay_config("moq-relay 0.17.19", 1).contains("public = \"**\""));
-        assert!(relay_config("moq-relay 0.14.14-56e4e65d6", 1).contains("[server]"));
-        assert!(relay_config("nonsense", 1).contains("[server]"));
+    fn our_relay_is_configured_open_or_asking_an_auth_server() {
+        let open = relay_config(1, None);
+        assert!(open.contains("bind = \"127.0.0.1:1\"") && open.contains("[web.http]\nlisten = \"127.0.0.1:1\""), "{open}");
+        assert!(open.contains("public = \"\"") && !open.contains("**"), "{open}");
+        let asking = relay_config(1, Some(2));
+        assert!(asking.contains("url = \"http://127.0.0.1:2\"") && !asking.contains("public"), "{asking}");
     }
 
     impl Process {
@@ -5806,33 +5799,47 @@ mod socket_tests {
         }
 
         /// The same, asking `moq auth serve` on `auth` about every session
-        /// instead of letting everyone in (0.17 only).
+        /// instead of letting everyone in.
+        ///
+        /// Returns once the relay answers on its HTTP listener, which it
+        /// opens with its QUIC one; a relay that exits first (a config it
+        /// refuses) fails the test with its log's path.
         fn start_with(port: u16, auth: Option<u16>) -> Option<Process> {
             let bin = std::env::var("VDR_TEST_RELAY_BIN").ok()?;
             let dir = std::env::temp_dir().join(format!("vdr-test-relay-{port}"));
             std::fs::create_dir_all(&dir).ok()?;
-            let version = std::process::Command::new(&bin).arg("--version").output().ok()?;
-            let mut toml = relay_config(&String::from_utf8_lossy(&version.stdout), port);
-            if let Some(auth) = auth {
-                toml = toml.replace("public = \"**\"", &format!("url = \"http://127.0.0.1:{auth}\""));
-            }
-            std::fs::write(dir.join("relay.toml"), toml).ok()?;
+            std::fs::write(dir.join("relay.toml"), relay_config(port, auth)).ok()?;
             let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("relay.log")).ok()?;
-            let child = std::process::Command::new(bin)
+            let mut child = std::process::Command::new(bin)
                 .arg("relay.toml")
                 .current_dir(&dir)
                 .stdout(log.try_clone().ok()?)
                 .stderr(log)
                 .spawn()
                 .ok()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            tokio::task::block_in_place(|| {
+                while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        panic!("the relay on {port} exited at start ({status}); see {}", dir.join("relay.log").display());
+                    }
+                    assert!(Instant::now() < deadline, "the relay on {port} never answered; see {}", dir.join("relay.log").display());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
             Some(Process { child })
         }
 
-        /// A polite stop, as SIGTERM gives one: the relay says it is going
-        /// away, then exits.
+        /// A polite stop, as SIGTERM gives one: the relay drains its
+        /// sessions with a GOAWAY, then exits, which our relay does only at
+        /// its drain deadline (ten seconds) because every client redials it
+        /// and is let in again until then. Waits for the exit, so the port is
+        /// free for a relay started again.
         fn stop(mut self) {
             self.signal("-TERM");
-            let _ = self.child.wait();
+            let child = &mut self.child;
+            let _ = tokio::task::block_in_place(|| child.wait());
         }
 
         /// Freezes it, as a relay whose machine stops answering: its sockets
@@ -5857,7 +5864,7 @@ mod socket_tests {
         }
     }
 
-    /// The hand test's room on a real moq-relay: two hosts, two guests
+    /// The hand test's room on a real relay (ours): two hosts, two guests
     /// holding sessions to both, a polite stop, the relay back, the guests'
     /// media back on it. The higher host must still get every guest's
     /// frames. On moq-relay 0.14 its reads of the guests, open across the
@@ -5885,7 +5892,6 @@ mod socket_tests {
             eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
             return;
         };
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let h = hosted_through('c', vec![relay_at(at(port))], None, patient_client()).await;
         let d = hosted_through('e', vec![relay_at(at(port)), host_at('c', at(h.port))], None, patient_client()).await;
         let targets = || match second_host {
@@ -6278,7 +6284,7 @@ mod socket_tests {
         both_go_on_on(&old, &new, &https_at(b.port), cut).await;
     }
 
-    /// The same on two moq-relay processes, dialled as the app dials one
+    /// The same on two relay processes (ours), dialled as the app dials one
     /// (`http://`, its certificate fetched and pinned), the main one stopped
     /// politely. Needs `VDR_TEST_RELAY_BIN`; run with `--ignored`.
     #[tokio::test(flavor = "multi_thread")]
@@ -6290,7 +6296,6 @@ mod socket_tests {
             return;
         };
         let _relay_b = Process::start(pb).expect("the second relay");
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let http = |port: u16| -> url::Url { format!("http://127.0.0.1:{port}/team").parse().unwrap() };
         let (old, new) = an_old_link_hearing_of(http(pa), http(pb)).await;
         no_spare_on_an_announced_backup(http(pb)).await;
@@ -6334,7 +6339,7 @@ mod socket_tests {
     }
 
     // A room that meets on two independent relays: what the library and two
-    // real moq-relay processes do with it, before the join dials a backup
+    // real relay processes (ours) do with it, before the join dials a backup
     // relay. The tests print what they saw (`--nocapture`) and assert only
     // what held on every run: never how long anything took.
 
@@ -6344,7 +6349,6 @@ mod socket_tests {
         let (pa, pb) = (Reserved::new().release(), Reserved::new().release());
         let a = Process::start(pa)?;
         let b = Process::start(pb)?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
         Some(((a, pa), (b, pb)))
     }
 
@@ -6624,7 +6628,9 @@ mod socket_tests {
             tally.skipped(steady),
             tally.reads()
         );
-        let active = heard.lock().unwrap().iter().filter(|(_, kind, ..)| kind.as_str() == "Announced").count();
+        // A new stream at the path is a `Start`, or a `Restart` when another
+        // identity takes over from one already there.
+        let active = heard.lock().unwrap().iter().filter(|(_, kind, ..)| matches!(kind.as_str(), "Start" | "Restart")).count();
         assert_eq!(active, 1, "m was announced more than once with both relays up: {:?}", kinds(&heard, steady - Duration::from_secs(60)));
         assert_eq!(tally.doubled(steady), 0, "a frame arrived twice");
         assert!(used[0].0 > 50_000 && used[1].0 < 10_000, "the spare relay carried m: {used:?}");
@@ -6814,7 +6820,9 @@ mod socket_tests {
     }
 
     /// `moq auth serve` answering one relay with one key: what makes that
-    /// relay take only tokens signed with it. Needs `VDR_TEST_MOQ_BIN`.
+    /// relay take only tokens signed with it. Needs `VDR_TEST_MOQ_BIN`, a
+    /// `moq` from moq-cli 0.22: 0.14's auth server answers our relay's
+    /// requests with an error.
     struct Auth {
         child: std::process::Child,
         port: u16,
@@ -6848,12 +6856,8 @@ mod socket_tests {
         fn token(&self) -> String {
             let bin = std::env::var("VDR_TEST_MOQ_BIN").expect("VDR_TEST_MOQ_BIN");
             let signed = std::process::Command::new(bin)
-                // `**`, not the empty pattern: moq 0.19's `sign` writes an
-                // empty one as new-style `publish`/`subscribe` claims under
-                // which no media flowed here (seen), where `**` comes out as
-                // the older `put`/`get` whole-room grant the production
-                // tokens carry.
-                .args(["auth", "sign", "--root", "team", "--publish", "**", "--subscribe", "**", "--key"])
+                // The empty prefix is the whole room; a wildcard is refused.
+                .args(["auth", "sign", "--root", "team", "--publish", "", "--subscribe", "", "--key"])
                 .arg(&self.key)
                 .output()
                 .expect("moq auth sign");
@@ -6874,7 +6878,7 @@ mod socket_tests {
     /// token and its backup B's: both sessions come up, so each relay was
     /// given its own; the call moves to B when A stops. A member whose
     /// backup link carries A's token is turned away by B and stays on A.
-    /// Needs `VDR_TEST_RELAY_BIN` (0.17) and `VDR_TEST_MOQ_BIN`.
+    /// Needs `VDR_TEST_RELAY_BIN` and `VDR_TEST_MOQ_BIN`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn on_two_real_relays_with_tokens_each_relay_gets_its_own() {
@@ -6888,7 +6892,6 @@ mod socket_tests {
             return;
         };
         let b = Process::start_with(pb, Some(auth_b.port)).expect("B");
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let with = |port: u16, token: &str| {
             let mut url = at(port);
             url.query_pairs_mut().append_pair("jwt", token);
