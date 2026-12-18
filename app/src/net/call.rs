@@ -3545,7 +3545,6 @@ async fn listen(
                 }
             }
         };
-        streams.reading(&broadcast);
         again.began();
         let mut presence = match subscribe_presence(&broadcast).await {
             Ok(presence) => presence,

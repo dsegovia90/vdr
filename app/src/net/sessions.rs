@@ -5,16 +5,16 @@
 //! hosts saved or invited, or we host it ourselves. Everyone else joins
 //! through the single session `connect` makes, wired exactly as before.
 //!
-//! **Listen on all, publish on one.** Every session lands in the same inbound
-//! origin, and the library already makes two routes to one publisher one
-//! broadcast. When the route in use dies or another becomes best, it ends
-//! that broadcast and bounces the path (withdrawn, announced again), and the
-//! attendance loop takes the bounce as a change of route, not a leave
-//! (`grace.rs`), asking for the broadcast afresh. What we publish
-//! is offered on one session only, the first live one in [`targets`]' order,
-//! through an origin of its own per session ([`Gate`]) whose offers name our
-//! publishing identity first, so routes to us name one publisher whichever way
-//! they come. Offered on every session, a stream would be pulled once per route a
+//! **Listen on all, carry on one, one stream everywhere.** Every session
+//! lands in the same inbound origin. What we publish is offered through an
+//! origin of its own per session ([`Gate`]), every gate naming each of our
+//! broadcasts by its one identity, so all our ways in are one stream to the
+//! library: when the route a viewer reads by dies or another becomes best,
+//! the library carries the read across in place, with no new broadcast and
+//! no withdrawal of the path (`routes.rs` pins it). It carries on one
+//! session, the first live one in [`targets`]' order, at no price; one more
+//! holds a spare at a price that keeps it unused ([`SPARE_COST`]). Offered
+//! on every session at once, a stream would be pulled once per route a
 //! viewer happened to rank first: one upload per host instead of one.
 //!
 //! **The order is the relay, then the hosts by endpoint id**, which every app
@@ -43,14 +43,13 @@
 //! is what we announce ([`said_backups`]): the backups whose session works
 //! for us, for whoever joined without them.
 //!
-//! **Moving is make-before-break**: the new offer is made before the old one
-//! is withdrawn, so a viewer has a route to ask through again the moment the
-//! path is bounced. A withdrawal with
-//! no replacement does not stop a track already flowing (the viewer has to stop
-//! reading), which is why the old offer is never dropped on its own: a session
-//! that died carries nothing, and one that comes back finds it still offered.
-//! Moving down happens at once; moving back up waits until the better session
-//! has held for [`HOLD`], so a relay that flaps does not drag everyone with it.
+//! **Moving is make-before-break**: the new offer is made (or the spare
+//! re-priced) before the old one is withdrawn, so a viewer always has a
+//! route of the one stream to be carried across to. The old offer is never
+//! dropped on its own: a session that died carries nothing, and one that
+//! comes back finds it still offered. Moving down happens at once; moving
+//! back up waits until the better session has held for [`HOLD`], so a relay
+//! that flaps does not drag everyone with it.
 //!
 //! **Host links are priced** ([`HOST_COST`]): a member dials a host as an
 //! expensive link, so a viewer reaching someone both ways prefers the relay.
@@ -110,21 +109,21 @@
 //! is what our encoding has to fit. A host with no outgoing session left falls
 //! back to its guests' links, which are then what carries its media.
 //!
-//! **A spare offer, always.** With one offer, a session that dies leaves viewers with no route
-//! to us at all: they see a retraction, and the library holds the next
-//! announcement of us for two seconds when it ranks worse than the one lost,
-//! so our video is gone for that long (the attendance loop's grace outlasts
-//! it, so the tile stays). So we also offer on a second session, the first
-//! other live one in [`pick`]'s order ([`spare`]), at a price
+//! **A spare offer, always.** With one offer, a session that dies leaves
+//! viewers with no route to us at all: the library holds the route
+//! unavailable for under a second, then takes the path offline, and our
+//! media is back only once our offer has moved and been announced afresh,
+//! a new read from our newest group (the attendance loop's grace keeps the
+//! tile). So the same identity is also offered on a second session, the
+//! first other live one in [`pick`]'s order ([`spare`]), at a price
 //! ([`SPARE_COST`]) that keeps it unused while the carrier works. Viewers
-//! then hold a route to us that outlives the carrier: the path is bounced
-//! through it at once, with no hold, and read again from the newest group. When the carrier
-//! goes or the call moves, the spare is promoted by **re-pricing it in
-//! place**, not by withdrawing one offer and making another, and the next
-//! live session becomes the spare. An offer is withdrawn only when its
-//! session leaves the pair, and only through its own gate, so the stale-route
-//! rule above touches nothing but that offer; a re-price is no withdrawal and
-//! marks nothing stale.
+//! then hold a route of the one stream that outlives the carrier, and the
+//! library carries every read across to it in place: about 30 ms on a
+//! carrier that closes (`routes.rs`, and on two of our relays). When the
+//! carrier goes or the call moves, the spare is promoted by **re-pricing it
+//! in place**, not by withdrawing one offer and making another, and the
+//! next live session becomes the spare. An offer is withdrawn only when its
+//! session leaves the pair, and only through its own gate.
 //!
 //! **Never on a backup we only heard announced** ([`may_hold_spare`]). A
 //! backup named in someone's presence is a relay anyone in the room could
@@ -133,8 +132,8 @@
 //! carries us. The spare goes to the next way in the shared order that may
 //! hold it: a chosen backup (from our link, or kept as our own), else a
 //! host. With nothing allowed there is no spare, and a failover to an
-//! announced backup pays the library's two-second hold.
-//!
+//! announced backup is the path going offline and coming back, as above.
+
 //! How a spare is priced, worked from the ranking (cost first, then length):
 //! a route's cost is what it was offered at plus each link it crosses,
 //! [`HOST_COST`] into and out of a host ([`CHOSEN_COST`] into the one the call
@@ -163,39 +162,49 @@
 //! measure the spare session's upload with everything healthy, on both kinds
 //! of relay.
 //!
-//! **What a spare does not change**: a relay that stops answering but whose
-//! session has not timed out still holds the best route to us at every
-//! viewer, so the freeze until the timeout stays. What it changes is what
-//! follows: when that session ends, every reader is bounced to the spare at
-//! once instead of waiting out the library's two-second hold.
+//! **A relay that stops answering** without closing still holds the best
+//! route to us at every viewer until something marks it: the library ranks
+//! every route through a session unheard for twice its ping interval below
+//! the rest (draining, read in moq-net's `RouteInfo::draining`), so reads
+//! move to the spare then, in place, about two seconds after the freeze on
+//! our one-second pings (seen on two of our relays).
 //!
 //! **So a relay that goes quiet is left sooner** (`super::super::quiet` has
 //! the rule and why it is relative): each pass samples what every session has
 //! received, and a relay session that has heard nothing for its limit while
 //! another of ours (or, when we host, a guest's session) has been heard is
 //! given up ([`Member::give_up`]). That hangs it up from our side, so its
-//! routes go here as a lost session's do, marking nothing stale, and every
-//! read through it is bounced to whatever route is left (a socket test pins
-//! it); the same pass promotes the spare. It then rests and is dialled again
+//! routes go here as a lost session's do, and every read through it is
+//! carried across to whatever route of the stream is left; the same pass
+//! promotes the spare. It then rests and is dialled again
 //! like any session that ended, and our media waits a hold before moving back
 //! to it that grows each time it is left again soon after
 //! (`quiet::Hold`). Everyone acts by the same rule on their own session:
 //! members, and the host a second later, so that its members' media has
 //! moved to it before it lets go of the relay.
 //!
-//! **A relay that says it is going away** (a GOAWAY, which relay 0.17 sends
-//! on SIGINT or SIGTERM) is not redialled at once (`Restart::Wait`: the
-//! address names the one process that is leaving), and its session becomes
-//! [`State::Draining`]: still heard through, still counted as a way in, but
-//! never picked to carry our media or a spare. So our media moves make before
-//! break while the old session still serves, and the library itself already
-//! ranks every route through a draining session last, so reads are bounced
-//! to the spare before the relay's deadline.
+//! **A relay that says it is going away** (a GOAWAY, which our relay sends
+//! on SIGINT or SIGTERM) makes its session [`State::Draining`]: still heard
+//! through, still counted as a way in, but never picked to carry our media
+//! or a spare. So our media moves make before break while the old session
+//! still serves, and the library itself already ranks every route through
+//! a draining session last, so reads move to the spare in place before the
+//! relay's deadline. How the session is dialled again meanwhile is
+//! `Restart::Handoff`'s (see `join`).
 //!
 //! **A host needs no spare.** It offers its one origin on every session, so
-//! viewers already hold its own media through the relay and directly, and it
-//! holds each member through the relay and through the member's spare: when
-//! the relay goes, its own readers and its guests' are bounced like anyone's.
+//! viewers already hold its own media through the relay and directly, under
+//! its routes' own identities, and it holds each member through the relay
+//! and through the member's spare: when the relay goes, its own readers and
+//! its guests' are carried across like anyone's.
+//!
+//! **A host learns the relay's routes because it reads the whole room.** A
+//! client session on an origin of the default (local) link asks its peer to
+//! announce only what that origin's readers want (read in moq-net's
+//! `discovery.rs`), and the host's sessions to the relay are such sessions.
+//! Its own attendance loop watches the whole room, so it asks for
+//! everything, and bridges it to its guests. A bridge nobody reads asks for
+//! nothing and carries nothing (pinned in `routes.rs`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -366,8 +375,8 @@ pub(super) enum Learned {
     Host(Target),
     /// Its presence says it no longer hosts the room.
     Stopped(String),
-    /// It left the room: its presence went for longer than a bounce's grace,
-    /// or it said goodbye.
+    /// It left the room: its presence went for longer than the attendance
+    /// loop's grace, or it said goodbye.
     Left(String),
 }
 
@@ -1966,11 +1975,10 @@ pub(super) fn join(args: Join) -> Peer {
                     local.set_sending(Some(super::super::arrival::Sending::Guests));
                     _following = guests.clone().map(|guests| follow_guests(guests, &estimate));
                     // Every guest reading our own media through the relay
-                    // has just been bounced to its direct route. A fresh
-                    // read starts at our newest group, but an older relay
-                    // still carries a read across from the next one: a
-                    // keyframe now, rather than the rest of the encoder's
-                    // interval.
+                    // is carried across to its direct route, in place. A
+                    // read that loses frames on the way waits for the next
+                    // group: a keyframe now, rather than the rest of the
+                    // encoder's interval.
                     keyframe.ask();
                     carrier = None;
                     on_guests = true;
@@ -3088,36 +3096,29 @@ mod socket_tests {
         assert!(heard_within(&host.origin, &camera_path("m"), Duration::from_millis(200)).await);
     }
 
+    /// The relay dies: our spare on the host is re-priced to carry, and a
+    /// viewer holding both keeps the path listed throughout, its route moved
+    /// to the host in place.
     #[tokio::test(flavor = "multi_thread")]
-
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn when_the_relay_dies_our_media_moves_to_the_host_and_a_viewer_on_both_gets_it_back() {
+    async fn when_the_relay_dies_our_media_moves_to_the_host_and_a_viewer_on_both_keeps_it() {
         let relay = Meeting::start().await;
         let host = Meeting::start().await;
         let _m = member("m", vec![relay_at(relay.url()), host_at('a', host.url())]);
         let viewer = member("v", vec![relay_at(relay.url()), host_at('a', host.url())]);
         becomes(&relay.origin, &camera_path("m"), true).await;
-        becomes(&viewer.inbound, &camera_path("m"), true).await;
+        becomes(&host.origin, &camera_path("m"), true).await;
+        routed(&viewer.inbound, &camera_path("m"), Through::Relay, "the viewer never had m through the relay").await;
+        let (_watching, retracted) = retractions(&viewer.inbound, &camera_path("m"));
 
         let died = Instant::now();
         relay.stop().await;
-        becomes(&host.origin, &camera_path("m"), true).await;
+        routed(&host.origin, &camera_path("m"), Through::Host, "m's spare on the host never carried").await;
         let moved = died.elapsed();
-        // Through the host now, after the library's hold on a publisher that
-        // was just retracted.
-        let deadline = Instant::now() + WITHIN;
-        loop {
-            if let Some(route) = route_within(&viewer.inbound, &camera_path("m")).await {
-                if last_hop(&route) == Some(hop_of(&host.origin)) {
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "the viewer never reached m through the host");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        routed(&viewer.inbound, &camera_path("m"), Through::Host, "the viewer never had m through the host").await;
         let back = died.elapsed();
+        assert_eq!(count(&retracted), 0, "the viewer lost m's path");
         assert!(moved < Duration::from_secs(2), "the offer took {moved:?} to move");
-        assert!(back < Duration::from_secs(5), "the viewer took {back:?} to have m again");
+        assert!(back < Duration::from_secs(5), "the viewer took {back:?} to have m through the host");
     }
 
     /// With the spare on, the host hears us too, but at the spare's price,
@@ -3260,58 +3261,35 @@ mod socket_tests {
     /// is down, the relay coming back, and the member moving its offer up to
     /// it. The member's offer leaves the host's session while the host is
     /// also on the relay, and the host must keep it through the relay rather
-    /// than see a leave that never ends. Then the relay dies again, and the
-    /// host gets the member back directly.
+    /// than lose it. Then the relay dies again, and the host gets the member
+    /// back directly.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_host_keeps_a_member_who_moves_up_to_the_relay_and_back() {
         let reserved = Reserved::new();
         let port = reserved.port();
         // The host: one origin for its session to the relay and its guests.
         let shared = crate::net::testing::relaying();
+        let _reading = reading_the_room(&shared);
         let host = Meeting::sharing(shared.clone()).await;
         let _to_relay = patient_client()
             .with_publisher(shared.consume())
             .with_subscriber(shared.clone())
             .connect(at(port));
         let _m = member_with("m", vec![relay_at(at(port)), host_at('h', host.url())], patient_client());
-        becomes(&shared, &camera_path("m"), true).await;
+        routed(&shared, &camera_path("m"), Through::Host, "m never carried on the host").await;
 
         let relay = Meeting::on(reserved.release(), crate::net::testing::relaying()).await;
-        // Moved once the relay has m from m, not bridged through the host, and
-        // as m's carrier rather than its spare. m offers the spare on the relay
-        // as soon as the relay answers, two seconds before moving there, and
-        // until the host's own session reaches the relay the spare is the
-        // relay's only route to m. Taken for the move, it had the host checked
-        // below before m had moved at all.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(route) = route_within(&relay.origin, &camera_path("m")).await {
-                if last_hop(&route) != Some(hop_of(&shared)) && route.cost().value() < SPARE_COST {
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "m never moved up to the relay");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        // Moved once the relay has m straight from m as its carrier: one link,
+        // where through the host it is a host's link more, and the spare far
+        // more again.
+        routed(&relay.origin, &camera_path("m"), Through::Relay, "m never moved up to the relay").await;
         // Past the overlap, when the old offer leaves the host's session. A
-        // host that lost m then has no route to it at all, and never gets one.
+        // host that lost m then has no route to it at all.
         tokio::time::sleep(MOVE_OVERLAP + Duration::from_secs(1)).await;
-        let route = route_within(&shared, &camera_path("m")).await.expect("the host lost m when m moved to the relay");
-        assert_eq!(last_hop(&route), Some(hop_of(&relay.origin)), "{route:?}");
+        routed(&shared, &camera_path("m"), Through::Relay, "the host lost m when m moved to the relay").await;
 
-        let relay_hop = hop_of(&relay.origin);
         relay.stop().await;
-        let deadline = Instant::now() + WITHIN;
-        loop {
-            if let Some(route) = route_within(&shared, &camera_path("m")).await {
-                if last_hop(&route) != Some(relay_hop) {
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "the host never had m back directly");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        routed(&shared, &camera_path("m"), Through::Host, "the host never had m back directly").await;
     }
 
     /// Our own entry with moves of the call switched on.
@@ -3321,7 +3299,46 @@ mod socket_tests {
         local
     }
 
-    /// Waits until `origin`'s best route to `path` arrives through `through`.
+    /// Which way a route comes, told by its price alone: a route no longer
+    /// names its hops. Through relays every link costs one, so a route
+    /// through the relay is the carrier's few; through a host the member's
+    /// link into it alone is [`HOST_COST`]; a spare costs [`SPARE_COST`]
+    /// more. A link to the host the call was moved to is priced like a
+    /// relay's, so this cannot tell that host from the relay.
+    #[derive(Clone, Copy, Debug)]
+    enum Through {
+        Relay,
+        Host,
+    }
+
+    impl Through {
+        fn is(self, route: &moq_net::origin::RouteInfo) -> bool {
+            let cost = route.cost().value();
+            route.available()
+                && match self {
+                    Through::Relay => cost < HOST_COST,
+                    Through::Host => (HOST_COST..SPARE_COST).contains(&cost),
+                }
+        }
+    }
+
+    /// Waits until `origin`'s best route to `path` comes `through`.
+    async fn routed(origin: &moq_net::origin::Producer, path: &str, through: Through, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = None;
+        loop {
+            last = route_within(origin, path).await.or(last);
+            if last.as_ref().is_some_and(|route| through.is(route)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {last:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Waits until `origin`'s best route to `path` names `through` as its
+    /// last hop. Only the tests that wait for 0.22's paths use it: a route
+    /// no longer names its hops, so it never does.
     async fn routed_through(origin: &moq_net::origin::Producer, path: &str, through: u64, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -3333,6 +3350,15 @@ mod socket_tests {
             assert!(Instant::now() < deadline, "{what}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Reads every path announced at `origin` for as long as it is held, as
+    /// a host's attendance loop does: what makes its sessions to a relay
+    /// ask for the whole room (`discovery.rs` in moq-net: a client session
+    /// on a local link asks only for what its origin's readers want).
+    fn reading_the_room(origin: &moq_net::origin::Producer) -> Abort {
+        let mut announced = origin.consume().announced();
+        Abort(tokio::spawn(async move { while announced.next().await.is_some() {} }))
     }
 
     /// A host bridging to a relay that speaks moq-lite-05, as the production
@@ -3459,21 +3485,24 @@ mod socket_tests {
         tokio::time::sleep(MOVE_OVERLAP + Duration::from_millis(500)).await;
     }
 
-    /// A host bridging to a relay, as in a real room, with its own
-    /// origin's hop: what a member's route through it ends in.
+    /// A host bridging to a relay, as in a real room: one origin for its
+    /// session to the relay and its guests, read whole as a host's
+    /// attendance loop reads it.
     struct Bridged {
         relay: Meeting,
         host: Meeting,
         _to_relay: moq_tokio::Connecting,
+        _reading: Abort,
     }
 
     async fn bridged() -> Bridged {
-        bridged_to(Meeting::older().await).await
+        bridged_to(Meeting::start().await).await
     }
 
     /// The same, to a given relay.
     async fn bridged_to(relay: Meeting) -> Bridged {
         let shared = crate::net::testing::relaying();
+        let reading = reading_the_room(&shared);
         let to_relay = client()
             .with_publisher(shared.consume())
             .with_subscriber(shared.clone())
@@ -3483,6 +3512,7 @@ mod socket_tests {
             relay,
             host,
             _to_relay: to_relay,
+            _reading: reading,
         }
     }
 
@@ -3495,14 +3525,13 @@ mod socket_tests {
     /// The whole path of a move, as the app runs it: one member's choice
     /// goes out in its presence, through whichever way its media goes, and
     /// another member's reader takes it in. Back and forth, because every
-    /// move changes the route the chooser's presence arrives by.
+    /// move changes the way the chooser's presence arrives by.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_move_said_by_one_member_is_followed_by_another_every_time() {
         let room = bridged().await;
         let b = talker(&id('b'), room.targets(), following());
         let a = talker(&id('a'), room.targets(), following());
-        routed_through(&a.member.inbound, &super::super::control_path(&id('b')), hop_of(&room.relay.origin), "a never heard b").await;
+        becomes(&a.member.inbound, &super::super::control_path(&id('b')), true).await;
         // Past the first documents, so what follows is a change heard.
         tokio::time::sleep(Duration::from_secs(1)).await;
         for round in 0..3 {
@@ -3520,9 +3549,8 @@ mod socket_tests {
     /// the call's own reader. Every move redials a member's session to it,
     /// and what the host read through the old one has to carry on.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_hosting_member_follows_every_move_said_by_a_guest() {
-        let relay = Meeting::older().await;
+        let relay = Meeting::start().await;
         let shared = crate::net::testing::relaying();
         let on_h = following();
         let (_control, _announcing) = saying(&id('c'), &shared, &on_h);
@@ -3534,7 +3562,7 @@ mod socket_tests {
         let host = Meeting::sharing(shared.clone()).await;
         let targets = || vec![relay_at(relay.url()), host_at('c', host.url())];
         let b = talker(&id('b'), targets(), following());
-        routed_through(&shared, &super::super::control_path(&id('b')), hop_of(&relay.origin), "the host never heard b through the relay").await;
+        routed(&shared, &super::super::control_path(&id('b')), Through::Relay, "the host never heard b through the relay").await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         for round in 0..3 {
             b.local.move_call(Some(id('c')), &id('b'));
@@ -3614,15 +3642,13 @@ mod socket_tests {
     /// The relay dying moves everyone's presence to the host, and a move
     /// said after that is still heard.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_move_is_heard_after_the_relay_dies() {
         let room = bridged().await;
         let b = talker(&id('b'), room.targets(), following());
         let a = talker(&id('a'), room.targets(), following());
-        routed_through(&a.member.inbound, &super::super::control_path(&id('b')), hop_of(&room.relay.origin), "a never heard b").await;
-        let host_hop = hop_of(&room.host.origin);
+        routed(&a.member.inbound, &super::super::control_path(&id('b')), Through::Relay, "a never heard b").await;
         room.relay.stop().await;
-        routed_through(&a.member.inbound, &super::super::control_path(&id('b')), host_hop, "b's presence never came through the host").await;
+        routed(&a.member.inbound, &super::super::control_path(&id('b')), Through::Host, "b's presence never came through the host").await;
         b.local.move_call(Some(id('c')), &id('b'));
         follows(&a.local, Some('c'), 'b', "a never heard b move the call once the relay was gone").await;
     }
@@ -3631,10 +3657,10 @@ mod socket_tests {
     /// usual order, offering on the relay, and the host bridges them to
     /// whoever reaches only the host.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_member_who_cannot_reach_the_chosen_host_is_bridged_in() {
-        let relay = Meeting::older().await;
+        let relay = Meeting::start().await;
         let shared = crate::net::testing::relaying();
+        let _reading = reading_the_room(&shared);
         let _to_relay = client()
             .with_publisher(shared.consume())
             .with_subscriber(shared.clone())
@@ -3646,14 +3672,13 @@ mod socket_tests {
         on_v.move_call(Some(id('h')), "v");
         let (unreachable, down) = (Reserved::new(), Reserved::new());
         let dialled = Instant::now();
-        let mut m = member_as("m", vec![relay_at(relay.url()), host_at('h', unreachable.url())], client(), on_m);
+        let mut m = member_as("m", vec![relay_at(relay.url()), host_at('h', unreachable.url())], client(), on_m.clone());
         let v = member_as("v", vec![relay_at(down.url()), host_at('h', host.url())], client(), on_v);
-        // At the relay, v arrives bridged by the host, and m straight from m.
-        routed_through(&relay.origin, &camera_path("v"), hop_of(&shared), "v never reached the relay through the host").await;
-        becomes(&relay.origin, &camera_path("m"), true).await;
-        let route = route_within(&relay.origin, &camera_path("m")).await.expect("m on the relay");
-        assert!(last_hop(&route) != Some(hop_of(&shared)), "m went through the host: {route:?}");
-        routed_through(&v.inbound, &camera_path("m"), hop_of(&host.origin), "v never had m through the host").await;
+        // v reaches the relay only through the host, and m straight.
+        becomes(&relay.origin, &camera_path("v"), true).await;
+        routed(&relay.origin, &camera_path("m"), Through::Relay, "m never carried on the relay").await;
+        becomes(&v.inbound, &camera_path("m"), true).await;
+        assert_eq!(on_m.sending(), Some(super::super::super::arrival::Sending::Relay));
         // Past the time a lost session takes to give up: m stays, and so
         // does v's way to it.
         tokio::time::sleep((dialled + GIVE_UP + Duration::from_secs(1)).saturating_duration_since(Instant::now())).await;
@@ -3916,6 +3941,7 @@ mod socket_tests {
     struct Watched {
         camera: Camera,
         arrivals: Arrivals,
+        on_m: Arc<PeerStats>,
         _m: Member,
         _v: Member,
         _reading: Abort,
@@ -3925,12 +3951,14 @@ mod socket_tests {
     fn watched(targets: impl Fn() -> Vec<Target>) -> Watched {
         let outbound = crate::net::testing::relaying();
         let camera = camera("m", &outbound);
-        let m = joined("m", targets(), patient_client(), Arc::new(PeerStats::default()), outbound);
+        let on_m = Arc::new(PeerStats::default());
+        let m = joined_asking("m", targets(), patient_client(), on_m.clone(), outbound, camera.keyframe.clone());
         let v = member_with("v", targets(), patient_client());
         let (reading, tiles, arrivals) = viewing("v", &v.inbound);
         Watched {
             camera,
             arrivals,
+            on_m,
             _m: m,
             _v: v,
             _reading: reading,
@@ -3942,7 +3970,6 @@ mod socket_tests {
     /// on after: the viewer gets the video. The route changes because the
     /// relay goes, and the camera's broadcast moves to the host.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_camera_turned_on_after_its_route_changed_is_seen() {
         let relay = Meeting::start().await;
         let port = relay.port;
@@ -3953,7 +3980,7 @@ mod socket_tests {
         // The viewer's readers are up and waiting for video.
         tokio::time::sleep(Duration::from_millis(500)).await;
         relay.stop().await;
-        routed_through(&w._v.inbound, &camera_path("m"), hop_of(&host.origin), "m never came through the host").await;
+        routed(&w._v.inbound, &camera_path("m"), Through::Host, "m never came through the host").await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         w.camera.turn_on();
         w.arrivals.more(30, "the viewer never saw the camera turned on after the route changed").await;
@@ -3961,11 +3988,11 @@ mod socket_tests {
 
     /// Video flowing through the relay keeps flowing when the relay stops and
     /// a host is there, and again when the relay comes back and the camera
-    /// moves back up to it. Each gap is bounded by how long the change takes
-    /// to be noticed and served again, not by anything waiting on a person.
+    /// moves back up to it, with no tile leaving. Each change is carried
+    /// across in place, so a gap is a moment, not a group.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn video_keeps_arriving_when_the_relay_stops_and_when_it_comes_back() {
+        use super::super::super::arrival::Sending;
         let relay = Meeting::start().await;
         let port = relay.port;
         let host = Meeting::start().await;
@@ -3973,33 +4000,35 @@ mod socket_tests {
         let mut w = watched(|| vec![relay_at(at(port)), host_at('a', host_url.clone())]);
         w.camera.turn_on();
         w.arrivals.more(30, "no video through the relay").await;
+        until("m's media never went to the relay", || w.on_m.sending() == Some(Sending::Relay)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         let stopped = Instant::now();
         relay.stop().await;
-        routed_through(&w._v.inbound, &camera_path("m"), hop_of(&host.origin), "m never came through the host").await;
+        routed(&w._v.inbound, &camera_path("m"), Through::Host, "m never came through the host").await;
         w.arrivals.more(60, "video stopped when the relay did").await;
         let down = w.arrivals.longest_gap(stopped);
 
-        let relay = relay_again(port).await;
-        // Back on the relay once it has held, then past the overlap.
-        routed_through(&w._v.inbound, &camera_path("m"), hop_of(&relay.origin), "m never went back to the relay").await;
+        let _relay = relay_again(port).await;
+        until("m's media never went back to the relay", || w.on_m.sending() == Some(Sending::Relay)).await;
         let back = Instant::now();
+        routed(&w._v.inbound, &camera_path("m"), Through::Relay, "m never went back to the relay").await;
         tokio::time::sleep(MOVE_OVERLAP + Duration::from_secs(1)).await;
         w.arrivals.more(30, "video stopped when the relay came back").await;
         let up = w.arrivals.longest_gap(back);
-        assert!(down < GAP, "video was gone {down:?} when the relay stopped");
-        assert!(up < GAP, "video was gone {up:?} when the relay came back");
+        eprintln!("relay stopped: gap {down:?}; back: gap {up:?}");
+        assert_eq!(w.arrivals.left(), 0, "the viewer's tile for m left");
+        assert!(down < SWITCH, "video was gone {down:?} when the relay stopped");
+        assert!(up < SWITCH, "video was gone {up:?} when the relay came back");
     }
 
-    /// The longest a viewer may go without a frame across a change of route.
-    /// A read asked for again starts at the newest group, so the bound is a
-    /// round trip or two plus the route settling, and at worst a group (the
-    /// encoder's keyframe interval, two seconds) where something still
-    /// carries a read across: about 2 s was measured for a relay stopping, under
-    /// 1 s for one coming back, and 0.4 to 2 s for each move of the call.
-    /// Before a lost read was asked for again, the gap after a move had no
-    /// bound at all.
-    const GAP: Duration = Duration::from_millis(3500);
+    /// The longest a viewer may go without a frame across a change of route
+    /// that the library carries across in place: frames every 33 ms, a
+    /// switch of some 30 to 100 ms seen, and a margin for a debug build on a
+    /// busy machine. A read that had to be asked for again from the newest
+    /// group would wait up to the encoder's keyframe interval, two seconds:
+    /// this bound is what tells the two apart.
+    const SWITCH: Duration = Duration::from_millis(1000);
 
     /// A member and a viewer in a room a host bridges to the relay, both
     /// following moves of the call, the viewer reading the member's camera
@@ -4017,7 +4046,7 @@ mod socket_tests {
     }
 
     async fn moving() -> Moving {
-        moving_on(Meeting::older().await).await
+        moving_on(Meeting::start().await).await
     }
 
     /// The same on a given relay.
@@ -4029,7 +4058,7 @@ mod socket_tests {
         let m = joined_asking("m", room.targets(), client(), on_m.clone(), outbound, camera.keyframe.clone());
         let v = member_as("v", room.targets(), client(), on_v.clone());
         let (reading, tiles, arrivals) = viewing("v", &v.inbound);
-        routed_through(&v.inbound, &camera_path("m"), hop_of(&room.relay.origin), "m never arrived through the relay").await;
+        routed(&v.inbound, &camera_path("m"), Through::Relay, "m never arrived through the relay").await;
         Moving {
             room,
             camera,
@@ -4047,23 +4076,24 @@ mod socket_tests {
         /// Moves the call to the host (`Some`) or back to the relay, waits
         /// until the viewer has m that way, and past the overlap.
         async fn to(&self, host: bool, what: &str) {
-            let (to, through) = match host {
-                true => (Some(id('c')), hop_of(&self.room.host.origin)),
-                false => (None, hop_of(&self.room.relay.origin)),
+            use super::super::super::arrival::Sending;
+            let (to, sending) = match host {
+                true => (Some(id('c')), Sending::Host(id('c'))),
+                false => (None, Sending::Relay),
             };
             self.on_m.move_call(to.clone(), "m");
             self.on_v.move_call(to, "v");
-            routed_through(&self.v.inbound, &camera_path("m"), through, what).await;
+            // A route to the host the call is on is priced as a relay's, so
+            // where m's media goes is read off m.
+            until(what, || self.on_m.sending() == Some(sending.clone())).await;
             settle().await;
         }
     }
 
     /// The fault as it was seen: a camera off while the call moves to a host
-    /// and back. Moving back cuts the viewer's catalog read off ("dropped")
-    /// with m still announced, and nothing used to read it again, so the
-    /// camera turned on after stayed blank for the rest of the call.
+    /// and back. A catalog read cut off with m still announced used to leave
+    /// the camera turned on after blank for the rest of the call.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_camera_turned_on_after_the_call_moved_is_seen() {
         let mut w = moving().await;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4077,7 +4107,6 @@ mod socket_tests {
 
     /// Video keeps arriving across every move of the call, there and back.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn video_keeps_arriving_across_every_move_of_the_call() {
         let mut w = moving().await;
         w.camera.turn_on();
@@ -4088,7 +4117,7 @@ mod socket_tests {
                 w.to(host, &format!("the call never moved, round {round}")).await;
                 w.arrivals.more(30, &format!("video stopped after a move, round {round}")).await;
                 let gap = w.arrivals.longest_gap(moved);
-                assert!(gap < GAP, "video was gone {gap:?} moving to the {}, round {round}", if host { "host" } else { "relay" });
+                assert!(gap < SWITCH, "video was gone {gap:?} moving to the {}, round {round}", if host { "host" } else { "relay" });
             }
         }
     }
@@ -4122,50 +4151,35 @@ mod socket_tests {
         tokio::time::sleep_until((from + super::super::super::grace::GRACE + Duration::from_millis(500)).into()).await;
     }
 
-    /// The longest a viewer may go without a frame when its route changes:
-    /// the rest of the group in flight, at most the encoder's two-second
-    /// keyframe interval, and a margin.
-    ///
-    /// The library ends the viewer's read as soon as the carrier's route goes
-    /// and bounces the path through the spare, and the attendance loop asks
-    /// again at once. Usually that fresh read begins a group and the gap is
-    /// some 50 ms. But a read asked for in the middle of a group waits for
-    /// the rest of it from a route that never sends it, and is let go only
-    /// when the next group begins (the library logs `no route can serve the
-    /// rest of this group`). Asking the sender for a keyframe at the change
-    /// was tried and races the reader, so it cannot be relied on. A bound of
-    /// half a second held most runs and failed about one in twenty-four on a
-    /// loaded machine, at 1.7 s; this is the bound the library can keep.
-    const GROUP: Duration = Duration::from_millis(2500);
+
 
     /// A clean relay stop with a host there: the viewer's read of the member
-    /// is bounced to the member's spare on the host. The path is withdrawn
-    /// and announced again at once, so no tile leaves, and there is no wait
-    /// for the library's hold.
+    /// is carried across to the member's spare on the host in place. The
+    /// path is never withdrawn, no tile leaves, and the gap is a moment.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn a_relay_that_stops_is_a_bounce_to_the_spare_not_a_leave() {
+    async fn a_relay_that_stops_is_carried_across_to_the_spare_not_a_leave() {
         let mut w = moving().await;
         w.camera.turn_on();
         w.arrivals.more(30, "no video through the relay").await;
         let (_watching, retracted) = retractions(&w.v.inbound, &camera_path("m"));
         let stopped = Instant::now();
         w.room.relay.stop().await;
-        routed_through(&w.v.inbound, &camera_path("m"), hop_of(&w.room.host.origin), "m never came through the host").await;
+        routed(&w.v.inbound, &camera_path("m"), Through::Host, "m never came through the host").await;
         let flipped = Instant::now();
         w.arrivals.more(75, "video stopped when the relay did").await;
         let gap = w.arrivals.longest_gap(stopped);
-        // Past the grace on the withdrawal, so a leave would have shown.
+        // Past the grace, so a leave would have shown.
         past_the_grace(flipped).await;
         w.arrivals.more(10, "video stopped after the relay did").await;
-        assert_eq!(w.arrivals.left(), 0, "the viewer's tile for m left");
         eprintln!("relay stopped: gap {gap:?}, {} withdrawals", count(&retracted));
-        assert!(gap < GROUP, "video was gone {gap:?} when the relay stopped");
+        assert_eq!(w.arrivals.left(), 0, "the viewer's tile for m left");
+        assert_eq!(count(&retracted), 0, "the viewer's path to m was withdrawn");
+        assert!(gap < SWITCH, "video was gone {gap:?} when the relay stopped");
     }
 
-    /// Moving the call to a host and back, on a relay that speaks moq-lite-05
-    /// (which holds no spare while the call is on the host) and on one that
-    /// carries a price (which does): never a leave, and each gap bounded.
+    /// Moving the call to a host and back: never a leave, never a
+    /// withdrawal, and each gap a moment, since the spare and the carrier
+    /// are one stream re-priced in place.
     async fn moves_are_never_a_leave(relay: Meeting) {
         let mut w = moving_on(relay).await;
         w.camera.turn_on();
@@ -4180,40 +4194,29 @@ mod socket_tests {
                 w.arrivals.more(30, &format!("video stopped after a move, round {round}")).await;
                 let gap = w.arrivals.longest_gap(moved);
                 eprintln!("moved to the {}, round {round}: gap {gap:?}", if host { "host" } else { "relay" });
-                assert!(gap < GAP, "video was gone {gap:?} moving to the {}, round {round}", if host { "host" } else { "relay" });
+                assert!(gap < SWITCH, "video was gone {gap:?} moving to the {}, round {round}", if host { "host" } else { "relay" });
             }
         }
-        // The last move's old offer goes a moment after it settles; earlier
-        // moves' graces ran out during the moves after them.
+        // The last move's old session goes a moment after it settles.
         past_the_grace(settled).await;
         w.arrivals.more(10, "video stopped after the last move").await;
         eprintln!("moves: {} withdrawals", count(&retracted));
         assert_eq!(w.arrivals.left(), 0, "the viewer's tile for m left across a move");
+        assert_eq!(count(&retracted), 0, "a move withdrew the viewer's path to m");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_call_moved_to_a_host_and_back_is_never_a_leave() {
-        moves_are_never_a_leave(Meeting::older().await).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn a_call_moved_to_a_host_and_back_over_a_priced_relay_is_never_a_leave() {
         moves_are_never_a_leave(Meeting::start().await).await;
     }
 
     /// A viewer that hangs up its own session to the relay, with the relay
     /// still up and a host bridging it, keeps reading m: what came through
-    /// that session goes as a lost session's routes do, never as a
-    /// withdrawal of ours, and the read is bounced to the route through the
-    /// host, no tile leaving. What leaving a quiet relay from our side relies
-    /// on.
+    /// that session goes as a lost session's routes do, and the read is
+    /// carried across to the route through the host, no tile leaving and no
+    /// withdrawal. What leaving a quiet relay from our side relies on.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn a_relay_session_hung_up_here_bounces_the_viewers_read_to_the_host() {
+    async fn a_relay_session_hung_up_here_carries_the_viewers_read_to_the_host() {
         let room = bridged().await;
         let outbound = crate::net::testing::relaying();
         let mut theirs = camera("m", &outbound);
@@ -4232,23 +4235,22 @@ mod socket_tests {
         let (_reading, _tiles, arrivals) = viewing("v", &inbound);
         theirs.turn_on();
         arrivals.more(30, "no video through the relay").await;
-        routed_through(&inbound, &camera_path("m"), hop_of(&room.relay.origin), "m never arrived through the relay").await;
+        routed(&inbound, &camera_path("m"), Through::Relay, "m never arrived through the relay").await;
         // The host's route has had time to arrive beside it.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let (_watching, retracted) = retractions(&inbound, &camera_path("m"));
         let cut = Instant::now();
         to_relay.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-        routed_through(&inbound, &camera_path("m"), hop_of(&room.host.origin), "m never came through the host").await;
+        routed(&inbound, &camera_path("m"), Through::Host, "m never came through the host").await;
         let flipped = Instant::now();
         arrivals.more(75, "video stopped when we hung up on the relay").await;
         let gap = arrivals.longest_gap(cut);
         past_the_grace(flipped).await;
         arrivals.more(10, "video stopped after we hung up on the relay").await;
+        eprintln!("hung up: gap {gap:?}, {} withdrawals", count(&retracted));
         assert_eq!(arrivals.left(), 0, "the viewer's tile for m left");
-        eprintln!("hung up: {} withdrawals", count(&retracted));
-        // Nobody asks m for a keyframe here: the read picks up at m's next group.
-        assert!(gap < GROUP, "video was gone {gap:?}");
-        eprintln!("hung up: gap {gap:?}");
+        assert_eq!(count(&retracted), 0, "the viewer's path to m was withdrawn");
+        assert!(gap < SWITCH, "video was gone {gap:?}");
     }
 
     /// A network path between members and a server, over UDP, that can fail:
@@ -4480,7 +4482,7 @@ mod socket_tests {
     }
 
     async fn behind() -> Behind {
-        let relay = Meeting::older().await;
+        let relay = Meeting::start().await;
         let to_relay = Path::to(relay.port).await;
         let host = hosted(to_relay.url()).await;
         let to_host = Path::to(host.port).await;
@@ -4493,7 +4495,7 @@ mod socket_tests {
         let (reading, tiles, arrivals) = viewing("v", &v.inbound);
         camera.turn_on();
         arrivals.more(30, "no video through the relay").await;
-        routed_through(&v.inbound, &camera_path("m"), hop_of(&relay.origin), "m never arrived through the relay").await;
+        routed(&v.inbound, &camera_path("m"), Through::Relay, "m never arrived through the relay").await;
         // The spare is offered, and every route has arrived and been ranked.
         tokio::time::sleep(Duration::from_secs(1)).await;
         Behind {
@@ -4542,28 +4544,28 @@ mod socket_tests {
 
     /// The relay stops answering (killed, frozen, or its network gone), and
     /// nobody's session to it has ended. Everyone still hears the host, so
-    /// each member, and the host, leaves the relay at its quiet limit rather
-    /// than its idle timeout, and the viewer's read is bounced to the host: no
-    /// leave, and a gap of about that limit.
+    /// the library ranks the silent relay's routes last once its sessions go
+    /// unheard and carries the viewer's read to the host in place; each
+    /// member, and the host, then leaves the relay at its quiet limit. No
+    /// leave, no withdrawal.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_relay_that_goes_silent_is_left_and_the_video_comes_through_the_host() {
         let r = behind().await;
         let (_watching, retracted) = retractions(&r.v.inbound, &camera_path("m"));
         let cut = Instant::now();
         r.to_relay.set(DROP);
-        routed_through(&r.v.inbound, &camera_path("m"), hop_of(&r.host.origin), "m never came through the host").await;
+        routed(&r.v.inbound, &camera_path("m"), Through::Host, "m never came through the host").await;
         let flipped = Instant::now();
         r.arrivals.more(60, "video stopped when the relay went silent").await;
         let gap = r.arrivals.longest_gap(cut);
         past_the_grace(flipped).await;
         r.arrivals.more(10, "video stopped after the relay went silent").await;
+        until("m's media never left the relay", || r.on_m.sending() == Some(super::super::super::arrival::Sending::Host(id('c')))).await;
+        until("the host never left the relay", || r.host.local.sending() == Some(super::super::super::arrival::Sending::Guests)).await;
+        eprintln!("silent relay: gap {gap:?}, {} withdrawals", count(&retracted));
         assert_eq!(r.arrivals.left(), 0, "the viewer's tile for m left");
-        eprintln!("silent relay: {} withdrawals", count(&retracted));
-        assert_eq!(r.on_m.sending(), Some(super::super::super::arrival::Sending::Host(id('c'))), "m's media never left the relay");
-        assert_eq!(r.host.local.sending(), Some(super::super::super::arrival::Sending::Guests), "the host never left the relay");
+        assert_eq!(count(&retracted), 0, "the viewer's path to m was withdrawn");
         assert!(gap < QUIET_GAP, "video was gone {gap:?} when the relay went silent");
-        eprintln!("silent relay: gap {gap:?}");
     }
 
     /// Watches `local`'s carrier for `over`, and says whether it ever left
@@ -4582,7 +4584,6 @@ mod socket_tests {
     /// the quiet limit, then everything comes back. Nothing is left, and our
     /// media never moves: nothing was heard to say the relay was the fault.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_link_that_stalls_everywhere_and_comes_back_leaves_nothing() {
         let mut r = behind().await;
         left_the_relay(&mut r.m);
@@ -4599,8 +4600,7 @@ mod socket_tests {
         assert!(!left_the_relay(&mut r.v), "v left the relay");
         assert_eq!(count(&lost), 0, "the relay lost m");
         r.arrivals.more(30, "video never came back").await;
-        let route = route_within(&r.v.inbound, &camera_path("m")).await.expect("m is there");
-        assert_eq!(last_hop(&route), Some(hop_of(&r.relay.origin)), "{route:?}");
+        routed(&r.v.inbound, &camera_path("m"), Through::Relay, "m no longer comes through the relay").await;
     }
 
     /// A bad path to the relay, losing a third of its packets for five
@@ -4616,12 +4616,11 @@ mod socket_tests {
     /// doing what it says. A session carrying video hears dozens of packets
     /// a second, and the same loss never silences it for a second.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_lossy_relay_path_is_not_left() {
         let mut r = behind().await;
         let (_host_reading, _host_tiles, host_sees) = viewing_of(&id('c'), &r.host.origin, Some("m"));
         host_sees.more(30, "the host saw no video from m").await;
-        routed_through(&r.host.origin, &camera_path("m"), hop_of(&r.relay.origin), "the host never had m through the relay").await;
+        routed(&r.host.origin, &camera_path("m"), Through::Relay, "the host never had m through the relay").await;
         left_the_relay(&mut r.m);
         left_the_relay(&mut r.v);
         let (_watching, lost) = retractions(&r.relay.origin, &camera_path("m"));
@@ -4659,7 +4658,6 @@ mod socket_tests {
     /// the host's stays fast; before that, neither is. Nothing here is a
     /// bound on time: each wait is for a state, with a deadline far past it.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_slow_relay_path_is_judged_sluggish_and_a_clean_one_is_not() {
         let r = behind().await;
         let host = health::Node::Host(id('c'));
@@ -4703,11 +4701,10 @@ mod socket_tests {
     /// How long the relay below gives its sessions once it says it is going.
     const DRAIN: Duration = Duration::from_secs(3);
 
-    /// A relay that says it is going away, as relay 0.17 does when it is
-    /// stopped: our media moves to the host while the relay still serves,
-    /// so the viewer sees no gap across the relay's deadline.
+    /// A relay that says it is going away, as ours does when it is stopped:
+    /// our media moves to the host while the relay still serves, so the
+    /// viewer sees no gap across the relay's deadline, and no withdrawal.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_relay_going_away_moves_our_media_before_it_closes() {
         let relay = Meeting::start().await;
         let host = hosted(relay.url()).await;
@@ -4720,7 +4717,7 @@ mod socket_tests {
         let (_reading, _tiles, arrivals) = viewing("v", &v.inbound);
         camera.turn_on();
         arrivals.more(30, "no video through the relay").await;
-        routed_through(&v.inbound, &camera_path("m"), hop_of(&relay.origin), "m never arrived through the relay").await;
+        routed(&v.inbound, &camera_path("m"), Through::Relay, "m never arrived through the relay").await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let (_watching, retracted) = retractions(&v.inbound, &camera_path("m"));
         let said = Instant::now();
@@ -4737,10 +4734,10 @@ mod socket_tests {
         // The relay closes at its deadline, the last withdrawal there is.
         past_the_grace(said + DRAIN).await;
         arrivals.more(10, "video stopped after the relay went").await;
+        eprintln!("going away: moved in {moved:?}, gap {gap:?}, {} withdrawals", count(&retracted));
         assert_eq!(arrivals.left(), 0, "the viewer's tile for m left");
-        eprintln!("going away: {} withdrawals", count(&retracted));
-        assert!(gap < Duration::from_secs(1), "video was gone {gap:?} across the relay going away");
-        eprintln!("going away: moved in {moved:?}, gap {gap:?}");
+        assert_eq!(count(&retracted), 0, "the viewer's path to m was withdrawn");
+        assert!(gap < SWITCH, "video was gone {gap:?} across the relay going away");
     }
 
     /// The host itself: its relay goes silent while its guests are heard,
@@ -4778,12 +4775,10 @@ mod socket_tests {
     /// The host goes while the relay carries everyone: the member's spare on
     /// it closes, and viewers, who never used it, see nothing change.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_host_that_stops_while_the_relay_carries_changes_nothing_for_viewers() {
         let mut w = moving().await;
         w.camera.turn_on();
         w.arrivals.more(30, "no video through the relay").await;
-        let relay_hop = hop_of(&w.room.relay.origin);
         let (_watching, retracted) = retractions(&w.v.inbound, &camera_path("m"));
         let stopped = Instant::now();
         drop(w.room._to_relay);
@@ -4792,8 +4787,7 @@ mod socket_tests {
         let gap = w.arrivals.longest_gap(stopped);
         assert_eq!(count(&retracted), 0, "the viewer lost m");
         assert!(gap < STEADY, "video was gone {gap:?} when an unused host stopped");
-        let route = route_within(&w.v.inbound, &camera_path("m")).await.expect("m is still there");
-        assert_eq!(last_hop(&route), Some(relay_hop), "{route:?}");
+        routed(&w.v.inbound, &camera_path("m"), Through::Relay, "m no longer comes through the relay").await;
     }
 
     /// Reads `path`'s video at `origin` for as long as it is there, asking
@@ -4874,13 +4868,12 @@ mod socket_tests {
     /// the spare was there all along.
     async fn nobody_pulls_the_spare_while_everything_is_healthy(relay: Meeting) {
         let room = bridged_to(relay).await;
-        let relay_hop = hop_of(&room.relay.origin);
         let _m = member_sending("m", room.targets(), client(), Arc::new(PeerStats::default()), crate::net::testing::relaying(), FRAME);
         let v = joined("v", room.targets(), client(), Arc::new(PeerStats::default()), crate::net::testing::relaying());
         let _v_reads = reading(&v.inbound, camera_path("m"));
         let _host_reads = reading(&room.host.origin, camera_path("m"));
-        routed_through(&v.inbound, &camera_path("m"), relay_hop, "v never had m through the relay").await;
-        routed_through(&room.host.origin, &camera_path("m"), relay_hop, "the host never had m through the relay").await;
+        routed(&v.inbound, &camera_path("m"), Through::Relay, "v never had m through the relay").await;
+        routed(&room.host.origin, &camera_path("m"), Through::Relay, "the host never had m through the relay").await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
         let spare = received(&room.host, Duration::from_secs(1)).await;
@@ -4889,41 +4882,26 @@ mod socket_tests {
         assert!(bridging < IDLE, "the host uploads {bridging} B/s to the relay with the relay up");
 
         room.relay.stop().await;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            if route_within(&room.host.origin, &camera_path("m")).await.is_some_and(|route| last_hop(&route) != Some(relay_hop)) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the host had no spare of m to fall back on");
-        }
+        routed(&room.host.origin, &camera_path("m"), Through::Host, "the host had no spare of m to fall back on").await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let carrying = received(&room.host, Duration::from_secs(1)).await;
         assert!(carrying > IDLE * 5, "the spare carried only {carrying} B/s once the relay was gone");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn nobody_pulls_the_spare_through_an_older_relay() {
-        nobody_pulls_the_spare_while_everything_is_healthy(Meeting::older().await).await;
-    }
 
     #[tokio::test(flavor = "multi_thread")]
-
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn nobody_pulls_the_spare_through_a_priced_relay() {
+    async fn nobody_pulls_the_spare_while_everything_is_healthy_on_a_lite07_relay() {
         nobody_pulls_the_spare_while_everything_is_healthy(Meeting::start().await).await;
     }
 
     /// The host itself, when the relay stops: a guest reading the host's own
-    /// video, and the host reading a member, both carry on with no leave. The
-    /// host needs no spare of its own (it offers on every session already);
-    /// what it reads of the member is bounced to the member's spare on it.
+    /// video, and the host reading a member, both carry on with no leave and
+    /// no withdrawal. The host needs no spare of its own (it offers on every
+    /// session already); what it reads of the member is carried across to
+    /// the member's spare on it.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn the_hosts_own_video_and_its_view_of_a_member_carry_on_when_the_relay_stops() {
         let room = bridged().await;
-        let relay_hop = hop_of(&room.relay.origin);
         let shared = room.host.origin.clone();
         let mut own = camera("h", &shared);
         let outbound = crate::net::testing::relaying();
@@ -4936,8 +4914,8 @@ mod socket_tests {
         theirs.turn_on();
         of_host.more(30, "no video from the host").await;
         of_member.more(30, "the host saw no video from m").await;
-        routed_through(&v.inbound, &camera_path("h"), relay_hop, "v never had the host through the relay").await;
-        routed_through(&shared, &camera_path("m"), relay_hop, "the host never had m through the relay").await;
+        routed(&v.inbound, &camera_path("h"), Through::Relay, "v never had the host through the relay").await;
+        routed(&shared, &camera_path("m"), Through::Relay, "the host never had m through the relay").await;
         let (_watching_host, host_left) = retractions(&v.inbound, &camera_path("h"));
         let (_watching_member, member_left) = retractions(&shared, &camera_path("m"));
 
@@ -4949,17 +4927,16 @@ mod socket_tests {
         past_the_grace(stopped + Duration::from_millis(500)).await;
         of_host.more(10, "the host's video stopped after the relay did").await;
         of_member.more(10, "the host's view of m stopped after the relay did").await;
-        assert_eq!(of_host.left(), 0, "the viewer's tile for the host left");
-        assert_eq!(of_member.left(), 0, "the host's tile for m left");
         eprintln!(
             "relay stopped under the host: host's video gap {host_gap:?}, its view of m {member_gap:?}, {} and {} withdrawals",
             count(&host_left),
             count(&member_left)
         );
-        // This stand-in host is not a join, so nothing asks its encoder for a
-        // keyframe: its own video waits out the group in flight.
-        assert!(host_gap < GROUP, "the host's video was gone {host_gap:?}");
-        assert!(member_gap < GROUP, "the host's view of m was gone {member_gap:?}");
+        assert_eq!(of_host.left(), 0, "the viewer's tile for the host left");
+        assert_eq!(of_member.left(), 0, "the host's tile for m left");
+        assert_eq!(count(&host_left) + count(&member_left), 0, "a path was withdrawn");
+        assert!(host_gap < SWITCH, "the host's video was gone {host_gap:?}");
+        assert!(member_gap < SWITCH, "the host's view of m was gone {member_gap:?}");
     }
 
     /// Hosting switched off and on again in the same call opens the room's
@@ -4967,7 +4944,7 @@ mod socket_tests {
     /// at most one accept loop is ever open, and a guest turned away by the
     /// switch is no longer counted as one.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
+    #[ignore = "counts guests by their hop, which a route no longer shows: rebuilt with the paths"]
     async fn hosting_switched_off_and_on_again_lets_guests_in_again() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use super::super::{Served, keep_hosting};
@@ -5695,7 +5672,6 @@ mod socket_tests {
     /// A host heard of after the call was moved to it: dialled once, free,
     /// not at the usual price and then again.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_host_heard_of_after_the_call_moved_to_it_is_dialled_once() {
         let room = bridged().await;
         let on_m = following();
@@ -6030,7 +6006,6 @@ mod socket_tests {
     /// backup and still sees everyone. It comes back: our media goes back to
     /// it once it has held, and everyone still sees everyone.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn when_the_main_relay_dies_the_call_goes_on_on_the_backup_and_comes_back() {
         let a = Meeting::start().await;
         let port = a.port;
@@ -6056,12 +6031,11 @@ mod socket_tests {
             member.sees_everyone(50, "not everyone was seen on the backup").await;
         }
 
-        let a_again = relay_again(port).await;
+        let _a_again = relay_again(port).await;
         until("someone's media never went back to the main relay", || all.iter().all(|member| member.local.sending() == Some(relay.clone()))).await;
         for member in all {
             member.sees_everyone(50, "not everyone was seen once the main relay was back").await;
         }
-        routed_through(&m.member.inbound, &camera_path("v"), hop_of(&a_again.origin), "v never came back through the main relay").await;
     }
 
     /// The main relay stops answering without a word (its path drops every

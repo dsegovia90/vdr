@@ -303,8 +303,9 @@ pub(in crate::net) struct Asking {
 /// out, less the one already being read.
 pub(in crate::net) struct Streams {
     following: Option<moq_net::origin::Following>,
-    /// The identity of the broadcast being read, and whether it is still
-    /// open, to tell the stream already read from a new one.
+    /// The broadcast being read before `follow` handed out anything, to
+    /// tell its first answer, the stream already being read, from a new
+    /// one. Every later answer is new: the library hands a stream out once.
     reading: Option<moq_net::broadcast::Consumer>,
 }
 
@@ -337,17 +338,16 @@ impl Streams {
         loop {
             match following.available().await {
                 Ok(Some(broadcast)) => {
-                    let same = self.reading.as_ref().is_some_and(|reading| {
+                    let same = self.reading.take().is_some_and(|reading| {
                         !reading.is_closed() && reading.info().identity.is_some() && reading.info().identity == broadcast.info().identity
                     });
                     if same {
                         continue;
                     }
-                    self.reading = Some(broadcast.clone());
                     return broadcast;
                 }
                 // Offline: the next one is whatever serves it next.
-                Ok(None) => {}
+                Ok(None) => self.reading = None,
                 Err(moq_net::Error::Closed) => return std::future::pending().await,
                 // A refusal: the library waits for the route to change
                 // before it asks again, so this does not spin.
@@ -356,10 +356,6 @@ impl Streams {
         }
     }
 
-    /// The broadcast being read is now `broadcast`.
-    pub(in crate::net) fn reading(&mut self, broadcast: &moq_net::broadcast::Consumer) {
-        self.reading = Some(broadcast.clone());
-    }
 }
 
 /// Follows `broadcast`'s catalog and plays what `reader` picks from it,
@@ -391,6 +387,9 @@ pub(in crate::net) async fn follow<R: Reader>(
     // The broadcast whose read just ended, when one did: how long to wait
     // before asking again depends on whether it has closed.
     let mut ended: Option<moq_net::broadcast::Consumer> = None;
+    // The broadcast last read, however its read ended: what is read again
+    // after the wait while it is open.
+    let mut last: Option<moq_net::broadcast::Consumer> = None;
     let mut quiet = Quiet::default();
     loop {
         let broadcast = match next.take() {
@@ -412,10 +411,10 @@ pub(in crate::net) async fn follow<R: Reader>(
                         reader.stopped();
                     }
                 }
-                match (fresh, ended) {
+                match (fresh, last.take().filter(|last| !last.is_closed())) {
                     (Some(fresh), _) => fresh,
-                    (None, Some(ended)) if !ended.is_closed() => ended,
-                    (None, _) => {
+                    (None, Some(last)) => last,
+                    (None, None) => {
                         let fresh = streams.next().await;
                         if held.is_some_and(|at| at <= tokio::time::Instant::now()) {
                             held = None;
@@ -428,10 +427,10 @@ pub(in crate::net) async fn follow<R: Reader>(
                 }
             }
         };
-        streams.reading(&broadcast);
         if asking.is_some() {
             overdue.began(tokio::time::Instant::now());
         }
+        last = Some(broadcast.clone());
         again.began();
         // The subscribe is waited on with the same patience as what it
         // brings: a route with nothing behind it can hold either.
