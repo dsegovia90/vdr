@@ -6399,15 +6399,23 @@ mod socket_tests {
     }
 
     /// A member offering its whole origin on every relay, as a host does on
-    /// each of its sessions: what reaches it one way is offered the other.
+    /// each of its sessions, and reading the whole room on it, as a host's
+    /// attendance loop does: what reaches it one way is offered the other.
+    /// Unread, its sessions would ask the relays for nothing and carry
+    /// nothing (`routes.rs` pins it).
     struct Bridge {
         connections: Vec<moq_tokio::Connecting>,
+        _reading: Abort,
     }
 
     fn bridge(relays: &[u16]) -> Bridge {
         let shared = crate::net::testing::relaying();
+        let reading = reading_the_room(&shared);
         let connections = relays.iter().map(|port| patient_client().with_publisher(shared.consume()).with_subscriber(shared.clone()).connect(at(*port))).collect();
-        Bridge { connections }
+        Bridge {
+            connections,
+            _reading: reading,
+        }
     }
 
     /// Every frame of `who`'s numbered camera a reader at `inbound` got, as

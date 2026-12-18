@@ -826,6 +826,37 @@ async fn a_host_passes_guests_on_only_as_a_proxy() {
     }
 }
 
+/// A client session on an origin of the default (local) link asks its
+/// peer to announce only what that origin's readers want, and nothing
+/// while nobody reads (moq-net's `discovery.rs`); one on a peer link asks
+/// for everything its scope reaches, at once. So a member bridging two
+/// relays with one proxying origin carries nothing between them unless
+/// something on it reads the room, as a host's attendance loop does, or
+/// its sessions are peer links.
+#[tokio::test]
+async fn a_bridge_asks_its_relays_only_for_what_it_reads() {
+    for (link, read) in [(Link::Local, false), (Link::Local, true), (Link::Peer, false)] {
+        let a = Relay::start().await;
+        let b = Relay::start().await;
+        let camera = camera();
+        let _publishing = established(client().with_publisher(&camera.outbound).connect(a.url())).await;
+        let bridge = relaying();
+        let _reading = read.then(|| {
+            let mut announced = bridge.consume().announced();
+            Task(tokio::spawn(async move { while announced.next().await.is_some() {} }))
+        });
+        let subscriber = bridge.clone().with_link(link);
+        let _to_a = established(client().with_publisher(bridge.consume()).with_subscriber(subscriber.clone()).connect(a.url())).await;
+        let _to_b = established(client().with_publisher(bridge.consume()).with_subscriber(subscriber).connect(b.url())).await;
+        let viewer = viewer(&[&b]).await;
+        let bridged = tokio::time::timeout(QUIET * 2, super::testing::served(&viewer.inbound.consume(), PATH)).await.ok().flatten().is_some();
+        assert_eq!(bridged, read || link == Link::Peer, "{link:?}, read: {read}");
+        if bridged {
+            Reader::follow(&viewer.inbound).frames(5).await;
+        }
+    }
+}
+
 /// A route names the session it came in on only where the session was
 /// given a peer or upstream handle of the origin, and then by the id the
 /// session assigned its peer. On a local handle, as the app's are now, it
@@ -1192,37 +1223,3 @@ async fn on_our_relay_a_sigterm_moves_one_identity_to_the_other_relay() {
     drop(b);
 }
 
-#[tokio::test]
-async fn debug_quiet_track_new_group_after_switch() {
-    const CATALOG: &str = "catalog.json";
-    for how in ["stop", "reprice", "reprice_back"] {
-        let identity = Identity::random();
-        let a = Relay::start().await;
-        let b = Relay::start().await;
-        let camera = camera();
-        let mut catalog = camera.route.broadcast().create_track(CATALOG, millis()).unwrap();
-        catalog.write_frame(moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), vec![1u8; 10])).unwrap();
-        let gate_a = Gate::offer(&camera, shared(&identity).with_cost(1));
-        let gate_b = Gate::offer(&camera, shared(&identity).with_cost(5));
-        let _p_a = gate_a.dial(&a).await;
-        let _p_b = gate_b.dial(&b).await;
-        let viewer = viewer(&[&a, &b]).await;
-        let broadcast = super::testing::served(&viewer.inbound.consume(), PATH).await.expect("resolved");
-        let mut sub = broadcast.track(CATALOG).unwrap().subscribe(None).await.unwrap();
-        let g = tokio::time::timeout(PATIENCE, sub.recv_group()).await;
-        eprintln!("{how}: first group {:?}", g.as_ref().map(|g| g.as_ref().map(|g| g.is_some())));
-        let mut routes = viewer.inbound.consume().routes();
-        settle(&mut routes, Duration::from_millis(200)).await;
-        let _keep;
-        match how {
-            "stop" => { a.stop().await; _keep = None; }
-            "reprice" => { gate_b.claim.set_cost(0).unwrap(); _keep = Some(a); }
-            _ => { gate_b.claim.set_cost(0).unwrap(); tokio::time::sleep(Duration::from_millis(500)).await; gate_b.claim.set_cost(9).unwrap(); _keep = Some(a); }
-        }
-        let ev = settle(&mut routes, Duration::from_millis(500)).await;
-        eprintln!("{how}: events {:?}", ev.iter().map(|(k, r)| (k, r.cost().value())).collect::<Vec<_>>());
-        catalog.write_frame(moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(2).unwrap(), vec![2u8; 10])).unwrap();
-        let g = tokio::time::timeout(Duration::from_secs(3), sub.recv_group()).await;
-        eprintln!("{how}: group after switch {:?}", g.as_ref().map(|g| g.as_ref().map(|g| g.is_some())));
-    }
-}

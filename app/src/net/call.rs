@@ -5700,8 +5700,12 @@ mod served_tests {
 
     /// A member hosting while in a relay room, as the app wires it: one
     /// origin for its session to the relay, for its guests and for its own
-    /// camera.
+    /// camera, read whole as its attendance loop reads it. Unread, its
+    /// session to the relay would ask the relay for nothing (a client on a
+    /// local link asks only for what its origin's readers want, moq-net's
+    /// `discovery.rs`), and carry nothing from it.
     struct Bridge {
+        _reading: Abort,
         _connection: moq_tokio::Connecting,
         _accepting: Abort,
         port: u16,
@@ -5725,8 +5729,11 @@ mod served_tests {
             .with_subscriber(shared.clone())
             .with_reconnect(false)
             .connect(url);
+        let mut announced = shared.consume().announced();
+        let reading = Abort(tokio::spawn(async move { while announced.next().await.is_some() {} }));
         let (accepting, port) = serving(shared.consume(), shared).await;
         Bridge {
+            _reading: reading,
             _connection: connection,
             _accepting: accepting,
             port,
@@ -5756,7 +5763,6 @@ mod served_tests {
     /// are gone everywhere: a route the host had offered back to the relay
     /// would keep them announced in a loop that never ends.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_hosting_member_bridges_its_guests_and_the_relay_room() {
         let relay = crate::net::testing::relaying();
         let (_relaying, relay_port) = serving(relay.consume(), relay.clone()).await;
@@ -5785,7 +5791,6 @@ mod served_tests {
     /// is exactly what the host offered; the relay's one route for a member
     /// is then that member's own.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn the_relay_is_offered_the_host_and_its_guests_and_no_reflection() {
         let relay = crate::net::testing::relaying();
         let (_members, members_port) = serving(relay.consume(), relay.clone()).await;
@@ -6300,9 +6305,11 @@ mod said_tests {
 
 #[cfg(test)]
 mod grace_tests {
-    //! The attendance loop across a withdrawal and the same announcement:
-    //! a change of route, never shown as a leave, with one set of readers
-    //! after it; and a withdrawal that does not come back, which is.
+    //! The attendance loop across another stream at someone's path (their
+    //! app restarted, a share published again): never shown as a leave,
+    //! with one set of readers on the stream serving the path; across a
+    //! withdrawal and the same announcement within the grace, which is no
+    //! leave either; and a withdrawal that does not come back, which is.
     use super::*;
     use super::super::grace::GRACE;
     use std::time::{Duration, Instant};
@@ -6387,7 +6394,13 @@ mod grace_tests {
     /// A broadcast at `path` with a catalog, announced, as a camera or a
     /// share is before it has video.
     fn offered(origin: &moq_net::origin::Producer, path: &str) -> (moq_net::broadcast::Producer, super::super::fresh::Catalog, moq_net::origin::Route) {
-        let route = origin.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
+        offered_at(origin, path, 0)
+    }
+
+    /// The same at `cost`: a cheaper stream takes the path from a dearer one
+    /// still there, as a newer one does from a copy left behind.
+    fn offered_at(origin: &moq_net::origin::Producer, path: &str, cost: u64) -> (moq_net::broadcast::Producer, super::super::fresh::Catalog, moq_net::origin::Route) {
+        let route = origin.route(path, moq_net::origin::RouteOptions::hidden().with_cost(cost)).unwrap();
         let mut broadcast = route.broadcast().clone();
         let catalog = super::super::fresh::catalog(&mut broadcast).unwrap();
         route.announce().unwrap();
@@ -6404,53 +6417,53 @@ mod grace_tests {
         }
     }
 
-    /// A broadcast published again at the same path while the old one is
-    /// up, twice in quick succession: what the call's readers see when the
-    /// library bounces the path, a relay's bounce and then a host's. No
-    /// leave, no second tile, and the old broadcasts are no longer read, so
-    /// one set of readers follows the newest.
-    async fn bounced_twice(path: &str, feed: Feed) {
+    /// Someone's broadcast published again at the same path while the old
+    /// one is still there, twice: what the call's readers see when someone
+    /// restarts their app before the relay has let their old session go, or
+    /// publishes a share again. The path stays listed, so the attendance loop
+    /// sees nothing; the readers follow the stream that serves it. No leave,
+    /// no second tile, and the old streams are no longer read.
+    async fn another_stream_twice(path: &str, feed: Feed) {
         let origin = moq_tokio::origin::spawn();
         let mut w = watching(&origin, true);
-        let first = offered(&origin, path);
+        let first = offered_at(&origin, path, 20);
         assert_eq!(w.next(Duration::from_secs(2)).await.0, Told::Joined(feed));
         read(&first.0, true, "the first broadcast was never read").await;
         let mut seen = origin.consume().announced();
         let event = tokio::time::timeout(Duration::from_secs(1), seen.next()).await.unwrap().unwrap();
         assert_eq!(crate::net::testing::listed(&event).map(|(_, present)| present), Some(true));
 
-        let second = offered(&origin, path);
-        let third = offered(&origin, path);
-        read(&first.0, false, "the first broadcast was still read after two bounces").await;
-        read(&second.0, false, "the second broadcast was still read after the next bounce").await;
-        read(&third.0, true, "the newest broadcast was never read").await;
-        assert_eq!(w.told(GRACE + Duration::from_millis(500)).await, Vec::new(), "a bounce was shown");
-        // The library did bounce the path: what the loop saw and did not show.
+        let second = offered_at(&origin, path, 10);
+        let third = offered_at(&origin, path, 0);
+        read(&third.0, true, "the newest stream was never read").await;
+        read(&first.0, false, "the first stream was still read after two others took the path").await;
+        read(&second.0, false, "the second stream was still read after the next took the path").await;
+        assert_eq!(w.told(GRACE + Duration::from_millis(500)).await, Vec::new(), "another stream was shown");
         let mut withdrawn = 0;
         while let Ok(Some(update)) = tokio::time::timeout(Duration::from_millis(100), seen.next()).await {
             withdrawn += usize::from(crate::net::testing::listed(&update).is_some_and(|(_, present)| !present));
         }
-        assert!(withdrawn >= 1, "the path was never withdrawn");
-        // Read still, or again: with no catalog written yet the readers ask
-        // again after their patience, and are briefly not reading.
-        read(&third.0, true, "the newest broadcast lost its readers").await;
-        assert!(!first.0.demand().wanted() && !second.0.demand().wanted(), "an old broadcast is read again");
+        assert_eq!(withdrawn, 0, "the path was withdrawn");
+        read(&third.0, true, "the newest stream lost its readers").await;
+        assert!(!first.0.demand().wanted() && !second.0.demand().wanted(), "an old stream is read again");
+
+        // The newest goes, and the next one there serves again: followed too.
+        drop(third);
+        read(&second.0, true, "the stream left serving the path was never read").await;
+        assert_eq!(w.told(GRACE + Duration::from_millis(500)).await, Vec::new(), "a stream going was shown");
     }
 
     #[tokio::test]
-
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn a_camera_bounced_twice_is_no_leave_and_one_reader() {
-        bounced_twice(&camera_path("them"), Feed::Camera).await;
+    async fn another_stream_of_a_camera_is_no_leave_and_one_reader() {
+        another_stream_twice(&camera_path("them"), Feed::Camera).await;
     }
 
     /// A share stopped and started again at once, or a source switched,
     /// publishes the screen again at the same path: the others keep its
     /// tile.
     #[tokio::test]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_share_published_again_is_no_leave_and_one_reader() {
-        bounced_twice(&screen_path("them"), Feed::Screen).await;
+        another_stream_twice(&screen_path("them"), Feed::Screen).await;
     }
 
     /// The same withdrawal with nothing announced after it is a leave, once
@@ -6487,7 +6500,12 @@ mod grace_tests {
 
     /// Someone's presence, saying `state`.
     fn present(origin: &moq_net::origin::Producer, id: &str) -> (moq_net::origin::Route, std::sync::Mutex<Said>) {
-        let control = origin.route(control_path(id), moq_net::origin::RouteOptions::hidden()).unwrap();
+        present_at(origin, id, 0)
+    }
+
+    /// The same at `cost`, as [`offered_at`].
+    fn present_at(origin: &moq_net::origin::Producer, id: &str, cost: u64) -> (moq_net::origin::Route, std::sync::Mutex<Said>) {
+        let control = origin.route(control_path(id), moq_net::origin::RouteOptions::hidden().with_cost(cost)).unwrap();
         let presence = std::sync::Mutex::new(Said::new(control.broadcast().create_track(PRESENCE, None).unwrap()));
         say(&presence, Presence::default());
         control.announce().unwrap();
@@ -6546,19 +6564,19 @@ mod grace_tests {
     }
 
     /// A call that is not a room ends when the other side goes, but not
-    /// when their presence is bounced: only once its grace runs out.
+    /// when their presence comes as another stream (their app restarted):
+    /// only once a withdrawal's grace runs out.
     #[tokio::test]
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn a_direct_call_survives_a_bounce_and_ends_on_a_leave() {
+    async fn a_direct_call_survives_another_stream_and_ends_on_a_leave() {
         let origin = moq_tokio::origin::spawn();
         let mut w = watching(&origin, false);
-        let (first, _said) = present(&origin, "them");
+        let (first, _said) = present_at(&origin, "them", 10);
         read(first.broadcast(), true, "their presence was never read").await;
-        let (second, _said_again) = present(&origin, "them");
-        read(first.broadcast(), false, "the old presence was still read").await;
+        let (second, _said_again) = present_at(&origin, "them", 0);
         read(second.broadcast(), true, "the new presence was never read").await;
+        read(first.broadcast(), false, "the old presence was still read").await;
         tokio::time::sleep(GRACE + Duration::from_millis(500)).await;
-        assert!(!w.hung_up(), "a bounce hung the call up");
+        assert!(!w.hung_up(), "another stream hung the call up");
 
         let withdrawn = Instant::now();
         drop(first);
@@ -6571,12 +6589,10 @@ mod grace_tests {
         assert!(withdrawn.elapsed() >= GRACE - Duration::from_millis(50));
     }
 
-    /// An invite heard before a bounce of the inviter's presence stands
-    /// after it: the reader of the ended broadcast, which drops the invite on
-    /// its way out, is gone before the new one hears it again.
+    /// An invite heard before their presence came as another stream stands
+    /// after it, each time the path goes to a new stream and back.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn an_invite_survives_a_bounce_of_its_presence() {
+    async fn an_invite_survives_another_stream_of_its_presence() {
         let origin = moq_tokio::origin::spawn();
         let w = watching(&origin, true);
         let inviting = Presence {
@@ -6588,7 +6604,7 @@ mod grace_tests {
             }],
             ..Presence::default()
         };
-        let (first, said) = present(&origin, "them");
+        let (first, said) = present_at(&origin, "them", 10);
         say(&said, inviting.clone());
         let invited = |w: &Watching| w.local.invites().contains_key("them");
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -6597,30 +6613,32 @@ mod grace_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         for _ in 0..5 {
-            let (again, said_again) = present(&origin, "them");
+            let (again, said_again) = present_at(&origin, "them", 0);
             say(&said_again, inviting.clone());
-            read(first.broadcast(), false, "the old presence was still read").await;
             read(again.broadcast(), true, "the new presence was never read").await;
+            read(first.broadcast(), false, "the old presence was still read").await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(invited(&w), "a bounce dropped the invite");
+            assert!(invited(&w), "another stream dropped the invite");
             drop(again);
             drop(said_again);
+            read(first.broadcast(), true, "the presence left serving the path was never read again").await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(invited(&w), "going back to the first stream dropped the invite");
         }
         drop(first);
     }
 
-    /// After a goodbye, a bounce of their camera does not undo it: the last
-    /// withdrawal is still a leave at once. And once nothing of theirs is
-    /// left, the goodbye is forgotten, so a return with the same key is
-    /// graced like anyone's.
+    /// After a goodbye, another stream of their camera does not undo it:
+    /// the last withdrawal is still a leave at once. And once nothing of
+    /// theirs is left, the goodbye is forgotten, so a return with the same
+    /// key is graced like anyone's.
     #[tokio::test]
-    #[ignore = "rewritten with the move to moq 0.22"]
-    async fn a_goodbye_outlasts_a_bounce_and_is_forgotten_once_they_are_gone() {
+    async fn a_goodbye_outlasts_another_stream_and_is_forgotten_once_they_are_gone() {
         let origin = moq_tokio::origin::spawn();
         let mut w = watching(&origin, true);
         let (control, presence) = present(&origin, "them");
         read(control.broadcast(), true, "their presence was never read").await;
-        let camera = offered(&origin, &camera_path("them"));
+        let camera = offered_at(&origin, &camera_path("them"), 10);
         assert_eq!(w.next(Duration::from_secs(2)).await.0, Told::Joined(Feed::Camera));
         say(
             &presence,
@@ -6630,9 +6648,8 @@ mod grace_tests {
             },
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
-        // Bounced after the goodbye: shown as it comes, since they are going.
-        let again = offered(&origin, &camera_path("them"));
-        read(&again.0, true, "the bounced camera was never read").await;
+        let again = offered_at(&origin, &camera_path("them"), 0);
+        read(&again.0, true, "the new camera stream was never read").await;
         let _ = w.told(Duration::from_millis(200)).await;
         let withdrawn = Instant::now();
         drop(camera);
@@ -6660,7 +6677,7 @@ mod grace_tests {
     /// otherwise go on through whatever carried it before, an older relay
     /// included.
     #[tokio::test]
-    #[ignore = "rewritten with the move to moq 0.22"]
+    #[ignore = "reads routes.json, rebuilt with the paths: a new stream of their presence is not followed by the routes reader yet"]
     async fn a_bounce_reads_their_routes_again() {
         let origin = moq_tokio::origin::spawn();
         let w = watching(&origin, true);
