@@ -899,6 +899,28 @@ impl Offer {
     }
 }
 
+/// How long a session that has never been up waits before it is dialled
+/// again, when nothing else of the join is up: `None` once it has been up,
+/// or once the wait would end past `budget` since it was first dialled, and
+/// it then ends as before.
+///
+/// moq-tokio 0.22 never retries a first dial (read in its `connection.rs`,
+/// `Connecting`: "is never retried ... call `Client::connect` again"), where
+/// 0.19 retried it within the call's retry budget. Without this, a relay
+/// that is briefly unreachable as the join starts ends the join at once.
+/// The waits are moq-net's own reconnect backoff (1 s doubling to 5 s, read
+/// in its `reconnect.rs`), as a dropped session is redialled. A refusal is
+/// not an ending, so it still fails at once.
+pub(super) fn first_dial_again(joined: bool, attempts: u32, since: Duration, budget: Duration) -> Option<Duration> {
+    if joined {
+        return None;
+    }
+    let backoff = moq_net::reconnect::Backoff::default();
+    let grown = backoff.initial.saturating_mul(backoff.multiplier.max(1).saturating_pow(attempts));
+    let wait = backoff.max.map_or(grown, |max| grown.min(max));
+    (since + wait <= budget).then_some(wait)
+}
+
 /// What one offer of ours is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
@@ -927,6 +949,39 @@ enum Event {
     Down,
     Ended(String),
     Refused(String),
+}
+
+/// Which of a connection's sessions the set has been told of, so a drop the
+/// monitor folded away is still said.
+///
+/// moq-tokio's `Monitor::state_changed` gives the latest phase, not every one
+/// (read in moq-tokio 0.22.3's `connection.rs`, `poll_state`): a session that
+/// drops and comes back between two reads shows as one more `Connected`, its
+/// `connects` moved on. Said as a second `Live`, the set would never know its
+/// routes went and came back, so no keyframe would be asked for.
+#[derive(Debug, Default)]
+pub(super) struct Returns {
+    /// `connects` as of the last `Connected` said.
+    connects: u64,
+    /// Whether the set was last told this session is up.
+    up: bool,
+}
+
+impl Returns {
+    /// A `Connected` with `connects` sessions so far: whether a drop went
+    /// unsaid before it, so `Down` must be said ahead of `Live`.
+    pub(super) fn connected(&mut self, connects: u64) -> bool {
+        let missed = self.up && connects > self.connects;
+        self.connects = connects;
+        self.up = true;
+        missed
+    }
+
+    /// A phase that already told the set the session is not simply up
+    /// (dropped or migrating), so the next `Connected` is expected.
+    pub(super) fn left(&mut self) {
+        self.up = false;
+    }
 }
 
 /// Everything [`join`] needs, named rather than positional.
@@ -1007,6 +1062,13 @@ struct Member {
     free: bool,
     /// Its session's last few seconds, for judging its node. Measured only.
     health: health::Window,
+    /// When it was first dialled, from which a first dial's retries are
+    /// budgeted ([`first_dial_again`]).
+    born: Instant,
+    /// How many times its first dial has been tried again.
+    first_dials: u32,
+    /// When a first dial that failed is tried again, while `Redialling`.
+    retry_at: Option<Instant>,
 }
 
 impl Member {
@@ -1028,6 +1090,9 @@ impl Member {
             door_noted: false,
             free: false,
             health: health::Window::default(),
+            born: Instant::now(),
+            first_dials: 0,
+            retry_at: None,
             target,
         }
     }
@@ -1423,6 +1488,7 @@ pub(super) fn join(args: Join) -> Peer {
                 // watched here; one that does is `Migrating`.
                 let mut going: Option<moq_net::goaway::Consumer> = None;
                 let mut revision = 0;
+                let mut returns = Returns::default();
                 let monitor = connection.monitor();
                 loop {
                     let watched = going.clone();
@@ -1448,33 +1514,39 @@ pub(super) fn join(args: Join) -> Peer {
                     };
                     // The latest phase, not every one: `state_changed`
                     // coalesces, so a drop and a reconnect between two reads
-                    // arrive as one `Connected`.
+                    // arrive as one `Connected`, which `returns` tells apart
+                    // by `connects`.
                     match observed.map(|observed| {
                         revision = observed.revision;
-                        observed.phase
+                        (observed.connects, observed.phase)
                     }) {
-                        Ok(moq_tokio::connection::Phase::Connected { version, .. }) => {
+                        Ok((connects, moq_tokio::connection::Phase::Connected { version, .. })) => {
                             if let Some(refusals) = refusals.as_mut() {
                                 refusals.connected(Instant::now());
                             }
                             let priced = carries_price(version);
                             // Established by now, so this resolves at once.
                             going = connection.clone().await.ok().and_then(|live| live.draining());
+                            if returns.connected(connects) {
+                                say(Event::Down);
+                            }
                             say(Event::Live { priced });
                         }
-                        Ok(moq_tokio::connection::Phase::Migrating { .. }) => {
+                        Ok((_, moq_tokio::connection::Phase::Migrating { .. })) => {
                             going = None;
+                            returns.left();
                             say(Event::Draining);
                         }
-                        Ok(moq_tokio::connection::Phase::Disconnected { .. }) => {
+                        Ok((_, moq_tokio::connection::Phase::Disconnected { .. })) => {
                             going = None;
+                            returns.left();
                             if refusals.as_mut().is_some_and(|refusals| refusals.dropped(Instant::now())) {
                                 say(Event::Refused(TURNED_AWAY.to_string()));
                                 return;
                             }
                             say(Event::Down);
                         }
-                        Ok(moq_tokio::connection::Phase::Closed { failure: Some(error), .. }) | Err(error) => {
+                        Ok((_, moq_tokio::connection::Phase::Closed { failure: Some(error), .. })) | Err(error) => {
                             let error = format!("{error:#}");
                             say(if is_refusal(&error) { Event::Refused(error) } else { Event::Ended(error) });
                             return;
@@ -1589,12 +1661,24 @@ pub(super) fn join(args: Join) -> Peer {
                                 member.state = State::Redialling;
                             }
                             Event::Ended(error) => {
+                                let again = if elsewhere {
+                                    None
+                                } else {
+                                    first_dial_again(member.joined, member.first_dials, member.born.elapsed(), super::RETRY_BUDGET)
+                                };
                                 member.give_up(error);
-                                match (member.target.relay_like(), elsewhere) {
-                                    (true, true) => tracing::warn!("{} is unreachable; trying again in 15s", spoken(member)),
-                                    (false, true) => tracing::info!("{} is unreachable; trying again in 15s", spoken(member)),
-                                    (true, false) => tracing::warn!("{} is unreachable", spoken(member)),
-                                    (false, false) => tracing::info!("{} is unreachable", spoken(member)),
+                                match (again, member.target.relay_like(), elsewhere) {
+                                    (Some(wait), ..) => {
+                                        // Still trying, so the join goes on.
+                                        member.first_dials += 1;
+                                        member.state = State::Redialling;
+                                        member.retry_at = Some(Instant::now() + wait);
+                                        tracing::warn!("{} is unreachable; trying again in {}s", spoken(member), wait.as_secs());
+                                    }
+                                    (None, true, true) => tracing::warn!("{} is unreachable; trying again in 15s", spoken(member)),
+                                    (None, false, true) => tracing::info!("{} is unreachable; trying again in 15s", spoken(member)),
+                                    (None, true, false) => tracing::warn!("{} is unreachable", spoken(member)),
+                                    (None, false, false) => tracing::info!("{} is unreachable", spoken(member)),
                                 }
                             }
                             Event::Refused(error) => {
@@ -1670,6 +1754,17 @@ pub(super) fn join(args: Join) -> Peer {
                 let errors: Vec<Option<String>> = members.iter().map(|member| member.error.clone()).collect();
                 if let Some(error) = ended(&states, serving, &errors) {
                     return error;
+                }
+
+                // A first dial that failed with nothing else up, when its wait
+                // is over (`first_dial_again`).
+                for (index, member) in members.iter_mut().enumerate() {
+                    if member.state == State::Redialling && member.retry_at.is_some_and(|at| now >= at) {
+                        member.retry_at = None;
+                        member.state = State::Dialing;
+                        member.free = chosen == Some(index);
+                        member.session = Some(dial(index, member, member.free));
+                    }
                 }
 
                 // A session that gave up is dialled again while the call goes
@@ -2054,6 +2149,35 @@ mod tests {
             id: id(c),
             door: DOOR.to_string(),
         }
+    }
+
+    /// moq-net's backoff, until the budget runs out; never for a session
+    /// that has been up, whose redials are the library's.
+    #[test]
+    fn a_first_dial_is_tried_again_on_the_backoff_until_the_budget() {
+        let budget = Duration::from_secs(30);
+        let secs = Duration::from_secs;
+        let waits: Vec<Option<Duration>> = (0..5).map(|attempts| first_dial_again(false, attempts, Duration::ZERO, budget)).collect();
+        assert_eq!(waits, [Some(secs(1)), Some(secs(2)), Some(secs(4)), Some(secs(5)), Some(secs(5))]);
+        assert_eq!(first_dial_again(false, 20, Duration::ZERO, budget), Some(secs(5)), "capped, never overflowing");
+        assert_eq!(first_dial_again(false, 4, secs(25), budget), Some(secs(5)), "ends exactly at the budget");
+        assert_eq!(first_dial_again(false, 4, secs(26), budget), None, "past the budget it ends");
+        assert_eq!(first_dial_again(true, 0, Duration::ZERO, budget), None, "it has been up");
+    }
+
+    /// A drop and a return folded into one `Connected` is said as both; a
+    /// drop already said, a migration, or the first connect is not said again.
+    #[test]
+    fn a_return_the_monitor_folded_into_one_connect_is_said_as_a_drop_first() {
+        let mut returns = Returns::default();
+        assert!(!returns.connected(1), "the first connect");
+        assert!(!returns.connected(1), "the same session, another revision");
+        assert!(returns.connected(2), "dropped and back between two reads");
+        returns.left();
+        assert!(!returns.connected(3), "the drop was said");
+        returns.left();
+        assert!(!returns.connected(4), "after a migration");
+        assert!(returns.connected(6), "folded again");
     }
 
     fn relay() -> url::Url {
@@ -2911,6 +3035,32 @@ mod socket_tests {
         .expect("a status saying where we are")
     }
 
+    /// A relay down as the join starts, with nothing else to join through,
+    /// is joined once it comes up. moq-tokio's first dial keeps trying for
+    /// its own connect timeout (observed: 30 s against a refused local port,
+    /// `moqt` and `http` alike), so this holds without our redials too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_down_at_join_that_comes_up_soon_is_joined() {
+        let down = Reserved::new();
+        let mut m = member("m", vec![relay_at(down.url())]);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended with its first dial");
+        let relay = Meeting::on(down.release(), crate::net::testing::relaying()).await;
+        becomes(&relay.origin, &camera_path("m"), true).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended");
+    }
+
+    /// A first dial that fails at once (here an address nothing can be sent
+    /// to), with nothing else to join through, is dialled again on the
+    /// backoff rather than ending the join, until the budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_dial_that_fails_at_once_does_not_end_the_join() {
+        let mut m = member("m", vec![relay_at("moqt://127.0.0.1:0/team".parse().unwrap())]);
+        // Past the first dial and two redials (1 s, then 2 s later).
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended with a first dial");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_is_down_at_join_does_not_hold_up_a_host() {
         let host = Meeting::start().await;
@@ -3372,8 +3522,11 @@ mod socket_tests {
         )));
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        // Dropped unfinished, which ends the track with an error for its
-        // readers while the broadcast stays announced.
+        // Dropped unfinished while read, which ends the track with
+        // `Error::Dropped` for its readers while the broadcast stays
+        // announced: a track created upfront is never asked for again, only
+        // one a request handler served is (read in moq-net 0.22.3's
+        // `model/track.rs`, `Alive`'s drop and `drop_wanted`).
         drop(first);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let chooser = following();
@@ -5212,10 +5365,12 @@ mod socket_tests {
 
     /// Every join now goes through the set, the relay alone when no hosts
     /// are known. What the relay is offered by such a join, beside a join
-    /// wired as one was before: the same broadcasts at the same price, each
-    /// naming its publisher first, and one hop longer, the gate's.
+    /// wired as one was before: the same broadcasts, nothing else, at the
+    /// same price. That each names its publisher first and is one hop longer,
+    /// the gate's, is not checked: moq-net 0.22 keeps a route's hop chain to
+    /// itself (`RouteInfo::hops` is crate-private).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_join_of_the_relay_alone_offers_it_what_a_plain_join_did_one_gate_hop_apart() {
+    async fn a_join_of_the_relay_alone_offers_it_the_same_broadcasts_at_the_same_price_as_a_plain_join() {
         let relay = Meeting::older().await;
         let through_set = crate::net::testing::relaying();
         let _set = member_from("s", vec![relay_at(relay.url())], client(), Arc::new(PeerStats::default()), through_set.clone());
@@ -5240,8 +5395,6 @@ mod socket_tests {
         assert_eq!(paths, [p.clone(), s.clone()]);
         let by_set = route_within(&relay.origin, &s).await.expect("the set's route");
         let by_plain = route_within(&relay.origin, &p).await.expect("the plain route");
-        // The first hop and the chain's length were read off the route,
-        // which moq-net no longer shows: what is left is the price.
         let _ = (&through_set, &plain);
         assert_eq!(by_set.cost(), by_plain.cost(), "{by_set:?} beside {by_plain:?}");
     }

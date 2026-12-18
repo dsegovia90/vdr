@@ -101,6 +101,9 @@ struct Mic {
     keep_open: bool,
     device: Option<String>,
     publication: Option<encode::Publication>,
+    /// A call is up and its microphone could not be published, so nothing
+    /// we say is sent: the button must not look as though it is.
+    unpublished: bool,
 }
 
 impl Mic {
@@ -136,6 +139,7 @@ impl Default for Mic {
             keep_open: false,
             device: None,
             publication: None,
+            unpublished: false,
         }
     }
 }
@@ -351,7 +355,7 @@ impl Controls {
             return MicStatus::Idle;
         };
         let Some(publication) = mic.publication.as_ref() else {
-            return MicStatus::Idle;
+            return if mic.unpublished { MicStatus::Failed } else { MicStatus::Idle };
         };
         // Kept open, a muted publication is live, but muted is what it is.
         if !mic.enabled && mic.keep_open {
@@ -377,6 +381,15 @@ impl Controls {
         // caller's on moq-audio 0.22: nothing to move here.
         mic.apply(&publication);
         mic.publication = Some(publication);
+    }
+
+    /// Record that the call now starting could not publish the microphone
+    /// (not `--no-audio`, which is a choice), so [`status`](Self::status)
+    /// says so until the call ends instead of reading as idle.
+    pub(crate) fn attach_failed(&self) {
+        if let Ok(mut mic) = self.mic.lock() {
+            mic.unpublished = true;
+        }
     }
 
     /// Choose an output by the id [`devices`](super::devices) reports, or
@@ -470,6 +483,7 @@ impl Controls {
     pub(crate) fn detach(&self) {
         if let Ok(mut mic) = self.mic.lock() {
             mic.publication = None;
+            mic.unpublished = false;
         }
         if let Ok(mut output) = self.output.lock() {
             output.engine = None;
@@ -1167,6 +1181,19 @@ mod tests {
     #[test]
     fn loudness_of_nothing_is_zero_rather_than_a_division_by_zero() {
         assert_eq!(loudness(&[]), 0.0);
+    }
+
+    /// A call whose microphone could not be published reads as a problem,
+    /// not as idle, for that call only.
+    #[test]
+    fn a_microphone_that_could_not_be_published_reads_as_failed_until_the_call_ends() {
+        let controls = Controls::default();
+        assert_eq!(controls.status(), MicStatus::Idle);
+        controls.attach_failed();
+        assert_eq!(controls.status(), MicStatus::Failed);
+        assert!(controls.status().is_error());
+        controls.detach();
+        assert_eq!(controls.status(), MicStatus::Idle);
     }
 }
 

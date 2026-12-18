@@ -555,7 +555,13 @@ pub fn use_remote() -> Remote {
         local.set_connection_report(saved.connection_report_on());
         // Whether we host the rooms we join: read by each join as it starts,
         // and by a join that started with it on for as long as it lasts.
-        local.set_host_rooms(saved.hosts_rooms() || crate::args::Args::get().host_rooms);
+        // Not while this build cannot accept members (`iroh_stub::hosting`),
+        // which says so once here.
+        let hosting = saved.hosts_rooms() || crate::args::Args::get().host_rooms;
+        if hosting && !iroh_stub::hosting(hosting) {
+            tracing::info!("not hosting rooms: {}", iroh_stub::UNSUPPORTED);
+        }
+        local.set_host_rooms(iroh_stub::hosting(hosting));
         // Whether we follow moves of the call; the Topology tab changes it.
         local.set_move_calls(saved.moves_calls() || crate::args::Args::get().move_calls);
         // Whether tiles show the way each video arrives; the Topology tab

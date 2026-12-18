@@ -117,9 +117,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # and never on the host (`cargo tree -i wgpu@29.0.4` prints nothing).
 #
 # All of the moq crates move together, so they are named by minor version and
-# the lock file holds the exact releases; a crate we carry a patch for is
-# pinned exactly instead. Moving any of them is a change of its own, never a
-# bare `cargo update`. `async` is the poll-based handles' `Future` wrappers,
+# the lock file holds the exact releases. None of them is patched; should one
+# need a patch again, pin it exactly. Moving any of them is a change of its
+# own, never a bare `cargo update`. `async` is the poll-based handles' `Future` wrappers,
 # which everything here awaits.
 moq-net   = { version = "0.22", default-features = false, features = ["async"] }
 moq-mux   = { version = "0.22", default-features = false }

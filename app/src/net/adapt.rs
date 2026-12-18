@@ -1369,14 +1369,17 @@ mod tests {
         assert_eq!(64_000 + follows.unwrap() + link.camera.camera_floor(), 2_000_000);
 
         // Nobody watching the share: it claims nothing, the camera has it all.
-        // moq-net 0.22 still reports the share a slice then, the one it would
-        // get back, where 0.3 reported none; so only the camera is checked.
         drop(share_sub);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while link.camera.slice() != Some(1_936_000) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(link.camera.slice(), Some(1_936_000));
+        // Yet the share still reads a slice, the one it would get back were
+        // it watched again, without claiming it (moq-net 0.22's
+        // `Reservation`; 0.3 reported none). So the share's loop no longer
+        // sees "nobody is watching" as no slice.
+        assert_eq!(share_lane.slice(), Some(1_936_000));
     }
 
     fn kbps(kbps: u64) -> Option<Rate> {

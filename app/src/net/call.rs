@@ -964,7 +964,9 @@ impl Presence {
         Self {
             state: State::Here,
             camera: local.camera_on(),
-            mic: local.mic_on(),
+            // Off while this build cannot send it at all, so the room is not
+            // told of a microphone nobody can hear.
+            mic: local.mic_on() && audio::MICROPHONE_SENT,
             clock: local.clock(),
             room: local.room(),
             requests: local.requests(),
@@ -1476,7 +1478,11 @@ async fn run(
                     .map(|canceller| Abort(tokio::spawn(audio::report_aec(canceller, Some(metrics.clone())))));
             }
             Err(_) if no_audio => {}
-            Err(error) => tracing::warn!("[audio] the microphone is not being published: {error}"),
+            Err(error) => {
+                tracing::warn!("[audio] the microphone is not being published: {error}");
+                // So the button says so, rather than looking live.
+                controls.attach_failed();
+            }
         }
         // The camera broadcast likewise, once its catalog and the microphone's
         // track exist. Its video track is not here yet; see the encode thread.
@@ -1512,7 +1518,9 @@ async fn run(
         // the wiring; once wired, a shared join follows it both ways for the
         // rest of the attempt (`keep_hosting`), and one wired apart says why
         // switching on waits for the next join.
-        let host_rooms = local.host_rooms();
+        // Through `iroh_stub::hosting` as well, so no join is wired as a host
+        // while nobody can connect to one, whatever set the switch.
+        let host_rooms = crate::net::iroh_stub::hosting(local.host_rooms());
         // Where the last call was moved says nothing about this one.
         local.forget_moves();
         let shared = shares_origin(&peering, host_rooms);
@@ -4949,12 +4957,32 @@ mod presence_tests {
         assert_eq!(older.name.as_deref(), Some("Ada"));
     }
 
+    /// The button's intent is kept, but the room hears the microphone is off
+    /// while this build sends none. Goes with `MICROPHONE_SENT`.
+    /// With the switch on, a join is wired apart while nobody can connect
+    /// to a host: no shared origin, no door to note for the next join.
+    #[test]
+    fn a_join_is_not_wired_as_a_host_while_nobody_can_connect() {
+        let join = Peering::Join(url::Url::parse("https://relay.example/room").unwrap());
+        let shared = shares_origin(&join, crate::net::iroh_stub::hosting(true));
+        assert!(!shared);
+        assert_eq!(wired(&join, shared), Wired::Apart);
+    }
+
+    #[test]
+    fn a_microphone_this_build_cannot_send_is_said_off() {
+        let local = crate::net::PeerStats::default();
+        assert!(local.mic_on());
+        assert!(!Presence::here(&local).mic);
+    }
+
     #[test]
     fn an_older_peer_reads_a_document_that_says_where_we_send() {
         let json = serde_json::to_string(&Presence::here(&woven())).unwrap();
         let heard: Unwoven = serde_json::from_str(&json).unwrap();
         assert_eq!(heard.name.as_deref(), Some("Ada"));
-        assert!(heard.camera && heard.mic);
+        assert!(heard.camera);
+        assert_eq!(heard.mic, super::audio::MICROPHONE_SENT);
     }
 
     #[test]
