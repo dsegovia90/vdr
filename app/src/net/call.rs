@@ -306,7 +306,8 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
                 };
                 revision = observation.revision;
                 match observation.phase {
-                    moq_tokio::connection::Phase::Connected { .. } => {
+                    moq_tokio::connection::Phase::Connected { version, .. } => {
+                        tracing::info!("session to {label} up, speaking {version}");
                         // With one peer, the first connect is the
                         // subscriber's to report: it arrives when the peer's
                         // video does. In a room the session itself is the

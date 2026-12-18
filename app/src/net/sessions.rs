@@ -1490,6 +1490,7 @@ pub(super) fn join(args: Join) -> Peer {
             let monitor = connection.monitor();
             let events = events.clone();
             let generation = member.generation;
+            let label = redacted(&member.target.url);
             let running = Abort(tokio::spawn(async move {
                 let say = |event| {
                     let _ = events.unbounded_send((index, generation, event));
@@ -1532,6 +1533,7 @@ pub(super) fn join(args: Join) -> Peer {
                         (observed.connects, observed.phase)
                     }) {
                         Ok((connects, moq_tokio::connection::Phase::Connected { version, .. })) => {
+                            tracing::info!("session to {label} up, speaking {version}");
                             let priced = carries_price(version);
                             // Established by now, so this resolves at once.
                             going = connection.clone().await.ok().and_then(|live| live.draining());
