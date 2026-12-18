@@ -42,7 +42,7 @@ local room="dev": (run "--relay http://localhost:4443/" + room)
 # Our relay (relay/) on localhost:4443, self-signed, anonymous; docs/testing.md.
 relay port="4443":
     cd {{app}} && cargo build --release -p vdr-relay
-    RUST_LOG=info {{app}}/target/release/vdr-relay {{justfile_directory()}}/relay/localhost.toml --listen '[::]:{{port}}' --web-http-listen '[::]:{{port}}' --p2p-key {{justfile_directory()}}/relay/dev.key
+    RUST_LOG=info "${CARGO_TARGET_DIR:-{{app}}/target}/release/vdr-relay" {{justfile_directory()}}/relay/localhost.toml --listen '[::]:{{port}}' --web-http-listen '[::]:{{port}}' --p2p-key {{justfile_directory()}}/relay/dev.key
 
 # Lints and unit tests. CI runs the same, with clippy warnings as errors.
 check:
