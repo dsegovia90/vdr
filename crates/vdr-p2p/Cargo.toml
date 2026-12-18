@@ -30,4 +30,9 @@ tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# `tests/moq_tokio.rs`: these sessions under moq-tokio's client and server, through its
+# custom-transport hook (the app's patched copy, by the workspace's `[patch]`). A test
+# dependency only, so the relay can take this crate without moq-tokio.
+moq-tokio = { version = "=0.22.3", default-features = false }
+url = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
