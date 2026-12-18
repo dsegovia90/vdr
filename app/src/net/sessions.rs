@@ -779,37 +779,37 @@ pub(super) fn ended(states: &[State], hosting: bool, errors: &[Option<String>]) 
     )
 }
 
-/// What one session offers of ours: an origin of its own, whose offers name
-/// our publishing identity first, so every route to us still names one
-/// publisher.
+/// What one session offers of ours: an origin of its own, with a claim on
+/// each of our paths, priced for that session alone.
 ///
-/// **Each gate is a hop of its own, after ours**: a route to us reads
-/// `[us, this gate, …]`, not `[us, …]`. Withdrawing an offer from a session
-/// that stays up is an explicit unannounce, and the library takes one as the
-/// sender giving the path up: at the far side, every route whose chain names
-/// the sender goes stale until the sender announces it again. Were the sender
-/// us, that would be every route to us, the relay's included, and a host we
-/// moved off would lose us for good the moment our offer left it, though we
-/// were on the relay it also holds. With a gate of its own as the sender, only
-/// the routes through that gate go.
+/// **A gate per session, because a price is per session.** A session
+/// publishes one whole origin, so offering our media on some sessions and
+/// not others, and at the carrier's price on one and the spare's on
+/// another, takes an origin per session; [`Offer::reprice`] then moves our
+/// media between sessions in place (`Claim::set_cost`), with no withdrawal.
 ///
-/// The price: a session's split horizon hides only what came through its own
-/// gate, so our broadcasts now reach our inbound back through whoever bridges
-/// them. Only their announcements: `attend` passes over our own paths before
-/// asking for anything, and nothing reads our inbound into a gate.
+/// **Every gate offers each broadcast under its one identity**: the one
+/// its route on the outbound origin was given (minted when the camera,
+/// control or screen route was made, fixed for its life). So all our ways
+/// in are one stream to the library, which switches a reader from one to
+/// another in place, with no new broadcast and no withdrawal of the path
+/// (`routes.rs` pins it: about 30 ms on a carrier dying, nothing on a
+/// reprice). Two identities on one path are two streams instead: a switch
+/// between them restarts every reader, and a reader left on the old one
+/// keeps its session uploading. A broadcast made again at the same path (a
+/// share stopped and started) has a new identity, as it must: its groups
+/// count from zero again, and one identity promises readers one key space.
+///
+/// Our broadcasts reach our inbound back through whoever bridges them: a
+/// session's split horizon hides only what came through its own gate. Only
+/// their announcements: `attend` passes over our own paths before asking
+/// for anything, and nothing reads our inbound into a gate.
 pub(super) struct Gate {
     pub(super) origin: moq_net::origin::Producer,
 }
 
 impl Gate {
     pub(super) fn new(outbound: &moq_net::origin::Producer) -> Self {
-        // A route no longer carries a chain of hops we can seed with our own,
-        // so the gate is simply an origin of its own. Each claim it makes
-        // has an identity of its own too: two gates offering one path are
-        // two identities, and a switch between them restarts every reader
-        // (it bounces the path, as before). Whether gates should share one
-        // identity per path, which would make such a switch invisible on
-        // moq-lite-07, is open.
         let _ = outbound;
         Self {
             origin: moq_tokio::origin::spawn(),
@@ -818,56 +818,65 @@ impl Gate {
 
     /// Offers everything we publish under `me/` through this gate at `price`,
     /// as it is announced, until the returned offer is dropped: our camera,
-    /// our control broadcast, and a shared screen when there is one.
+    /// our control broadcast, and a shared screen when there is one. Each
+    /// under its outbound route's identity, so every gate offers one stream.
     pub(super) fn offer(&self, outbound: &moq_net::origin::Producer, me: &str, price: u64) -> Offer {
         let gate = self.origin.clone();
         let source = outbound.consume();
         let ours = format!("{me}/");
         let (pricing, mut priced) = tokio::sync::watch::channel(price);
         let serving = Abort(tokio::spawn(async move {
-            let mut announced = source.announced();
-            // Each path's claim, and what serves it. Dropping both withdraws
-            // the offer; the claim itself is shared so it can be re-priced.
-            let mut offered: std::collections::HashMap<String, (Arc<moq_net::origin::Claim>, Abort)> =
+            let mut routes = source.routes();
+            // Each path's claim, the identity it names, and what serves it.
+            // Dropping both withdraws the offer; the claim itself is shared
+            // so it can be re-priced.
+            let mut offered: std::collections::HashMap<String, (moq_net::Identity, Arc<moq_net::origin::Claim>, Abort)> =
                 std::collections::HashMap::new();
             loop {
                 tokio::select! {
-                    update = announced.next() => {
-                        let Some(update) = update else { return };
-                        let (update, present) = match update {
-                            moq_net::announce::Event::Present(update) => (update, true),
-                            moq_net::announce::Event::Absent(update) => (update, false),
-                            _ => continue,
-                        };
-                        let path = update.prefix.as_str().to_string();
+                    event = routes.next() => {
+                        let Some(event) = event else { return };
+                        let path = event.announce.prefix.as_str().to_string();
                         if !path.starts_with(&ours) {
                             continue;
                         }
-                        if present {
-                            let options = moq_net::origin::RouteOptions::default().with_cost(*priced.borrow());
-                            let claim = match gate.claim(path.as_str(), options) {
-                                Ok(claim) => Arc::new(claim),
-                                Err(error) => {
-                                    tracing::warn!("could not offer {path}: {error:#}");
-                                    continue;
-                                }
-                            };
-                            let handler = claim.clone();
-                            let source = source.clone();
-                            let served = path.clone();
-                            let serving = Abort(tokio::spawn(async move {
-                                // Ends once the claim is withdrawn.
-                                while let Some(request) = handler.requested().await {
-                                    match source.request(served.as_str(), None).await {
-                                        Ok(broadcast) => request.serve(broadcast),
-                                        Err(error) => request.reject(error),
-                                    }
-                                }
-                            }));
-                            offered.insert(path, (claim, serving));
-                        } else {
+                        let gone = matches!(event.kind, moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline);
+                        if gone {
                             offered.remove(&path);
+                            continue;
                         }
+                        let identity = event.announce.route.identity().clone();
+                        // A re-price or a change of availability on the
+                        // outbound route is nothing to a gate.
+                        if offered.get(&path).is_some_and(|(held, ..)| *held == identity) {
+                            continue;
+                        }
+                        let options = moq_net::origin::RouteOptions::default()
+                            .with_cost(*priced.borrow())
+                            .with_identity(identity.clone(), 0);
+                        let claim = match gate.claim(path.as_str(), options) {
+                            Ok(claim) => Arc::new(claim),
+                            Err(error) => {
+                                tracing::warn!("could not offer {path}: {error:#}");
+                                continue;
+                            }
+                        };
+                        let handler = claim.clone();
+                        let source = source.clone();
+                        let served = path.clone();
+                        let pinned = identity.clone();
+                        let serving = Abort(tokio::spawn(async move {
+                            // Ends once the claim is withdrawn. Pinned, so the
+                            // claim serves only the stream it names.
+                            while let Some(request) = handler.requested().await {
+                                match source.request(served.as_str(), pinned.clone()).await {
+                                    Ok(broadcast) => request.serve(broadcast),
+                                    Err(error) => request.reject(error),
+                                }
+                            }
+                        }));
+                        // Made before the old one, if any, is dropped here.
+                        offered.insert(path, (identity, claim, serving));
                     }
                     changed = priced.changed() => {
                         // The offer was dropped: so is this, and every route
@@ -877,7 +886,7 @@ impl Gate {
                         }
                         // In place, at another price (`Claim::set_cost`).
                         let at = *priced.borrow_and_update();
-                        for (path, (claim, _)) in &offered {
+                        for (path, (_, claim, _)) in &offered {
                             if let Err(error) = claim.set_cost(at) {
                                 tracing::warn!("could not re-price {path}: {error:#}");
                             }
