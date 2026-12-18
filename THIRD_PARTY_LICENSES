@@ -9170,7 +9170,7 @@ MIT License (MIT)
 Used by:
   const-oid 0.10.2  https://github.com/RustCrypto/formats
   cpufeatures 0.3.1  https://github.com/RustCrypto/utils
-  der 0.8.1  https://github.com/RustCrypto/formats
+  der 0.8.3  https://github.com/RustCrypto/formats
   pkcs8 0.11.0  https://github.com/RustCrypto/formats
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -9344,7 +9344,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  spki 0.8.0  https://github.com/RustCrypto/formats
+  spki 0.8.1  https://github.com/RustCrypto/formats
 
 Copyright (c) 2021-2026 The RustCrypto Project Developers
 
@@ -9738,7 +9738,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  hyper-util 0.1.20  https://github.com/hyperium/hyper-util
+  hyper-util 0.1.22  https://github.com/hyperium/hyper-util
 
 Copyright (c) 2023-2025 Sean McArthur
 

@@ -1,0 +1,49 @@
+[package]
+name = "vdr-relay"
+version = "0.1.0"
+authors = ["Daniel Segovia <segoarce90@gmail.com>"]
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "The relay vdr rooms meet on: moq-relay with a peer-to-peer listener beside its own"
+publish = false
+# Not in the app's packages, so not in `THIRD_PARTY_LICENSES` (which covers the app's
+# graph alone, as `just notices` generates it). Its graph adds one licence the app's
+# lacks, BSL-1.0 (`xxhash-rust`, through `notify`), which is permissive. A build of it
+# handed to others needs its own notice file, from the same `about.toml` with BSL-1.0
+# accepted.
+#
+# A member of the app's workspace, so it builds against the app's lock file, its
+# patched moq-tokio and its target folder: `cargo build -p vdr-relay` from `app/`.
+workspace = "../app"
+
+[[bin]]
+name = "vdr-relay"
+path = "src/main.rs"
+
+[dependencies]
+# The relay itself, as a library: every listener, auth, the cluster and the drain
+# are upstream's. Named by minor version like the other moq crates; the lock file
+# holds the release.
+moq-relay = { version = "0.22", default-features = false }
+# Its peer-to-peer sessions arrive as moq-tokio requests through the custom
+# transport hook in the app's patched copy (the workspace's `[patch]`), so they
+# are admitted exactly as a QUIC or WebSocket session is. Pinned exactly because
+# it is patched.
+moq-tokio = { version = "=0.22.3", default-features = false }
+moq-net = { version = "0.22", default-features = false }
+vdr-p2p = { path = "../crates/vdr-p2p" }
+# The command line: the relay's own flags flattened into ours, as upstream
+# documents for an embedder. The version moq-relay uses, so the derive matches.
+usage-rs = { version = "7.3", features = ["config"] }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+tracing = "0.1"
+
+[dev-dependencies]
+# Public prefixes, and an auth server in process (`serve`) with a throwaway key whose
+# tokens the tests sign, as `moq auth serve` and `moq auth sign` do.
+moq-auth = { version = "0.22", features = ["async", "serve"] }
+kio = { version = "0.7", default-features = false, features = ["async"] }
+bytes = "1"
+url = "2"

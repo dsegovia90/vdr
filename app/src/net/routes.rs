@@ -1083,3 +1083,111 @@ async fn a_quiet_track_still_answers_a_later_reader_after_a_switch() {
     let again = super::testing::served(&viewer.inbound.consume(), PATH).await.expect("resolved again");
     let _third = read(again).await;
 }
+
+/// Our relay's binary (`VDR_TEST_RELAY_BIN`, a `vdr-relay`), open to every
+/// path, on a loopback port: QUIC alone, which `moqt://` dials.
+struct Binary {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl Binary {
+    fn start(port: u16) -> Option<Binary> {
+        let bin = std::env::var("VDR_TEST_RELAY_BIN").ok()?;
+        let dir = std::env::temp_dir().join(format!("vdr-routes-relay-{port}"));
+        std::fs::create_dir_all(&dir).ok()?;
+        let log = std::fs::File::create(dir.join("relay.log")).ok()?;
+        let child = std::process::Command::new(bin)
+            .args(["--listen", &format!("127.0.0.1:{port}"), "--listen-tls-generate", "localhost", "--auth-public", ""])
+            .env("RUST_LOG", "info")
+            .stdout(log.try_clone().ok()?)
+            .stderr(log)
+            .spawn()
+            .ok()?;
+        Some(Binary { child, port })
+    }
+
+    fn url(&self) -> url::Url {
+        at(self.port)
+    }
+
+    /// SIGTERM: the relay drains its sessions with a GOAWAY, then exits.
+    fn term(&self) {
+        let _ = std::process::Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status();
+    }
+
+    /// Waits up to `within` for the process to end.
+    async fn exited(&mut self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+}
+
+impl Drop for Binary {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One identity offered on two of our relays, the cheaper carrying, and a
+/// viewer on both; then the carrying relay gets SIGTERM, which drains it
+/// with a GOAWAY and an exit once its sessions leave or its window (10 s)
+/// ends (moq-relay's own handling, read in its `relay.rs` and
+/// `shutdown.rs`). Pinned: the reader is handed no new broadcast and never
+/// goes offline, and the upload moves to the other relay. The figures are
+/// printed; on a debug build on loopback, over three runs, the route moved
+/// once, the longest gap was 30 to 110 ms, and the relay exited only at its
+/// 10 s deadline: each client redials it on every GOAWAY (which names no
+/// address, so "reconnect to me"), is admitted while the drain still holds
+/// sessions, and is told to go again, about once a second, so it never
+/// empties early. Needs `VDR_TEST_RELAY_BIN` (a `vdr-relay`); run with `--ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn on_our_relay_a_sigterm_moves_one_identity_to_the_other_relay() {
+    let (Some(mut a), Some(b)) = (Binary::start(15670), Binary::start(15671)) else {
+        eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+        return;
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let identity = Identity::random();
+    let camera = camera();
+    let gate_a = Gate::offer(&camera, shared(&identity).with_cost(1));
+    let gate_b = Gate::offer(&camera, shared(&identity).with_cost(5));
+    let p_a = established(client().with_publisher(&gate_a.origin).connect(a.url())).await;
+    let p_b = established(client().with_publisher(&gate_b.origin).connect(b.url())).await;
+    let inbound = relaying();
+    let _on_a = established(client().with_subscriber(inbound.clone()).connect(a.url())).await;
+    let _on_b = established(client().with_subscriber(inbound.clone()).connect(b.url())).await;
+    let mut routes = inbound.consume().routes();
+    let mut reader = Reader::follow(&inbound);
+    reader.frames(10).await;
+    settle(&mut routes, Duration::from_millis(300)).await;
+    carried_by(&p_a, &p_b, 0).await;
+
+    let told = Instant::now();
+    a.term();
+    let exited = a.exited(Duration::from_secs(15)).await;
+    let exit = told.elapsed();
+    let events = settle(&mut routes, Duration::from_millis(500)).await;
+    reader.frames(25).await;
+    let broadcasts = reader.broadcasts(told);
+    let offlines = reader.offlines(told);
+    let gap = reader.longest_gap(told);
+    let after = uploads(&p_a, &p_b).await;
+    eprintln!(
+        "SIGTERM on the carrying relay: exited {exited} after {exit:?}; route events {:?}; broadcasts {broadcasts}, offlines {offlines}, longest gap {gap:?}; uploads after (a, b) {after:?} B/s",
+        events.iter().map(|(kind, route)| (kind, route.cost().value())).collect::<Vec<_>>()
+    );
+    assert!(exited, "the relay did not exit within 15 s of SIGTERM");
+    assert_eq!(broadcasts, 0, "follow handed out a new broadcast");
+    assert_eq!(offlines, 0, "the path went offline");
+    assert_eq!(carrier(after), Some(1), "the upload did not move to the other relay");
+    drop(b);
+}

@@ -1270,15 +1270,6 @@ async fn run(
             });
             continue;
         }
-        // Refused here, before anything is opened, rather than failing
-        // partway in: the window stays usable for a room that works.
-        if matches!(&peering, Peering::Join(url) if super::p2p::refused_relay(url)) {
-            tracing::warn!("refusing an iroh:// relay link: {}", super::p2p::NO_IROH_RELAYS);
-            ending = Some(RemoteStatus::Failed {
-                error: super::p2p::NO_IROH_RELAYS.to_string(),
-            });
-            continue;
-        }
 
         report(RemoteStatus::Preparing);
         transcripts.begin(transcript_room(&peering));

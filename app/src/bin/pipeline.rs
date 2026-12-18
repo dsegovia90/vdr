@@ -190,10 +190,10 @@ async fn run(
             println!("via relay {url}");
             let url: url::Url = url.parse().context("--relay must be a URL")?;
 
-            // http(s) relays only: no relay takes an `iroh://` session on
-            // this version yet (the app refuses such links too, in
-            // `net/p2p.rs`), and a hosted room wants a call, not this.
-            anyhow::ensure!(url.scheme() != "iroh", "iroh:// relay links do not work in this version yet; use an http(s) relay");
+            // http(s) relays only: this tool has no peer-to-peer endpoint
+            // to dial an `iroh://` relay with, and a hosted room wants a
+            // call, not this.
+            anyhow::ensure!(url.scheme() != "iroh", "this tool dials http(s) relays only; use the relay's http(s) address");
             let client_config = moq_tokio::client::Config::default();
             let client = client_config.init()?;
 

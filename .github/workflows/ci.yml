@@ -72,7 +72,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/tailwindcss"
           "$RUNNER_TEMP/tailwindcss" --input tailwind.css --output assets/tailwind.css
 
-      # `--workspace`: the app and the crates beside it (`crates/vdr-p2p`).
+      # `--workspace`: the app and the crates beside it (`crates/vdr-p2p`, and the
+      # relay in `relay/`, whose tests run it in process).
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
