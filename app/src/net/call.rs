@@ -1518,7 +1518,9 @@ async fn run(
         // the wiring; once wired, a shared join follows it both ways for the
         // rest of the attempt (`keep_hosting`), and one wired apart says why
         // switching on waits for the next join.
-        let host_rooms = local.host_rooms();
+        // Through `iroh_stub::hosting` as well, so no join is wired as a host
+        // while nobody can connect to one, whatever set the switch.
+        let host_rooms = crate::net::iroh_stub::hosting(local.host_rooms());
         // Where the last call was moved says nothing about this one.
         local.forget_moves();
         let shared = shares_origin(&peering, host_rooms);
@@ -4957,6 +4959,16 @@ mod presence_tests {
 
     /// The button's intent is kept, but the room hears the microphone is off
     /// while this build sends none. Goes with `MICROPHONE_SENT`.
+    /// With the switch on, a join is wired apart while nobody can connect
+    /// to a host: no shared origin, no door to note for the next join.
+    #[test]
+    fn a_join_is_not_wired_as_a_host_while_nobody_can_connect() {
+        let join = Peering::Join(url::Url::parse("https://relay.example/room").unwrap());
+        let shared = shares_origin(&join, crate::net::iroh_stub::hosting(true));
+        assert!(!shared);
+        assert_eq!(wired(&join, shared), Wired::Apart);
+    }
+
     #[test]
     fn a_microphone_this_build_cannot_send_is_said_off() {
         let local = crate::net::PeerStats::default();

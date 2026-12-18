@@ -20,6 +20,20 @@ use std::str::FromStr as _;
 pub(crate) const UNSUPPORTED: &str =
     "direct calls, hosting and iroh:// rooms are not available in this build yet; join an http(s) room";
 
+/// Whether members can connect to us, which hosting a room needs: they reach
+/// a host by endpoint id, over iroh, so not until the transport exists. The
+/// one place that says so: hosting is read through [`hosting`], and the
+/// Topology tab's switch is disabled from this.
+pub(crate) const ACCEPTS: bool = false;
+
+/// The hosting switch as this build can honour it. The saved choice is left
+/// as it is, so it takes effect again once [`ACCEPTS`] does; until then a
+/// join is wired exactly as with hosting off, never as a host that turns
+/// every member away.
+pub(crate) fn hosting(wanted: bool) -> bool {
+    wanted && ACCEPTS
+}
+
 /// Our identity. Binds nothing.
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
@@ -188,5 +202,13 @@ mod tests {
         };
         assert_eq!(endpoint.dial().unwrap_err(), UNSUPPORTED);
         assert_eq!(endpoint.accept().unwrap_err(), UNSUPPORTED);
+    }
+
+    /// Goes with `ACCEPTS`: while nothing can be accepted, the switch never
+    /// turns hosting on.
+    #[test]
+    fn hosting_is_off_while_nobody_can_connect() {
+        assert!(!hosting(true));
+        assert!(!hosting(false));
     }
 }
