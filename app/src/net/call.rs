@@ -66,7 +66,7 @@ use crate::args::Peering;
 use super::Metrics;
 use super::follow;
 use super::forwarded::Forwarded;
-use super::metrics::{Ask, Clock, Counts, FpsMeter, Path, PeerStats, Request, classify};
+use super::metrics::{Ask, Clock, FpsMeter, Path, PeerStats, Request, classify};
 use super::quality::{self, Link, Seen};
 use crate::audio::Controls;
 use crate::transcribe::file::Transcripts;
@@ -125,11 +125,8 @@ struct Peer {
 ///
 /// From the endpoint's byte counters: see [`Path`] for why
 /// those and not the connection's paths, and for the relay-trickle caveat.
-async fn watch_path(endpoint: crate::net::iroh_stub::Endpoint, metrics: Arc<Metrics>) {
-    // No iroh endpoint is bound yet (`iroh_stub`), so there are no socket
-    // counters to read: every second reads as quiet and no path is shown.
-    let _ = &endpoint;
-    let read = || Counts { direct: 0, relay: 0 };
+async fn watch_path(p2p: super::p2p::P2p, metrics: Arc<Metrics>) {
+    let read = || p2p.traffic();
     let mut prev = read();
     let mut shown = Path::Unknown;
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -199,7 +196,8 @@ impl Drop for Summarise {
 /// Everything [`connect`] needs, named rather than positional.
 struct Connect<'a> {
     config: &'a moq_tokio::client::Config,
-    endpoint: &'a crate::net::iroh_stub::Endpoint,
+    /// Where `iroh://` URLs are dialled.
+    p2p: &'a super::p2p::P2p,
     outbound: &'a moq_net::origin::Producer,
     inbound: moq_net::origin::Producer,
     /// A peer's `iroh://<id>`, or a relay's room URL.
@@ -260,7 +258,7 @@ impl Keyframes {
 fn connect(args: Connect<'_>) -> Result<Peer, String> {
     let Connect {
         config,
-        endpoint,
+        p2p,
         outbound,
         inbound,
         url,
@@ -269,17 +267,7 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
         status,
         keyframe,
     } = args;
-    // moq-tokio no longer dials iroh, and ours is not built yet. The call
-    // refuses an iroh peer before it gets here (`needs_iroh`); this is the
-    // same refusal for anything that does not.
-    if url.scheme() == "iroh" {
-        endpoint.dial()?;
-    }
-    let client = config
-        .clone()
-        .init()
-        .map_err(|error| format!("could not build a client: {error:#}"))?;
-    let mut refusals = Refusals::for_url(&url);
+    let client = p2p.client(config)?;
     // A `Connecting`: dropping it cancels the dial, so the future below owns
     // it. Its first dial is never retried (only an established session
     // reconnects), so a relay that is down at join fails the join at once,
@@ -325,9 +313,6 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
                         // news, since nobody else may be there yet.
                         let bounced = connected && observation.connects > connects;
                         connects = observation.connects;
-                        if let Some(refusals) = refusals.as_mut() {
-                            refusals.connected(std::time::Instant::now());
-                        }
                         if bounced {
                             tracing::info!("reconnected to {label}");
                             keyframe.ask();
@@ -347,15 +332,11 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
                         connected = true;
                     }
                     moq_tokio::connection::Phase::Disconnected { .. } => {
-                        if refusals.as_mut().is_some_and(|refusals| refusals.dropped(std::time::Instant::now())) {
-                            tracing::warn!("{label} turned us away: the session ended as it began, twice");
-                            return TURNED_AWAY.to_string();
-                        }
                         tracing::warn!("the session dropped; redialling {label}");
                         let _ = status.unbounded_send(RemoteStatus::Reconnecting);
                     }
                     moq_tokio::connection::Phase::Closed { failure, .. } => {
-                        return failure.map_or_else(|| "closed".to_string(), |error| format!("{error:#}"));
+                        return failure.map_or_else(|| "closed".to_string(), |error| ending(&error));
                     }
                     // Connecting and Migrating are not news we act on, and
                     // `Phase` is non-exhaustive: a variant added upstream is
@@ -371,71 +352,28 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
 
 /// How a session that was turned away ends, in place of the transport's
 /// words; [`explain`] says it to the person.
-const TURNED_AWAY: &str = "turned away: the session ended as soon as it began";
+const TURNED_AWAY: &str = "turned away: the room refused this link";
 
-/// How briefly a session must last to look turned away: the stack's own bar
-/// for a session that counts as healthy, its first backoff delay.
-const BRIEF: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// **A heuristic for a refusal over iroh**, where the stack cannot see one.
+/// A session's final error as the call keeps it: [`TURNED_AWAY`] for a
+/// refusal, which no redial changes, the transport's words otherwise.
 ///
-/// A host that turns a guest away closes the session with the protocol's
-/// "unauthorized" code, which the client is meant to treat as final. Over raw
-/// QUIC it does. Over iroh the code is lost on the way up (web-transport-iroh
-/// 0.7 reports any application close as a bare connection error), so the
-/// client takes the refusal for a drop and redials it for the whole retry
-/// budget: thirty seconds of "reconnected" and "dropped" before a failure that
-/// never says refused.
-///
-/// So this reads the shape instead: the session came up (the host is there
-/// and answered) and ended within [`BRIEF`], twice running. **What it can
-/// misread**: a host that crashes or quits within a second of accepting us,
-/// twice, or a link that dies the instant it forms, twice; either way that
-/// host was not going to carry a call. A session that lasted is never counted,
-/// and one that lasts resets the count. Only for `iroh://`: every other
-/// transport reports the code, and the stack's own answer is better than this.
-#[derive(Debug, Default)]
-pub(super) struct Refusals {
-    since: Option<std::time::Instant>,
-    brief: u8,
-}
-
-impl Refusals {
-    /// The rule for sessions to `url`: `None` where the stack sees refusals.
-    pub(super) fn for_url(url: &url::Url) -> Option<Self> {
-        (url.scheme() == "iroh").then(Self::default)
-    }
-
-    pub(super) fn connected(&mut self, now: std::time::Instant) {
-        self.since = Some(now);
-    }
-
-    /// Whether this drop makes the session one that was turned away.
-    pub(super) fn dropped(&mut self, now: std::time::Instant) -> bool {
-        match self.since.take() {
-            Some(since) if now.duration_since(since) < BRIEF => self.brief += 1,
-            Some(_) => self.brief = 0,
-            // A drop without a connection is not a session that began.
-            None => {}
-        }
-        self.brief >= 2
-    }
-}
-
-/// Whether a call can only be made over iroh, which this build cannot do yet
-/// (`iroh_stub`): a direct call either way, hosting, or an `iroh://` room.
-fn needs_iroh(peering: &Peering) -> bool {
-    match peering {
-        Peering::Dial(_) | Peering::Listen | Peering::Host(_) => true,
-        Peering::Join(url) => url.scheme() == "iroh",
-        Peering::Loopback | Peering::Idle => false,
+/// **A refusal arrives with its code** on moq-lite-07, peer to peer as over
+/// QUIC: a host's wrong door or a relay's bad token is the first dial's
+/// error, or the monitor's closed phase, as `unauthorized` (seen in
+/// `vdr-p2p`'s moq-tokio tests and this module's own). Read from the error's
+/// kind, not its text, which moq-tokio words differently per transport.
+pub(super) fn ending(error: &moq_tokio::Error) -> String {
+    if error.connect_error().is_some() || error.is_auth() {
+        TURNED_AWAY.to_string()
+    } else {
+        format!("{error:#}")
     }
 }
 
 /// Everything [`serve`] needs, named rather than positional.
 struct Serve<'a> {
-    config: &'a moq_tokio::client::Config,
-    endpoint: &'a crate::net::iroh_stub::Endpoint,
+    /// Where peers reach us.
+    p2p: &'a super::p2p::P2p,
     /// What every accepted session is offered.
     publisher: moq_net::origin::Consumer,
     /// Where every accepted session's broadcasts land.
@@ -466,8 +404,7 @@ async fn serve(
     args: Serve<'_>,
 ) -> Result<(Abort, futures_channel::mpsc::UnboundedReceiver<bool>), String> {
     let Serve {
-        config,
-        endpoint,
+        p2p,
         publisher,
         subscriber,
         door,
@@ -477,32 +414,39 @@ async fn serve(
         guests,
         heard,
     } = args;
-    let mut server_config = moq_tokio::server::Config::default();
-    server_config.listen.bind = Some(moq_tokio::listen::Bind::Addr(
-        std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
-    ));
-    server_config.listen.tls.generate = vec!["localhost".to_string()];
-    server_config.quic = config.quic.clone();
-    // Guests reach us by endpoint id, over iroh, which moq-tokio no longer
-    // serves and ours is not built yet. A plain QUIC listener nobody can
-    // find would look like hosting while nobody could come in, so serving
-    // is refused instead.
-    endpoint.accept()?;
-    // The origins stay on the server rather than moving to each request:
-    // `accept` attaches them.
-    server_config.publisher = Some(publisher);
-    server_config.subscriber = Some(subscriber);
-    let server = server_config
-        .init()
-        .map_err(|error| format!("could not build a server: {error:#}"))?
-        .bind()
-        .await
-        .map_err(|error| format!("could not listen: {error:#}"))?;
-    Ok(accept(server, door, estimates, metrics, forwarded, guests, heard))
+    // The origins go on the server, so every accepted session gets them, as
+    // a socket listener's config gave them before. Only moq-lite-07, the one
+    // version the endpoint negotiates, with the accept deadline a listener
+    // has by default.
+    let server = moq_net::Server::new()
+        .with_versions(vdr_p2p::lite_07().into())
+        .with_timeout(Some(super::p2p::IDLE_TIMEOUT))
+        .with_publisher(publisher)
+        .with_subscriber(subscriber);
+    Ok(accept(p2p.serve(server), door, estimates, metrics, forwarded, guests, heard))
 }
 
-/// The accept loop, apart from the server it runs on so it can be driven over
-/// a plain local socket as well as iroh.
+/// Where the accept loop takes its sessions from: our endpoint in the app, a
+/// plain local socket in the tests. Both yield the same request.
+pub(super) trait Requests: Send + 'static {
+    /// The next session to admit, or `None` once nothing more can arrive.
+    fn next(&mut self) -> impl Future<Output = Option<moq_tokio::server::Request>> + Send;
+}
+
+impl Requests for moq_tokio::Listener {
+    fn next(&mut self) -> impl Future<Output = Option<moq_tokio::server::Request>> + Send {
+        async move { self.accept().await.ok() }
+    }
+}
+
+impl Requests for super::p2p::Requests {
+    fn next(&mut self) -> impl Future<Output = Option<moq_tokio::server::Request>> + Send {
+        super::p2p::Requests::next(self)
+    }
+}
+
+/// The accept loop, apart from where its sessions come from so it can be
+/// driven over a plain local socket as well as our endpoint.
 ///
 /// **Our own accept loop, rather than `serve_both`.** That convenience method
 /// is exactly this loop, plus a private helper that does `request.ok()` and
@@ -516,7 +460,7 @@ async fn serve(
 /// underneath, serving its origins to whoever was still on the line. Held in a
 /// `JoinSet` here, they end with the loop, and with the call.
 fn accept(
-    mut server: moq_tokio::Listener,
+    mut server: impl Requests,
     door: Option<door::Hosting>,
     estimates: Option<Arc<adapt::Estimates>>,
     metrics: Arc<Metrics>,
@@ -531,8 +475,8 @@ fn accept(
         // parked on the server, and a loop that dropped its accept to do
         // something else could lose exactly the reconnection being waited
         // for. Finished sessions are reaped as each new one arrives instead.
-        // An error is the listener's transport gone, which ends the loop.
-        while let Ok(request) = server.accept().await {
+        // `None` is the listener's transport gone, which ends the loop.
+        while let Some(request) = server.next().await {
             while sessions.try_join_next().is_some() {}
             // Checked before accepting, so someone turned away never sees
             // the room: not who is in it, not a frame. Which check failed is
@@ -1145,43 +1089,19 @@ const REPORT_EVERY: u32 = 120;
 ///
 /// The stack's own default is 30 seconds, which suits a publisher feeding a
 /// relay and does not suit a call: **it is the entire delay before anything on
-/// screen changes**, because iroh exposes no keep-alive knob and nothing else
-/// ends a session whose peer has gone quiet. Ten seconds of nothing is already
-/// a broken call to the person watching it, and redialling an endpoint iroh
-/// already knows is cheap.
-///
-/// Set on the endpoint rather than on a connection, so both roles share it.
+/// screen changes**, because nothing else ends a session whose peer has gone
+/// quiet. Ten seconds of nothing is already a broken call to the person
+/// watching it. Peer to peer it is the endpoint's ([`super::p2p::IDLE_TIMEOUT`],
+/// which says why it is no shorter); this is the same figure for the QUIC
+/// sessions to a relay.
 ///
 /// The opposite error is real -- declaring a congested link dead when it would
 /// have recovered on its own -- so if that shows up this number goes back up
 /// rather than the reconnection coming out.
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const IDLE_TIMEOUT: std::time::Duration = super::p2p::IDLE_TIMEOUT;
 
 /// How long to keep redialling a dropped peer before giving up on the call.
 const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Which secret key the endpoint comes up with, and therefore who we are.
-///
-/// Three answers, in order. `--secret` is forwarded into `IROH_SECRET` by
-/// `args`; moq-tokio reads its own `MOQ_IROH_SECRET`, so the two are bridged
-/// here rather than teaching `args` a second variable. `--ephemeral` is `None`,
-/// a throwaway key, which is what every launch used to be. Otherwise a **path**,
-/// which moq-tokio generates into on first use and reads back afterwards
-/// (hex parses as a key, anything else is treated as a file) -- so our id
-/// outlives the process and a key someone wrote down still dials.
-///
-/// The one hazard is two instances on one machine picking up the same file and
-/// being the same endpoint. That is what `--ephemeral` is for, and what the
-/// self-dial check below catches when nobody remembered.
-fn identity() -> Option<String> {
-    if let Ok(secret) = std::env::var("IROH_SECRET") {
-        return Some(secret);
-    }
-    if crate::args::Args::get().ephemeral {
-        return None;
-    }
-    crate::settings::identity_path().map(|path| path.to_string_lossy().into_owned())
-}
 
 /// Retry pacing for the dialling side.
 ///
@@ -1284,21 +1204,11 @@ async fn run(
 
     let mut client_config = moq_tokio::client::Config::default();
     client_config.connect.backoff = backoff();
-    // Read by `bind` below and applied to the endpoint's transport config, which
-    // is what makes it symmetric: the listener shares this endpoint and so
-    // inherits the same timeout without a config of its own.
+    // For sessions to a relay; our endpoint has the same timeout of its own.
     client_config.quic.idle_timeout = Some(IDLE_TIMEOUT.into());
-    let iroh = crate::net::iroh_stub::Config {
-        enabled: Some(true),
-        secret: identity(),
-    };
-    let endpoint = iroh
-        .bind(&client_config.quic)
-        .await
-        .map_err(|error| format!("could not bind an endpoint: {error:#}"))?
-        .ok_or_else(|| "iroh disabled -- unreachable, we set enabled".to_string())?;
+    let p2p = super::p2p::P2p::bind(super::p2p::Setup::app()).await?;
 
-    let me = endpoint.id();
+    let me = p2p.id();
     // Logged as well as shown, because this is the string the other side needs
     // and a window is a poor place to copy from.
     tracing::info!("our endpoint id: {me}");
@@ -1361,10 +1271,10 @@ async fn run(
         }
         // Refused here, before anything is opened, rather than failing
         // partway in: the window stays usable for a room that works.
-        if needs_iroh(&peering) {
-            tracing::warn!("refusing a call that needs iroh: {}", crate::net::iroh_stub::UNSUPPORTED);
+        if matches!(&peering, Peering::Join(url) if super::p2p::refused_relay(url)) {
+            tracing::warn!("refusing an iroh:// relay link: {}", super::p2p::NO_IROH_RELAYS);
             ending = Some(RemoteStatus::Failed {
-                error: crate::net::iroh_stub::UNSUPPORTED.to_string(),
+                error: super::p2p::NO_IROH_RELAYS.to_string(),
             });
             continue;
         }
@@ -1518,9 +1428,7 @@ async fn run(
         // the wiring; once wired, a shared join follows it both ways for the
         // rest of the attempt (`keep_hosting`), and one wired apart says why
         // switching on waits for the next join.
-        // Through `iroh_stub::hosting` as well, so no join is wired as a host
-        // while nobody can connect to one, whatever set the switch.
-        let host_rooms = crate::net::iroh_stub::hosting(local.host_rooms());
+        let host_rooms = local.host_rooms();
         // Where the last call was moved says nothing about this one.
         local.forget_moves();
         let shared = shares_origin(&peering, host_rooms);
@@ -1626,7 +1534,7 @@ async fn run(
                     .map_err(|error| format!("could not build a dial url: {error}"))?;
                 connect(Connect {
                     config: &client_config,
-                    endpoint: &endpoint,
+                    p2p: &p2p,
                     outbound: &outbound,
                     inbound: inbound.clone(),
                     url,
@@ -1642,7 +1550,7 @@ async fn run(
                 tracing::info!("joining {room} at {}", redacted(url));
                 connect(Connect {
                     config: &client_config,
-                    endpoint: &endpoint,
+                    p2p: &p2p,
                     outbound: &outbound,
                     inbound: inbound.clone(),
                     url: url.clone(),
@@ -1663,8 +1571,7 @@ async fn run(
                 let heard = Arc::new(quiet::Heard::default());
                 if shared {
                     alongside = host_alongside(Alongside {
-                        config: client_config.clone(),
-                        endpoint: endpoint.clone(),
+                        p2p: p2p.clone(),
                         shared: outbound.clone(),
                         url: url.clone(),
                         doors: doors.clone(),
@@ -1683,14 +1590,9 @@ async fn run(
                 // and is left as it was. iroh sessions ignore it.
                 let mut several_config = client_config.clone();
                 several_config.quic.ping_interval = Some(quiet::KEEP_ALIVE.into());
-                // No iroh on this client: moq-tokio no longer has it, and
-                // ours is not built yet. An `iroh://` relay is refused before
-                // the join (`needs_iroh`); a host heard of during the call
-                // is an `iroh://` member whose dial moq-tokio refuses, so
-                // the join goes on without it.
-                let client = several_config
-                    .init()
-                    .map_err(|error| format!("could not build a client: {error:#}"))?;
+                // Its `iroh://` members (the room's hosts, or the host whose
+                // invite this is) are dialled through our endpoint.
+                let client = p2p.client(&several_config)?;
                 // A scripted run's choice, said as the join starts.
                 if let Some(to) = crate::args::Args::get().move_call.clone() {
                     local.move_call(to, &me.to_string());
@@ -1743,8 +1645,7 @@ async fn run(
                 // server itself, so dropping it mid-poll to take the other
                 // branch could lose exactly the reconnection being waited for.
                 let (accepting, mut events) = serve(Serve {
-                    config: &client_config,
-                    endpoint: &endpoint,
+                    p2p: &p2p,
                     publisher: outbound.consume(),
                     subscriber: inbound.clone(),
                     door: None,
@@ -1820,10 +1721,17 @@ async fn run(
             }
             Peering::Host(room) => {
                 let hosting = door::Hosting::open(room)?;
+                // Guests find us by id alone, which works once a relay
+                // server of n0's holds a connection for us; an invite
+                // handed out before that is dialled into nothing. Bounded,
+                // because a network without n0 can still be reached by a
+                // guest on the same network.
+                if !p2p.online(std::time::Duration::from_secs(10)).await {
+                    tracing::warn!("n0's rendezvous did not answer within 10 s; guests may not find us until it does");
+                }
                 let room = format!("room {}, hosted here", hosting.room());
                 let (accepting, mut events) = serve(Serve {
-                    config: &client_config,
-                    endpoint: &endpoint,
+                    p2p: &p2p,
                     publisher: outbound.consume(),
                     subscriber: inbound.clone(),
                     door: Some(hosting.clone()),
@@ -1902,7 +1810,7 @@ async fn run(
                 }
             })
         });
-        let pathing = over_iroh.then(|| Abort(tokio::spawn(watch_path(endpoint.clone(), metrics.clone()))));
+        let pathing = over_iroh.then(|| Abort(tokio::spawn(watch_path(p2p.clone(), metrics.clone()))));
         let metering = Abort(tokio::spawn(meter_sent(metrics.clone(), forwarded.clone())));
 
         // The person's wish to share a screen, served for this attempt. Its
@@ -3927,8 +3835,7 @@ fn inbound_for(outbound: &moq_net::origin::Producer, shared: bool) -> moq_net::o
 /// because the door is opened again from inside the hosting task each time
 /// the switch comes back on.
 struct Alongside {
-    config: moq_tokio::client::Config,
-    endpoint: crate::net::iroh_stub::Endpoint,
+    p2p: super::p2p::P2p,
     /// The one origin the join and its guests share.
     shared: moq_net::origin::Producer,
     /// The room on the relay; its path is the room we host.
@@ -3973,8 +3880,7 @@ impl Alongside {
         };
         let hosting = door::Hosting::with_door(room, entry);
         let served = serve(Serve {
-            config: &self.config,
-            endpoint: &self.endpoint,
+            p2p: &self.p2p,
             publisher: self.shared.consume(),
             subscriber: self.shared.clone(),
             door: Some(hosting.clone()),
@@ -4959,16 +4865,6 @@ mod presence_tests {
 
     /// The button's intent is kept, but the room hears the microphone is off
     /// while this build sends none. Goes with `MICROPHONE_SENT`.
-    /// With the switch on, a join is wired apart while nobody can connect
-    /// to a host: no shared origin, no door to note for the next join.
-    #[test]
-    fn a_join_is_not_wired_as_a_host_while_nobody_can_connect() {
-        let join = Peering::Join(url::Url::parse("https://relay.example/room").unwrap());
-        let shared = shares_origin(&join, crate::net::iroh_stub::hosting(true));
-        assert!(!shared);
-        assert_eq!(wired(&join, shared), Wired::Apart);
-    }
-
     #[test]
     fn a_microphone_this_build_cannot_send_is_said_off() {
         let local = crate::net::PeerStats::default();
@@ -5158,21 +5054,6 @@ mod presence_tests {
         assert!(super::catalog_cut_off(&moq_mux::Error::Json(moq_json::Error::Net(moq_net::Error::Dropped))));
         assert!(!super::catalog_cut_off(&moq_mux::Error::Json(moq_json::Error::Json("expected value".into()))));
         assert!(!super::catalog_cut_off(&moq_mux::Error::Json(moq_json::Error::MissingSnapshot)));
-    }
-
-    /// Until iroh is back, everything that needs it is refused before the
-    /// call starts, and an http(s) room is not.
-    #[test]
-    fn only_calls_over_iroh_are_refused() {
-        let join = |link: &str| Peering::Join(link.parse().unwrap());
-        assert!(!super::needs_iroh(&join("https://relay.example.com/team?jwt=secret")));
-        assert!(!super::needs_iroh(&join("http://localhost:4443/team")));
-        assert!(super::needs_iroh(&join(&format!("iroh://{}/team", "a".repeat(64)))));
-        let peer: iroh::EndpointId = iroh::SecretKey::from_bytes(&[1; 32]).public();
-        for refused in [Peering::Dial(peer), Peering::Listen, Peering::Host("team".into())] {
-            assert!(super::needs_iroh(&refused), "{refused:?}");
-        }
-        assert!(!super::needs_iroh(&Peering::Loopback));
     }
 
     #[test]
@@ -5554,40 +5435,7 @@ mod presence_tests {
 
 #[cfg(test)]
 mod room_tests {
-    use super::{Refusals, TURNED_AWAY, explain, redacted, room_label};
-
-    fn iroh() -> Refusals {
-        Refusals::for_url(&format!("iroh://{}/team", "a".repeat(64)).parse().unwrap()).expect("iroh is judged")
-    }
-
-    #[test]
-    fn only_an_iroh_session_is_judged_by_its_shape() {
-        for other in ["http://localhost:4443/team", "https://relay.example.com/team", "moqt://localhost:1/team"] {
-            assert!(Refusals::for_url(&other.parse().unwrap()).is_none(), "{other}");
-        }
-    }
-
-    #[test]
-    fn two_brief_sessions_running_are_a_refusal_and_one_that_lasted_resets_it() {
-        let start = std::time::Instant::now();
-        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
-        let mut refusals = iroh();
-        refusals.connected(at(0));
-        assert!(!refusals.dropped(at(200)), "one brief session is a blip");
-        refusals.connected(at(1500));
-        assert!(refusals.dropped(at(1700)), "two running are the door");
-
-        let mut refusals = iroh();
-        refusals.connected(at(0));
-        assert!(!refusals.dropped(at(200)));
-        refusals.connected(at(1000));
-        assert!(!refusals.dropped(at(5000)), "a session that lasted is not a refusal");
-        refusals.connected(at(6000));
-        assert!(!refusals.dropped(at(6100)), "and it reset the count");
-        assert!(!refusals.dropped(at(9000)), "a drop with no session is not counted");
-        refusals.connected(at(9500));
-        assert!(refusals.dropped(at(9600)));
-    }
+    use super::{TURNED_AWAY, ending, explain, redacted, room_label};
 
     #[test]
     fn a_token_never_reaches_the_log() {
@@ -5624,8 +5472,20 @@ mod room_tests {
     }
 
     #[test]
-    fn a_door_that_turned_us_away_over_iroh_is_said_as_refused() {
+    fn a_door_that_turned_us_away_is_said_as_refused() {
         assert!(explain(TURNED_AWAY.to_string()).starts_with("the room refused this link"));
+    }
+
+    /// A refusal is told by its kind, whatever words the transport used; any
+    /// other ending keeps its words.
+    #[test]
+    fn a_refusal_ends_as_turned_away_and_nothing_else_does() {
+        let refused = moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::Unauthorized));
+        assert_eq!(ending(&refused), TURNED_AWAY);
+        let expired = moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::Expired));
+        assert_eq!(ending(&expired), TURNED_AWAY);
+        let gone = moq_tokio::Error::from(std::io::Error::new(std::io::ErrorKind::TimedOut, "nobody answered"));
+        assert_eq!(ending(&gone), "nobody answered");
     }
 
     #[test]
@@ -6029,6 +5889,223 @@ mod served_tests {
         assert!((300..=500).contains(&busy.forwarded), "{busy:?}");
         assert!((300..=500).contains(&busy.own), "{busy:?}");
         assert_eq!((busy.guests, busy.pulling), (2, 1), "{busy:?}");
+    }
+}
+
+/// Calls over our peer-to-peer endpoint, with real sessions on loopback:
+/// each endpoint on 127.0.0.1 with no rendezvous, dialled at its bound
+/// address, so nothing leaves the machine. The dial goes through
+/// moq-tokio's hook and [`connect`], the accepting side through [`serve`]
+/// and the accept loop's door, as in the app.
+#[cfg(test)]
+mod p2p_tests {
+    use super::super::p2p::{P2p, Setup};
+    use super::*;
+
+    /// Long for loopback; a run that needs it has failed anyway.
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+    const DOOR: &str = "00112233445566778899aabbccddeeff";
+
+    async fn endpoint(port: u16) -> P2p {
+        P2p::bind(Setup {
+            key: vdr_p2p::Key::Throwaway,
+            rendezvous: vdr_p2p::Rendezvous::Local,
+            listen: true,
+            bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+        })
+        .await
+        .expect("bound on loopback")
+    }
+
+    /// A client as the app's, sending its unused QUIC socket from loopback.
+    fn config() -> moq_tokio::client::Config {
+        let mut config = moq_tokio::client::Config::default();
+        config.connect.backoff = backoff();
+        config.connect.bind = Some(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)));
+        config
+    }
+
+    /// One shared origin served on `p2p` behind `door`, publishing a camera
+    /// as `id`, as a host or a listener does.
+    struct Served {
+        origin: moq_net::origin::Producer,
+        _accepting: Abort,
+        _camera: moq_net::origin::Route,
+    }
+
+    async fn host(p2p: &P2p, door: Option<door::Hosting>, id: &str) -> Served {
+        let origin = crate::net::testing::relaying();
+        let (accepting, _) = serve(Serve {
+            p2p,
+            publisher: origin.consume(),
+            subscriber: origin.clone(),
+            door,
+            estimates: Some(adapt::Estimates::new(moq_net::bandwidth::Producer::new())),
+            metrics: Arc::new(Metrics::default()),
+            forwarded: None,
+            guests: None,
+            heard: None,
+        })
+        .await
+        .expect("serving");
+        let camera = origin.route(camera_path(id), moq_net::origin::RouteOptions::default()).unwrap();
+        Served {
+            origin,
+            _accepting: accepting,
+            _camera: camera,
+        }
+    }
+
+    /// Someone who dialled through [`connect`], publishing a camera as `id`.
+    struct Caller {
+        inbound: moq_net::origin::Producer,
+        ended: tokio::sync::oneshot::Receiver<String>,
+        _call: Abort,
+        _outbound: moq_net::origin::Producer,
+        _camera: moq_net::origin::Route,
+    }
+
+    fn call(p2p: &P2p, url: url::Url, id: &str) -> Caller {
+        let outbound = crate::net::testing::relaying();
+        let camera = outbound.route(camera_path(id), moq_net::origin::RouteOptions::default()).unwrap();
+        let inbound = crate::net::testing::relaying();
+        let (status, _) = futures_channel::mpsc::unbounded();
+        let peer = connect(Connect {
+            config: &config(),
+            p2p,
+            outbound: &outbound,
+            inbound: inbound.clone(),
+            url,
+            label: id.to_string(),
+            room: Some("room team".to_string()),
+            status,
+            keyframe: Arc::default(),
+        })
+        .expect("a client");
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let call = Abort(tokio::spawn(async move {
+            let _ = end.send(peer.closed.await);
+        }));
+        Caller {
+            inbound,
+            ended,
+            _call: call,
+            _outbound: outbound,
+            _camera: camera,
+        }
+    }
+
+    /// A caller on its own endpoint at `port`, told where `to` is bound.
+    async fn caller(port: u16, to: &P2p) -> P2p {
+        let p2p = endpoint(port).await;
+        for at in to.addrs() {
+            p2p.hint(to.id(), at);
+        }
+        p2p
+    }
+
+    async fn sees(origin: &moq_net::origin::Producer, id: &str) {
+        let mut announced = origin.consume().announced();
+        let wanted = camera_path(id);
+        tokio::time::timeout(WITHIN, async {
+            while let Some(update) = announced.next().await {
+                if crate::net::testing::says(&update, &wanted, true) {
+                    return;
+                }
+            }
+            panic!("the announcements ended before {wanted}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{wanted} was never announced"));
+    }
+
+    fn url(to: &P2p, rest: &str) -> url::Url {
+        format!("iroh://{}{rest}", to.id()).parse().unwrap()
+    }
+
+    /// `--dial` to a `--listen`: each side sees the other's camera.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_direct_call_carries_both_ways() {
+        let listener = endpoint(15511).await;
+        let listening = host(&listener, None, "l").await;
+        let dialler = caller(15512, &listener).await;
+        let started = std::time::Instant::now();
+        let dialled = call(&dialler, url(&listener, ""), "d");
+        sees(&dialled.inbound, "l").await;
+        sees(&listening.origin, "d").await;
+        eprintln!("a direct call on loopback: both cameras seen {} ms after the dial", started.elapsed().as_millis());
+    }
+
+    /// `--host` with two guests joining with its invite: they see each
+    /// other through the host, and the host sees both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invited_guests_see_each_other_through_the_host() {
+        let host_p2p = endpoint(15513).await;
+        let hosted = host(&host_p2p, Some(door::Hosting::with_door("team".into(), DOOR.into())), "h").await;
+        let invite = url(&host_p2p, &format!("/team?door={DOOR}"));
+        let (a_p2p, b_p2p) = (caller(15514, &host_p2p).await, caller(15515, &host_p2p).await);
+        let a = call(&a_p2p, invite.clone(), "a");
+        let b = call(&b_p2p, invite, "b");
+        sees(&a.inbound, "b").await;
+        sees(&b.inbound, "a").await;
+        sees(&a.inbound, "h").await;
+        sees(&hosted.origin, "a").await;
+        sees(&hosted.origin, "b").await;
+    }
+
+    /// A wrong door is turned away at once, with the code, and said as a
+    /// refusal: never redialled, never the slow vague failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_door_is_refused_at_once_and_said_so() {
+        let host_p2p = endpoint(15516).await;
+        let _hosted = host(&host_p2p, Some(door::Hosting::with_door("team".into(), DOOR.into())), "h").await;
+        let guest = caller(15517, &host_p2p).await;
+        let started = std::time::Instant::now();
+        let wrong = call(&guest, url(&host_p2p, &format!("/team?door={}", "f".repeat(32))), "g");
+        let ended = tokio::time::timeout(WITHIN, wrong.ended).await.expect("ended in time").expect("an ending");
+        let took = started.elapsed();
+        eprintln!("a wrong door on loopback: refused after {} ms", took.as_millis());
+        assert_eq!(ended, TURNED_AWAY);
+        assert!(explain(ended).starts_with("the room refused this link"));
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
+    /// A peer that is up but neither listening for a call nor hosting turns
+    /// the dial away at once rather than letting it time out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_taking_no_calls_fails_the_dial_at_once() {
+        let idle = endpoint(15518).await;
+        let dialler = caller(15519, &idle).await;
+        let started = std::time::Instant::now();
+        let refused = call(&dialler, url(&idle, ""), "d");
+        let ended = tokio::time::timeout(WITHIN, refused.ended).await.expect("ended in time").expect("an ending");
+        let took = started.elapsed();
+        eprintln!("a peer taking no calls on loopback: failed after {} ms: {ended}", took.as_millis());
+        assert_ne!(ended, TURNED_AWAY);
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
+    /// A peer that is gone fails the dial, at the latest after the idle
+    /// timeout, saying nobody answered; the dial is not retried here (the
+    /// join retries a first dial, `sessions::first_dial_again`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_is_gone_fails_the_dial() {
+        let gone = endpoint(15520).await;
+        let dialler = caller(15521, &gone).await;
+        gone.close().await;
+        drop(gone);
+        let gone_id = dialler_target(&dialler);
+        let started = std::time::Instant::now();
+        let failed = call(&dialler, gone_id, "d");
+        let ended = tokio::time::timeout(WITHIN, failed.ended).await.expect("ended in time").expect("an ending");
+        eprintln!("a peer that is gone on loopback: failed after {} ms: {ended}", started.elapsed().as_millis());
+        assert_ne!(ended, TURNED_AWAY);
+    }
+
+    /// The URL of the one peer `p2p` was told about.
+    fn dialler_target(p2p: &P2p) -> url::Url {
+        let id = p2p.hinted().expect("a hinted peer");
+        format!("iroh://{id}").parse().unwrap()
     }
 }
 

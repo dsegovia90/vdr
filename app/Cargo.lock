@@ -9325,6 +9325,7 @@ dependencies = [
  "tracing-subscriber",
  "transcribe-cpp",
  "url",
+ "vdr-p2p",
  "wgpu 30.0.1",
  "zbus",
 ]

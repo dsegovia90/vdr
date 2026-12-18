@@ -54,7 +54,7 @@ impl FromStr for PeerId {
 pub struct InvalidPeerId;
 
 /// Where an endpoint's secret key comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Key {
     /// A file holding the key as hex, created with a new key when missing.
     ///
@@ -63,8 +63,21 @@ pub enum Key {
     /// others can read it, or when it is not a regular file, so the key cannot leak
     /// through a loose mode or a link.
     File(std::path::PathBuf),
+    /// The key itself, as the hex 0.11's `--secret` took: for a run that must be a
+    /// given identity without a file. Never printed, not even by `Debug`.
+    Secret(String),
     /// A new key for this run only: a throwaway identity.
     Throwaway,
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Secret(_) => f.write_str("Secret(..)"),
+            Self::Throwaway => f.write_str("Throwaway"),
+        }
+    }
 }
 
 /// Why the key could not be had.
@@ -83,6 +96,7 @@ impl Key {
     pub(crate) fn load(&self) -> Result<iroh::SecretKey, KeyError> {
         match self {
             Self::Throwaway => Ok(iroh::SecretKey::generate()),
+            Self::Secret(text) => iroh::SecretKey::from_str(text.trim()).map_err(|_| KeyError::Malformed),
             Self::File(path) => {
                 let generated = hex(&iroh::SecretKey::generate());
                 let stored = load_or_create(path, &generated)?;
@@ -205,6 +219,16 @@ mod tests {
         load_or_create(&path, "not a key").unwrap();
         assert!(matches!(Key::File(path).load(), Err(KeyError::Malformed)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key given as hex is that key, and is never printed.
+    #[test]
+    fn a_key_given_as_hex_is_used_and_never_printed() {
+        let text = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let key = Key::Secret(text.to_string());
+        assert_eq!(key.load().unwrap().public(), iroh::SecretKey::from_str(text).unwrap().public());
+        assert!(!format!("{key:?}").contains("0001"));
+        assert!(matches!(Key::Secret("nope".into()).load(), Err(KeyError::Malformed)));
     }
 
     /// The id prints as 0.11 printed it, and reads back from that and from iroh's.

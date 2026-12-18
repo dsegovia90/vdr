@@ -151,7 +151,7 @@
 //!   has us through the first at 200 and the spare at `SPARE_COST + 100`.
 //! - **Carrier a host the call was moved to, spare the relay.** Only on a
 //!   relay that carries a price: the relay then has us through the host for
-//!   about 1 and the spare at `SPARE_COST + 1`. A moq-lite-05 relay cannot
+//!   about 2 and the spare at `SPARE_COST + 1`. A moq-lite-05 relay cannot
 //!   carry the price, so it holds no spare: everyone who follows the move
 //!   would still prefer the free host link, but anyone who does not, or who
 //!   reaches only the relay, would pull the spare straight from us, a second
@@ -210,7 +210,7 @@ use super::super::health;
 use super::super::quiet::{self, Quiet};
 use super::super::status::{RemoteStatus, Via};
 use super::super::{Metrics, PeerStats};
-use super::{Abort, Keyframes, Peer, Refusals, TURNED_AWAY, is_refusal, redacted};
+use super::{Abort, Keyframes, Peer, TURNED_AWAY, ending, is_refusal, redacted};
 
 /// What pulling through a host costs, against one per link through a relay.
 pub(super) const HOST_COST: u64 = 100;
@@ -227,9 +227,17 @@ pub(super) const REST: Duration = Duration::from_secs(15);
 /// across rather than ending.
 const MOVE_OVERLAP: Duration = Duration::from_secs(1);
 
-/// What pulling through the host the call has been moved to costs: nothing,
-/// so its routes beat the relay's.
-const CHOSEN_COST: u64 = 0;
+/// What pulling through the host the call has been moved to costs: the
+/// least a link can, so its routes beat the relay's.
+///
+/// One, not nothing: moq-lite-07 refuses a free link, failing the dial
+/// (pinned in `routes.rs`), so at nothing no host the call moved to could be
+/// dialled at all. The order is kept as far as worked out by hand, not
+/// measured: through the chosen host about 2 (a priced link each way in)
+/// against 3 through the relay, which has us only through that host or at
+/// the spare's price. This is only what lets the dial happen; how links
+/// should be ranked is a design of its own, not done here.
+const CHOSEN_COST: u64 = 1;
 
 /// What a spare offer is offered at, on top of the links it crosses: far
 /// above any real route to us, a few hundred at most through two hosts, so
@@ -313,11 +321,15 @@ pub(super) fn targets(relay: &url::Url, backups: &[url::Url], hosts: &[door::Kno
 /// relay `relay`, one link per relay (the first given), at most
 /// `backup::BACKUPS_KEPT`. What a join holds sessions to, at the start and
 /// each time the set it is handed changes.
+///
+/// An `iroh://` backup is kept with the room but not dialled while no relay
+/// takes one (`p2p::refused_relay`): dropping it here rather than from the
+/// room's links means it is dialled again once one does.
 pub(super) fn backup_targets(relay: &url::Url, backups: &[url::Url]) -> Vec<Target> {
     let main = backup::identity(relay);
     let mut relays: Vec<Target> = backups
         .iter()
-        .filter(|url| backup::identity(url) != main)
+        .filter(|url| backup::identity(url) != main && !super::super::p2p::refused_relay(url))
         .map(|url| Target::backup(url.clone()))
         .collect();
     relays.sort_by(|a, b| a.way.cmp(&b.way));
@@ -1476,7 +1488,6 @@ pub(super) fn join(args: Join) -> Peer {
             let handle = connection.clone();
             let bandwidth = connection.send_bandwidth();
             let monitor = connection.monitor();
-            let mut refusals = Refusals::for_url(&member.target.url);
             let events = events.clone();
             let generation = member.generation;
             let running = Abort(tokio::spawn(async move {
@@ -1521,9 +1532,6 @@ pub(super) fn join(args: Join) -> Peer {
                         (observed.connects, observed.phase)
                     }) {
                         Ok((connects, moq_tokio::connection::Phase::Connected { version, .. })) => {
-                            if let Some(refusals) = refusals.as_mut() {
-                                refusals.connected(Instant::now());
-                            }
                             let priced = carries_price(version);
                             // Established by now, so this resolves at once.
                             going = connection.clone().await.ok().and_then(|live| live.draining());
@@ -1540,14 +1548,10 @@ pub(super) fn join(args: Join) -> Peer {
                         Ok((_, moq_tokio::connection::Phase::Disconnected { .. })) => {
                             going = None;
                             returns.left();
-                            if refusals.as_mut().is_some_and(|refusals| refusals.dropped(Instant::now())) {
-                                say(Event::Refused(TURNED_AWAY.to_string()));
-                                return;
-                            }
                             say(Event::Down);
                         }
                         Ok((_, moq_tokio::connection::Phase::Closed { failure: Some(error), .. })) | Err(error) => {
-                            let error = format!("{error:#}");
+                            let error = ending(&error);
                             say(if is_refusal(&error) { Event::Refused(error) } else { Event::Ended(error) });
                             return;
                         }
@@ -2623,9 +2627,8 @@ mod tests {
 }
 
 /// The set over real sessions on local sockets: raw QUIC to 127.0.0.1, as
-/// `routes.rs` and the served tests run them. No iroh, so the refusal
-/// heuristic is not what ends a refused session here: raw QUIC reports the
-/// refusal itself.
+/// `routes.rs` and the served tests run them. The same set with a host
+/// reached over our peer-to-peer endpoint is in `call.rs`'s `p2p_tests`.
 #[cfg(test)]
 mod socket_tests {
     use super::super::super::fresh::{EncodeAll as _, PublishAll as _};
