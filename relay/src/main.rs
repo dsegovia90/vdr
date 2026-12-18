@@ -9,6 +9,9 @@ use vdr_relay::{Listener, cli};
 /// peer, and a peer that is gone does not answer.
 const CLOSE_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long to wait before saying the relay cannot yet be found by its id.
+const ONLINE_WITHIN: Duration = Duration::from_secs(30);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // As upstream's binary does: the relay's TLS, QUIC and HTTP clients take the process
@@ -35,6 +38,17 @@ async fn main() -> anyhow::Result<()> {
         // stdout, so a script can read it; the log says where the relay listens.
         println!("peer-to-peer id {}", listener.id());
         tracing::info!(id = %listener.id().short(), kind = "p2p", "listening");
+        // A dial by id alone finds the relay only once a rendezvous server holds a
+        // connection for it; until then only peers given its address reach it.
+        if !p2p.local {
+            let reachable = listener.endpoint().clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(ONLINE_WITHIN, reachable.online()).await {
+                    Ok(()) => tracing::info!("reachable by its peer-to-peer id"),
+                    Err(_) => tracing::warn!("not reachable by its peer-to-peer id after {ONLINE_WITHIN:?}; still trying"),
+                }
+            });
+        }
         let ready = relay.ready();
         tokio::spawn(async move {
             if ready.wait().await.is_ok() {

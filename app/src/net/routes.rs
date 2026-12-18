@@ -1142,12 +1142,12 @@ impl Drop for Binary {
 /// ends (moq-relay's own handling, read in its `relay.rs` and
 /// `shutdown.rs`). Pinned: the reader is handed no new broadcast and never
 /// goes offline, and the upload moves to the other relay. The figures are
-/// printed; on a debug build on loopback the route moved once, the longest
-/// gap was about 30 ms, and the relay exited only at its 10 s deadline:
-/// each client redials it on every GOAWAY (which names no address, so
-/// "reconnect to me"), is admitted while the drain still holds sessions,
-/// and is told to go again, about once a second, so it never empties
-/// early. Needs `VDR_TEST_RELAY_BIN` (a `vdr-relay`); run with `--ignored`.
+/// printed; on a debug build on loopback, over three runs, the route moved
+/// once, the longest gap was 30 to 110 ms, and the relay exited only at its
+/// 10 s deadline: each client redials it on every GOAWAY (which names no
+/// address, so "reconnect to me"), is admitted while the drain still holds
+/// sessions, and is told to go again, about once a second, so it never
+/// empties early. Needs `VDR_TEST_RELAY_BIN` (a `vdr-relay`); run with `--ignored`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn on_our_relay_a_sigterm_moves_one_identity_to_the_other_relay() {

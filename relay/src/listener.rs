@@ -122,7 +122,7 @@ impl Listener {
         let this = Arc::new(self);
         while let Some(incoming) = this.endpoint.accept().await {
             let Some(active) = this.shutdown.admission().enter() else {
-                tracing::debug!("turned a peer away: the relay is draining");
+                tracing::debug!("turned a peer away: the relay has drained");
                 incoming.refuse();
                 continue;
             };
