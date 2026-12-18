@@ -929,6 +929,39 @@ enum Event {
     Refused(String),
 }
 
+/// Which of a connection's sessions the set has been told of, so a drop the
+/// monitor folded away is still said.
+///
+/// moq-tokio's `Monitor::state_changed` gives the latest phase, not every one
+/// (read in moq-tokio 0.22.3's `connection.rs`, `poll_state`): a session that
+/// drops and comes back between two reads shows as one more `Connected`, its
+/// `connects` moved on. Said as a second `Live`, the set would never know its
+/// routes went and came back, so no keyframe would be asked for.
+#[derive(Debug, Default)]
+pub(super) struct Returns {
+    /// `connects` as of the last `Connected` said.
+    connects: u64,
+    /// Whether the set was last told this session is up.
+    up: bool,
+}
+
+impl Returns {
+    /// A `Connected` with `connects` sessions so far: whether a drop went
+    /// unsaid before it, so `Down` must be said ahead of `Live`.
+    pub(super) fn connected(&mut self, connects: u64) -> bool {
+        let missed = self.up && connects > self.connects;
+        self.connects = connects;
+        self.up = true;
+        missed
+    }
+
+    /// A phase that already told the set the session is not simply up
+    /// (dropped or migrating), so the next `Connected` is expected.
+    pub(super) fn left(&mut self) {
+        self.up = false;
+    }
+}
+
 /// Everything [`join`] needs, named rather than positional.
 pub(super) struct Join {
     /// The client every session is dialled with: over iroh in the app, a
@@ -1423,6 +1456,7 @@ pub(super) fn join(args: Join) -> Peer {
                 // watched here; one that does is `Migrating`.
                 let mut going: Option<moq_net::goaway::Consumer> = None;
                 let mut revision = 0;
+                let mut returns = Returns::default();
                 let monitor = connection.monitor();
                 loop {
                     let watched = going.clone();
@@ -1448,33 +1482,39 @@ pub(super) fn join(args: Join) -> Peer {
                     };
                     // The latest phase, not every one: `state_changed`
                     // coalesces, so a drop and a reconnect between two reads
-                    // arrive as one `Connected`.
+                    // arrive as one `Connected`, which `returns` tells apart
+                    // by `connects`.
                     match observed.map(|observed| {
                         revision = observed.revision;
-                        observed.phase
+                        (observed.connects, observed.phase)
                     }) {
-                        Ok(moq_tokio::connection::Phase::Connected { version, .. }) => {
+                        Ok((connects, moq_tokio::connection::Phase::Connected { version, .. })) => {
                             if let Some(refusals) = refusals.as_mut() {
                                 refusals.connected(Instant::now());
                             }
                             let priced = carries_price(version);
                             // Established by now, so this resolves at once.
                             going = connection.clone().await.ok().and_then(|live| live.draining());
+                            if returns.connected(connects) {
+                                say(Event::Down);
+                            }
                             say(Event::Live { priced });
                         }
-                        Ok(moq_tokio::connection::Phase::Migrating { .. }) => {
+                        Ok((_, moq_tokio::connection::Phase::Migrating { .. })) => {
                             going = None;
+                            returns.left();
                             say(Event::Draining);
                         }
-                        Ok(moq_tokio::connection::Phase::Disconnected { .. }) => {
+                        Ok((_, moq_tokio::connection::Phase::Disconnected { .. })) => {
                             going = None;
+                            returns.left();
                             if refusals.as_mut().is_some_and(|refusals| refusals.dropped(Instant::now())) {
                                 say(Event::Refused(TURNED_AWAY.to_string()));
                                 return;
                             }
                             say(Event::Down);
                         }
-                        Ok(moq_tokio::connection::Phase::Closed { failure: Some(error), .. }) | Err(error) => {
+                        Ok((_, moq_tokio::connection::Phase::Closed { failure: Some(error), .. })) | Err(error) => {
                             let error = format!("{error:#}");
                             say(if is_refusal(&error) { Event::Refused(error) } else { Event::Ended(error) });
                             return;
@@ -2054,6 +2094,21 @@ mod tests {
             id: id(c),
             door: DOOR.to_string(),
         }
+    }
+
+    /// A drop and a return folded into one `Connected` is said as both; a
+    /// drop already said, a migration, or the first connect is not said again.
+    #[test]
+    fn a_return_the_monitor_folded_into_one_connect_is_said_as_a_drop_first() {
+        let mut returns = Returns::default();
+        assert!(!returns.connected(1), "the first connect");
+        assert!(!returns.connected(1), "the same session, another revision");
+        assert!(returns.connected(2), "dropped and back between two reads");
+        returns.left();
+        assert!(!returns.connected(3), "the drop was said");
+        returns.left();
+        assert!(!returns.connected(4), "after a migration");
+        assert!(returns.connected(6), "folded again");
     }
 
     fn relay() -> url::Url {
