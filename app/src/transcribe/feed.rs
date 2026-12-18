@@ -269,6 +269,7 @@ impl Tap {
 
     /// The audio stopped, or what comes next does not follow on: hands on
     /// the open segment and listens afresh.
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
     pub(crate) fn gap(&mut self) {
         self.flush(|cutter, out| cutter.gap(out));
     }

@@ -72,31 +72,14 @@ pub(crate) struct Timing {
 /// Reads who is in the room at `url`, dialling it with a client of its own.
 pub(crate) async fn who(url: url::Url, timing: Timing) -> Result<Vec<Person>, Untold> {
     let mut config = moq_tokio::client::Config::default();
-    config.quic.idle_timeout = super::IDLE_TIMEOUT;
+    config.quic.idle_timeout = Some(super::IDLE_TIMEOUT.into());
     let client = config.clone().init().map_err(|error| Untold::Failed(format!("could not build a client: {error:#}")))?;
-    let endpoint = if url.scheme() == "iroh" {
-        let mut iroh = moq_tokio::iroh::Config::default();
-        iroh.enabled = Some(true);
-        // `None` is a fresh random key: never the app's identity file.
-        iroh.secret = None;
-        let endpoint = iroh
-            .bind(&config.quic)
-            .await
-            .map_err(|error| Untold::Failed(format!("could not bind an endpoint: {error:#}")))?
-            .ok_or_else(|| Untold::Failed("iroh disabled".to_string()))?;
-        Some(endpoint)
-    } else {
-        None
-    };
-    let client = match &endpoint {
-        Some(endpoint) => client.with_iroh(endpoint.clone()),
-        None => client,
-    };
-    let read = read(client, url, timing).await;
-    if let Some(endpoint) = endpoint {
-        let _ = tokio::time::timeout(CLOSE_WITHIN, endpoint.close()).await;
+    // An `iroh://` room was read over a throwaway endpoint, which moq-tokio
+    // no longer has a transport for; refused until ours exists.
+    if url.scheme() == "iroh" {
+        return Err(Untold::Failed(crate::net::iroh_stub::UNSUPPORTED.to_string()));
     }
-    read
+    read(client, url, timing).await
 }
 
 /// The reading itself, on a client the caller built: the app's, or a test's
@@ -112,16 +95,17 @@ pub(crate) async fn read(client: moq_tokio::Client, url: url::Url, timing: Timin
     let connection = client.connect(url);
 
     let up = tokio::select! {
-        up = connection.clone().established() => up,
+        up = std::future::IntoFuture::into_future(connection.clone()) => up,
         () = tokio::time::sleep_until(deadline.into()) => {
             drop(connection);
             let _ = tokio::time::timeout(CLOSE_WITHIN, client.close()).await;
             return Err(Untold::NoAnswer);
         }
     };
-    if let Err(error) = up {
-        return Err(untold(&error));
-    }
+    let connection = match up {
+        Ok(connection) => connection,
+        Err(error) => return Err(untold(&error)),
+    };
 
     let mut settle = Settle::new(timing.settle, timing.patience);
     settle.connected(Instant::now());
@@ -237,18 +221,17 @@ impl Room {
     /// Takes in one announcement. Returns whether the room changed.
     async fn take(
         &mut self,
-        update: moq_net::announce::Update,
+        update: moq_net::announce::Event,
         inbound: &moq_net::origin::Producer,
         saying: &futures_channel::mpsc::UnboundedSender<String>,
         asked: &Asked,
     ) -> bool {
-        let path = update.prefix.as_str().to_string();
-        let active = match update.kind {
-            moq_net::announce::Kind::Announced => true,
-            moq_net::announce::Kind::Retracted => false,
-            // A re-priced route is the same person.
-            moq_net::announce::Kind::Updated => return false,
+        let (update, active) = match update {
+            moq_net::announce::Event::Present(update) => (update, true),
+            moq_net::announce::Event::Absent(update) => (update, false),
+            _ => return false,
         };
+        let path = update.prefix.as_str().to_string();
         if let Some(id) = controller_of(&path) {
             let id = id.to_string();
             if !active {
@@ -257,7 +240,7 @@ impl Room {
             if self.gone.contains(&id) {
                 return false;
             }
-            let broadcast = match inbound.consume().request_broadcast(path.as_str()).await {
+            let broadcast = match inbound.consume().request(path.as_str(), None).await {
                 Ok(broadcast) => broadcast,
                 Err(error) => {
                     tracing::debug!("could not open {id}'s presence: {error:#}");
@@ -328,7 +311,7 @@ mod tests {
     use super::*;
 
     fn crypto() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     fn id(c: char) -> String {
@@ -356,7 +339,7 @@ mod tests {
     /// call's own accept loop, behind `door` if given.
     async fn relay(door: Option<door::Hosting>) -> (moq_net::origin::Producer, u16, Abort) {
         crypto();
-        let shared = moq_tokio::origin::spawn();
+        let shared = crate::net::testing::relaying();
         let mut config = moq_tokio::server::Config::default();
         config.listen.bind = Some(moq_tokio::listen::Bind::Addr(([127, 0, 0, 1], 0).into()));
         config.listen.tls.generate = vec!["localhost".to_string()];
@@ -376,10 +359,10 @@ mod tests {
     struct Member {
         /// Every id their attendance loop gave a tile.
         tiles: futures_channel::mpsc::UnboundedReceiver<ParticipantEvent>,
-        _connection: moq_tokio::Connection,
+        _connection: moq_tokio::Connecting,
         presence: Arc<std::sync::Mutex<Said>>,
-        _control: moq_net::broadcast::Producer,
-        _camera: moq_net::broadcast::Producer,
+        _control: moq_net::origin::Route,
+        _camera: moq_net::origin::Route,
         _announcing: Abort,
         _attending: Abort,
     }
@@ -387,16 +370,15 @@ mod tests {
     fn member(port: u16, me: &str, local: PeerStats) -> Member {
         use super::super::{Reports, Routing, attend};
         let local = Arc::new(local);
-        let outbound = moq_tokio::origin::spawn();
-        let control = outbound.create_broadcast(control_path(me)).unwrap();
-        let track = control.create_track(PRESENCE, None).unwrap();
+        let outbound = crate::net::testing::relaying();
+        let control = outbound.route(control_path(me), moq_net::origin::RouteOptions::hidden()).unwrap();
+        let track = control.broadcast().create_track(PRESENCE, None).unwrap();
         let presence = Arc::new(std::sync::Mutex::new(Said::new(track)));
         say(&presence, Presence::here(&local));
-        control.announce(moq_net::origin::Route::default()).unwrap();
+        control.announce().unwrap();
         let announcing = Abort(tokio::spawn(announce(presence.clone(), local.clone())));
-        let camera = outbound.create_broadcast(camera_path(me)).unwrap();
-        camera.announce(moq_net::origin::Route::default()).unwrap();
-        let inbound = moq_tokio::origin::spawn();
+        let camera = outbound.route(camera_path(me), moq_net::origin::RouteOptions::default()).unwrap();
+        let inbound = crate::net::testing::relaying();
         let connection = client()
             .with_publisher(outbound.consume())
             .with_subscriber(inbound.clone())
@@ -415,7 +397,7 @@ mod tests {
             news: None,
             routing: Routing {
                 guests: Arc::default(),
-                ours: inbound.hop().id(),
+                ours: inbound.node().get(),
                 far: None,
             },
         };
@@ -490,7 +472,9 @@ mod tests {
             let offered = offered.clone();
             async move {
                 while let Some(update) = at_relay.next().await {
-                    offered.lock().unwrap().push(update.prefix.as_str().to_string());
+                    if let Some((path, _)) = crate::net::testing::listed(&update) {
+                        offered.lock().unwrap().push(path.to_string());
+                    }
                 }
             }
         }));

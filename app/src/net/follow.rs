@@ -338,7 +338,7 @@ pub(in crate::net) async fn follow<R: Reader>(
                         reader.stopped();
                     }
                 }
-                match asking.inbound.request_broadcast(asking.path.as_str()).await {
+                match asking.inbound.request(asking.path.as_str(), None).await {
                     Ok(broadcast) => broadcast,
                     Err(error) => {
                         tracing::debug!("{peer}'s {what} is not there to ask for yet: {error:#}");
@@ -398,7 +398,7 @@ pub(in crate::net) async fn follow<R: Reader>(
             };
             tokio::select! {
                 snapshot = catalog.next() => match snapshot {
-                    Ok(Some(snapshot)) => {
+                    Ok(Some(moq_json::Timed { value: snapshot, .. })) => {
                         overdue.heard();
                         if std::mem::take(&mut lost) {
                             tracing::info!("{peer}'s {what} is back");
@@ -607,16 +607,18 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_written_again_restarts_no_player() {
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin.create_broadcast("again").unwrap();
+        let broadcast_route = origin.route("again", moq_net::origin::RouteOptions::hidden()).unwrap();
+        let mut broadcast = broadcast_route.broadcast().clone();
         let mut catalog = super::super::fresh::catalog(&mut broadcast).unwrap();
-        let mut config = moq_video::encode::Config::new(160, 90, moq_video::Rate::new(30, 1).unwrap());
-        config.kind = moq_video::encode::Kind::Software;
+        let mut config = moq_video::encode::Config::new(160, 90, moq_video::FrameRate::new(30, 1).unwrap());
+        config.backend = moq_video::encode::Backend::Software;
         let rendition = config.probe().await.unwrap();
-        let track = broadcast.create_track("video.avc3", catalog.track_info(60)).unwrap();
-        let _video = super::super::fresh::Video::with_track(track, catalog.clone(), rendition).unwrap();
-        broadcast.announce(moq_net::origin::Route::default()).unwrap();
+        let reserved = catalog.reserve().with_interval(config.effective_join());
+        let track = broadcast.create_track("video.avc3", reserved.track_info(60)).unwrap();
+        let _video = moq_video::encode::Publisher::new(track, reserved, rendition).unwrap();
+        broadcast_route.announce().unwrap();
 
-        let reading = origin.consume().request_broadcast("again").await.unwrap();
+        let reading = origin.consume().request("again", None).await.unwrap();
         let counted = Counted::default();
         let following = tokio::spawn(super::follow(None, reading, "someone".into(), counted.clone()));
         let heard = |count: usize| {
@@ -691,16 +693,18 @@ mod tests {
     #[tokio::test]
     async fn a_read_that_keeps_ending_on_an_open_broadcast_backs_off() {
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin.create_broadcast("ending").unwrap();
+        let broadcast_route = origin.route("ending", moq_net::origin::RouteOptions::hidden()).unwrap();
+        let mut broadcast = broadcast_route.broadcast().clone();
         let catalog = super::super::fresh::catalog(&mut broadcast).unwrap();
-        let mut config = moq_video::encode::Config::new(160, 90, moq_video::Rate::new(30, 1).unwrap());
-        config.kind = moq_video::encode::Kind::Software;
+        let mut config = moq_video::encode::Config::new(160, 90, moq_video::FrameRate::new(30, 1).unwrap());
+        config.backend = moq_video::encode::Backend::Software;
         let rendition = config.probe().await.unwrap();
-        let track = broadcast.create_track("video.avc3", catalog.track_info(60)).unwrap();
-        let _video = super::super::fresh::Video::with_track(track, catalog.clone(), rendition).unwrap();
-        broadcast.announce(moq_net::origin::Route::default()).unwrap();
+        let reserved = catalog.reserve().with_interval(config.effective_join());
+        let track = broadcast.create_track("video.avc3", reserved.track_info(60)).unwrap();
+        let _video = moq_video::encode::Publisher::new(track, reserved, rendition).unwrap();
+        broadcast_route.announce().unwrap();
 
-        let reading = origin.consume().request_broadcast("ending").await.unwrap();
+        let reading = origin.consume().request("ending", None).await.unwrap();
         let ending = Ending::default();
         let asking = super::Asking {
             inbound: origin.consume(),
@@ -748,16 +752,18 @@ mod tests {
     async fn a_player_that_delivers_nothing_while_its_sender_sends_is_replaced() {
         for off in [false, true] {
             let origin = moq_tokio::origin::spawn();
-            let mut broadcast = origin.create_broadcast("frozen").unwrap();
+            let broadcast_route = origin.route("frozen", moq_net::origin::RouteOptions::hidden()).unwrap();
+        let mut broadcast = broadcast_route.broadcast().clone();
             let catalog = super::super::fresh::catalog(&mut broadcast).unwrap();
-            let mut config = moq_video::encode::Config::new(160, 90, moq_video::Rate::new(30, 1).unwrap());
-            config.kind = moq_video::encode::Kind::Software;
+            let mut config = moq_video::encode::Config::new(160, 90, moq_video::FrameRate::new(30, 1).unwrap());
+            config.backend = moq_video::encode::Backend::Software;
             let rendition = config.probe().await.unwrap();
-            let track = broadcast.create_track("video.avc3", catalog.track_info(60)).unwrap();
-            let _video = super::super::fresh::Video::with_track(track, catalog.clone(), rendition).unwrap();
-            broadcast.announce(moq_net::origin::Route::default()).unwrap();
+            let reserved = catalog.reserve().with_interval(config.effective_join());
+            let track = broadcast.create_track("video.avc3", reserved.track_info(60)).unwrap();
+            let _video = moq_video::encode::Publisher::new(track, reserved, rendition).unwrap();
+            broadcast_route.announce().unwrap();
 
-            let reading = origin.consume().request_broadcast("frozen").await.unwrap();
+            let reading = origin.consume().request("frozen", None).await.unwrap();
             let frozen = Frozen { off, ..Frozen::default() };
             let asking = super::Asking {
                 inbound: origin.consume(),

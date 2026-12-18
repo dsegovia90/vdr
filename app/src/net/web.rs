@@ -1489,8 +1489,11 @@ mod tests {
         assert_eq!((said.origin, said.gates.as_slice(), said.venue.as_slice(), said.heard), (Some(10), &[11][..], &[99][..], Some(2)));
         // Everyone on the default says no exceptions at all.
         let document = say_routes(&Routes { origin: 1, paths: BTreeMap::from([(b.clone(), Some(vec![]))]), ..Routes::default() }, &roster);
-        let text = String::from_utf8(document).unwrap();
-        assert_eq!(text, r#"{"d":[],"n":1,"o":1,"v":1}"#);
+        // Compared as JSON, not text: the order of the keys is serde_json's,
+        // which another crate in the build can change (qlog turns on its
+        // `preserve_order`), and no reader depends on it.
+        let said: serde_json::Value = serde_json::from_slice(&document).unwrap();
+        assert_eq!(said, serde_json::json!({"d": [], "n": 1, "o": 1, "v": 1}));
     }
 
     #[test]

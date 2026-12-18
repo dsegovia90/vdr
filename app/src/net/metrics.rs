@@ -54,11 +54,11 @@ impl AecStats {
     /// standard-deviation fields, and the residual-echo and divergence ones,
     /// stay empty in this configuration (no echo detector), so they are left
     /// out rather than printed as "?".
-    pub fn new(stats: &moq_audio::aec::AudioProcessingStats, reference: Option<(u32, f32)>) -> Self {
+    pub fn new(stats: &moq_audio::aec::Stats, reference: Option<(u32, f32)>) -> Self {
         Self {
             erle_db: stats.echo_return_loss_enhancement,
             erl_db: stats.echo_return_loss,
-            delay_ms: stats.delay_ms,
+            delay_ms: stats.delay.map(|delay| delay.as_millis() as i32),
             reference_frames: reference.map(|(frames, _)| frames),
             reference_rms: reference.map(|(_, rms)| rms),
         }

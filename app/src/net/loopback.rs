@@ -14,6 +14,8 @@
 //! this one hands the encoder's output straight back to a decoder in-process,
 //! and that one puts a connection in between.
 
+#[allow(unused_imports)]
+use super::fresh::{EncodeAll as _, PublishAll as _};
 use std::sync::Arc;
 
 use super::audio;
@@ -76,7 +78,7 @@ async fn pump(
 ) -> anyhow::Result<()> {
     // Framerate is the encoder's pacing hint, not a promise.
     let (width, height, scale) = encode_size(width, height);
-    let framerate = moq_video::Rate::new(30, 1).expect("a positive whole frame rate");
+    let framerate = moq_video::FrameRate::new(30, 1).expect("a positive whole frame rate");
     let mut config = moq_video::encode::Config::new(width, height, framerate);
     config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(crate::camera::bitrate_for(width, height, 30)));
     // `probe` asks the encoder what it will emit, so the catalog is published
@@ -91,14 +93,19 @@ async fn pump(
 
     // Kept for the whole run: dropping the origin would end the broadcast.
     let origin = moq_tokio::origin::spawn();
-    let mut broadcast = origin.create_broadcast("loopback.hang")?;
+    let route = origin.route("loopback.hang", moq_net::origin::RouteOptions::hidden())?;
+    let mut broadcast = route.broadcast().clone();
     // Ours, for `audio::publish`; nothing writes it again, since nothing
     // here changes route.
     let catalog = super::fresh::catalog(&mut broadcast)?;
     // Video's priority, as hang's catalog ranks it (audio is 80).
-    let track = broadcast.create_track("video.avc3", catalog.track_info(60))?;
-    let mut producer =
-        super::fresh::Video::with_track(track, catalog.clone(), rendition.clone())?;
+    // Reserved with how often a keyframe comes, so the catalog says how long
+    // a viewer may wait to join.
+    let reserved = catalog.reserve().with_interval(config.effective_join());
+    let track = broadcast
+        .create_track("video.avc3", reserved.track_info(60))
+        .ok_or_else(|| anyhow::anyhow!("the track name is taken"))?;
+    let mut producer = super::fresh::Video::new(track, reserved, rendition.clone())?;
 
     let no_audio = crate::args::Args::get().no_audio;
     let engine = if no_audio { None } else { audio::open_playback(&controls).await };
@@ -129,7 +136,7 @@ async fn pump(
             tracing::warn!("loopback: [audio] the microphone is not being published: {error}")
         }
     }
-    broadcast.announce(moq_net::origin::Route::default())?;
+    route.announce()?;
     let audio_decode = engine.map(|engine| {
         let broadcast = broadcast.consume();
         tokio::spawn(audio::subscribe(
@@ -166,11 +173,11 @@ async fn pump(
         };
         tracing::info!("loopback: decoding with {}", consumer.name());
 
-        while let Ok(Some(frame)) = consumer.read().await {
+        while let Ok(Some(frame)) = super::fresh::next_video_frame(&mut consumer).await {
             meter.frame();
             // For the `[sync]` line's video lateness, which a call reads the
             // same way.
-            stats.frame_arrived(frame.timestamp.as_micros() as u64);
+            stats.frame_arrived(frame.timestamp.as_micros().unwrap_or(0) as u64);
             if let Some(frame) = from_decoded(frame) {
                 slot.publish(frame);
             }
@@ -199,15 +206,15 @@ async fn pump(
             tracing::warn!("frame timestamp out of range; skipping");
             continue;
         };
-        let encoded = encoder.encode(&moq_video::Frame::new(surface, timestamp))?;
+        let encoded = encoder.encode_all(&moq_video::Frame::new(timestamp, surface))?;
         if !encoded.is_empty() {
-            producer.publish(&encoded)?;
+            producer.publish_all(&encoded)?;
         }
     }
 
-    if let Ok(flushed) = encoder.flush() {
+    if let Ok(flushed) = encoder.flush_all() {
         if !flushed.is_empty() {
-            producer.publish(&flushed).ok();
+            producer.publish_all(&flushed).ok();
         }
     }
     producer.finish().ok();

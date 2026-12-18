@@ -195,11 +195,13 @@ impl Speech {
     }
 
     /// Whether this was made for audio of this shape.
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
     pub(crate) fn fits(&self, rate: u32, channels: usize) -> bool {
         self.rate == rate && self.channels == channels
     }
 
     /// See [`VoiceActivity::restart`].
+    #[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
     pub(crate) fn restart(&mut self) {
         self.voice.restart();
         self.floor = Floor::default();
