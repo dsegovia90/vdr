@@ -899,6 +899,28 @@ impl Offer {
     }
 }
 
+/// How long a session that has never been up waits before it is dialled
+/// again, when nothing else of the join is up: `None` once it has been up,
+/// or once the wait would end past `budget` since it was first dialled, and
+/// it then ends as before.
+///
+/// moq-tokio 0.22 never retries a first dial (read in its `connection.rs`,
+/// `Connecting`: "is never retried ... call `Client::connect` again"), where
+/// 0.19 retried it within the call's retry budget. Without this, a relay
+/// that is briefly unreachable as the join starts ends the join at once.
+/// The waits are moq-net's own reconnect backoff (1 s doubling to 5 s, read
+/// in its `reconnect.rs`), as a dropped session is redialled. A refusal is
+/// not an ending, so it still fails at once.
+pub(super) fn first_dial_again(joined: bool, attempts: u32, since: Duration, budget: Duration) -> Option<Duration> {
+    if joined {
+        return None;
+    }
+    let backoff = moq_net::reconnect::Backoff::default();
+    let grown = backoff.initial.saturating_mul(backoff.multiplier.max(1).saturating_pow(attempts));
+    let wait = backoff.max.map_or(grown, |max| grown.min(max));
+    (since + wait <= budget).then_some(wait)
+}
+
 /// What one offer of ours is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
@@ -1040,6 +1062,13 @@ struct Member {
     free: bool,
     /// Its session's last few seconds, for judging its node. Measured only.
     health: health::Window,
+    /// When it was first dialled, from which a first dial's retries are
+    /// budgeted ([`first_dial_again`]).
+    born: Instant,
+    /// How many times its first dial has been tried again.
+    first_dials: u32,
+    /// When a first dial that failed is tried again, while `Redialling`.
+    retry_at: Option<Instant>,
 }
 
 impl Member {
@@ -1061,6 +1090,9 @@ impl Member {
             door_noted: false,
             free: false,
             health: health::Window::default(),
+            born: Instant::now(),
+            first_dials: 0,
+            retry_at: None,
             target,
         }
     }
@@ -1629,12 +1661,24 @@ pub(super) fn join(args: Join) -> Peer {
                                 member.state = State::Redialling;
                             }
                             Event::Ended(error) => {
+                                let again = if elsewhere {
+                                    None
+                                } else {
+                                    first_dial_again(member.joined, member.first_dials, member.born.elapsed(), super::RETRY_BUDGET)
+                                };
                                 member.give_up(error);
-                                match (member.target.relay_like(), elsewhere) {
-                                    (true, true) => tracing::warn!("{} is unreachable; trying again in 15s", spoken(member)),
-                                    (false, true) => tracing::info!("{} is unreachable; trying again in 15s", spoken(member)),
-                                    (true, false) => tracing::warn!("{} is unreachable", spoken(member)),
-                                    (false, false) => tracing::info!("{} is unreachable", spoken(member)),
+                                match (again, member.target.relay_like(), elsewhere) {
+                                    (Some(wait), ..) => {
+                                        // Still trying, so the join goes on.
+                                        member.first_dials += 1;
+                                        member.state = State::Redialling;
+                                        member.retry_at = Some(Instant::now() + wait);
+                                        tracing::warn!("{} is unreachable; trying again in {}s", spoken(member), wait.as_secs());
+                                    }
+                                    (None, true, true) => tracing::warn!("{} is unreachable; trying again in 15s", spoken(member)),
+                                    (None, false, true) => tracing::info!("{} is unreachable; trying again in 15s", spoken(member)),
+                                    (None, true, false) => tracing::warn!("{} is unreachable", spoken(member)),
+                                    (None, false, false) => tracing::info!("{} is unreachable", spoken(member)),
                                 }
                             }
                             Event::Refused(error) => {
@@ -1710,6 +1754,17 @@ pub(super) fn join(args: Join) -> Peer {
                 let errors: Vec<Option<String>> = members.iter().map(|member| member.error.clone()).collect();
                 if let Some(error) = ended(&states, serving, &errors) {
                     return error;
+                }
+
+                // A first dial that failed with nothing else up, when its wait
+                // is over (`first_dial_again`).
+                for (index, member) in members.iter_mut().enumerate() {
+                    if member.state == State::Redialling && member.retry_at.is_some_and(|at| now >= at) {
+                        member.retry_at = None;
+                        member.state = State::Dialing;
+                        member.free = chosen == Some(index);
+                        member.session = Some(dial(index, member, member.free));
+                    }
                 }
 
                 // A session that gave up is dialled again while the call goes
@@ -2094,6 +2149,20 @@ mod tests {
             id: id(c),
             door: DOOR.to_string(),
         }
+    }
+
+    /// moq-net's backoff, until the budget runs out; never for a session
+    /// that has been up, whose redials are the library's.
+    #[test]
+    fn a_first_dial_is_tried_again_on_the_backoff_until_the_budget() {
+        let budget = Duration::from_secs(30);
+        let secs = Duration::from_secs;
+        let waits: Vec<Option<Duration>> = (0..5).map(|attempts| first_dial_again(false, attempts, Duration::ZERO, budget)).collect();
+        assert_eq!(waits, [Some(secs(1)), Some(secs(2)), Some(secs(4)), Some(secs(5)), Some(secs(5))]);
+        assert_eq!(first_dial_again(false, 20, Duration::ZERO, budget), Some(secs(5)), "capped, never overflowing");
+        assert_eq!(first_dial_again(false, 4, secs(25), budget), Some(secs(5)), "ends exactly at the budget");
+        assert_eq!(first_dial_again(false, 4, secs(26), budget), None, "past the budget it ends");
+        assert_eq!(first_dial_again(true, 0, Duration::ZERO, budget), None, "it has been up");
     }
 
     /// A drop and a return folded into one `Connected` is said as both; a
@@ -2964,6 +3033,32 @@ mod socket_tests {
         })
         .await
         .expect("a status saying where we are")
+    }
+
+    /// A relay down as the join starts, with nothing else to join through,
+    /// is joined once it comes up. moq-tokio's first dial keeps trying for
+    /// its own connect timeout (observed: 30 s against a refused local port,
+    /// `moqt` and `http` alike), so this holds without our redials too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_down_at_join_that_comes_up_soon_is_joined() {
+        let down = Reserved::new();
+        let mut m = member("m", vec![relay_at(down.url())]);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended with its first dial");
+        let relay = Meeting::on(down.release(), crate::net::testing::relaying()).await;
+        becomes(&relay.origin, &camera_path("m"), true).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended");
+    }
+
+    /// A first dial that fails at once (here an address nothing can be sent
+    /// to), with nothing else to join through, is dialled again on the
+    /// backoff rather than ending the join, until the budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_dial_that_fails_at_once_does_not_end_the_join() {
+        let mut m = member("m", vec![relay_at("moqt://127.0.0.1:0/team".parse().unwrap())]);
+        // Past the first dial and two redials (1 s, then 2 s later).
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended with a first dial");
     }
 
     #[tokio::test(flavor = "multi_thread")]
