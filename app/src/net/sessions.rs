@@ -3522,8 +3522,11 @@ mod socket_tests {
         )));
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        // Dropped unfinished, which ends the track with an error for its
-        // readers while the broadcast stays announced.
+        // Dropped unfinished while read, which ends the track with
+        // `Error::Dropped` for its readers while the broadcast stays
+        // announced: a track created upfront is never asked for again, only
+        // one a request handler served is (read in moq-net 0.22.3's
+        // `model/track.rs`, `Alive`'s drop and `drop_wanted`).
         drop(first);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let chooser = following();
@@ -5362,10 +5365,12 @@ mod socket_tests {
 
     /// Every join now goes through the set, the relay alone when no hosts
     /// are known. What the relay is offered by such a join, beside a join
-    /// wired as one was before: the same broadcasts at the same price, each
-    /// naming its publisher first, and one hop longer, the gate's.
+    /// wired as one was before: the same broadcasts, nothing else, at the
+    /// same price. That each names its publisher first and is one hop longer,
+    /// the gate's, is not checked: moq-net 0.22 keeps a route's hop chain to
+    /// itself (`RouteInfo::hops` is crate-private).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_join_of_the_relay_alone_offers_it_what_a_plain_join_did_one_gate_hop_apart() {
+    async fn a_join_of_the_relay_alone_offers_it_the_same_broadcasts_at_the_same_price_as_a_plain_join() {
         let relay = Meeting::older().await;
         let through_set = crate::net::testing::relaying();
         let _set = member_from("s", vec![relay_at(relay.url())], client(), Arc::new(PeerStats::default()), through_set.clone());
@@ -5390,8 +5395,6 @@ mod socket_tests {
         assert_eq!(paths, [p.clone(), s.clone()]);
         let by_set = route_within(&relay.origin, &s).await.expect("the set's route");
         let by_plain = route_within(&relay.origin, &p).await.expect("the plain route");
-        // The first hop and the chain's length were read off the route,
-        // which moq-net no longer shows: what is left is the price.
         let _ = (&through_set, &plain);
         assert_eq!(by_set.cost(), by_plain.cost(), "{by_set:?} beside {by_plain:?}");
     }
