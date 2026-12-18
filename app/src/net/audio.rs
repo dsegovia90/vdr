@@ -93,6 +93,13 @@ pub(super) const NOT_PUBLISHED: &str = "the microphone is not published in this 
      moq-audio 0.22 splits capture from publishing, and the owner of our \
      capture (mute, keeping it open, switching input, our own taps) is not built yet";
 
+/// Whether this build sends our microphone at all. While it cannot
+/// ([`publish`] refuses), presence says the microphone is off whatever the
+/// button says, so nobody in the room waits on a voice that never comes or
+/// asks someone to unmute who would not be heard. True again, or gone, when
+/// [`publish`] publishes.
+pub(super) const MICROPHONE_SENT: bool = false;
+
 /// Would register the microphone track on an existing broadcast and catalog;
 /// for now refuses, so a call goes on as with `--no-audio` for capture while
 /// still playing everyone else.

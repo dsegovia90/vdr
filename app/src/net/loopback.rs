@@ -132,8 +132,10 @@ async fn pump(
                 tokio::spawn(audio::report_aec(canceller, None));
             }
         }
+        Err(_) if no_audio => {}
         Err(error) => {
-            tracing::warn!("loopback: [audio] the microphone is not being published: {error}")
+            tracing::warn!("loopback: [audio] the microphone is not being published: {error}");
+            controls.attach_failed();
         }
     }
     route.announce()?;
