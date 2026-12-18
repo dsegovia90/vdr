@@ -48,7 +48,9 @@ pub struct AecStats {
 }
 
 impl AecStats {
-    /// From sonora's statistics and the patch's reference counter.
+    /// From sonora's statistics and, when something counts them, the
+    /// reference frames it was given (nothing does on moq-audio 0.22, where
+    /// the bug that counter found is fixed).
     ///
     /// The delay is sonora's `delay_ms`, the one it fills; its median and
     /// standard-deviation fields, and the residual-echo and divergence ones,
@@ -70,13 +72,21 @@ impl std::fmt::Display for AecStats {
         let db = |v: Option<f64>| v.map_or("?".to_string(), |v| format!("{v:.1} dB"));
         write!(
             f,
-            "erle {}, erl {}, delay {} ms, speaker reference {} frames/s at rms {}",
+            "erle {}, erl {}, delay {} ms",
             db(self.erle_db),
             db(self.erl_db),
             self.delay_ms.map_or("?".to_string(), |v| v.to_string()),
-            self.reference_frames.map_or("?".to_string(), |v| v.to_string()),
-            self.reference_rms.map_or("?".to_string(), |v| format!("{v:.4}")),
-        )
+        )?;
+        // Unmeasured is left out rather than printed as "?", which would read
+        // as a reference that stopped arriving.
+        if let Some(frames) = self.reference_frames {
+            write!(
+                f,
+                ", speaker reference {frames} frames/s at rms {}",
+                self.reference_rms.map_or("?".to_string(), |v| format!("{v:.4}")),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1749,6 +1759,26 @@ impl Drop for FpsMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_aec_line_leaves_out_a_reference_nobody_counted() {
+        let mut stats = moq_audio::aec::Stats::default();
+        stats.echo_return_loss_enhancement = Some(12.34);
+        stats.echo_return_loss = Some(-20.0);
+        stats.delay = Some(Duration::from_millis(12));
+        assert_eq!(
+            AecStats::new(&stats, None).to_string(),
+            "erle 12.3 dB, erl -20.0 dB, delay 12 ms"
+        );
+        assert_eq!(
+            AecStats::new(&stats, Some((100, 0.01))).to_string(),
+            "erle 12.3 dB, erl -20.0 dB, delay 12 ms, speaker reference 100 frames/s at rms 0.0100"
+        );
+        assert_eq!(
+            AecStats::new(&moq_audio::aec::Stats::default(), None).to_string(),
+            "erle ?, erl ?, delay ? ms"
+        );
+    }
 
     #[test]
     fn a_path_is_whichever_counters_moved() {
