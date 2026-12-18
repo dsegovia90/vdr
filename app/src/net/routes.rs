@@ -1,38 +1,58 @@
-//! What the moq stack does when one broadcast can arrive by more than one way.
+//! What moq-net 0.22 does when one broadcast can arrive by more than one way.
 //!
-//! Test-only. A room with a backup host means several live sessions at once,
-//! and everything that design rests on is library behaviour rather than ours:
-//! that two routes to one publisher are one broadcast, that a viewer can tell
-//! which session it is using, what two of our endpoints negotiate, and that
-//! what we offer can move between sessions without a redial. Each test pins
-//! one of those, so an upgrade that changes it fails here rather than in a
-//! call.
+//! Test-only. A join holds several sessions at once (the relay, its backups,
+//! the room's hosts), offers our media through a gate per session, and lets
+//! the library choose which way each viewer's copy comes in. Everything that
+//! design rests on is the library's behaviour rather than ours: what a reader
+//! sees when the way changes, how routes are ranked, how a price change
+//! travels, what a host's origin passes on, and what demand looks like. Each
+//! test pins one such fact, so a bump that changes it fails here rather than
+//! in a call.
 //!
-//! Real sessions over raw QUIC (`moql://`) on the loopback address, through
-//! `moq_tokio`'s own client and server. Two iroh endpoints offer the same ALPN
-//! list and land on raw QUIC too, so what is negotiated here should carry over;
-//! iroh itself is not exercised. A "relay" is what a host will be: one shared
-//! origin handed to every session as both publisher and subscriber.
+//! Real sessions over QUIC on the loopback address, through moq-tokio's own
+//! client and server, negotiating moq-lite-07 as every path of ours does. A
+//! relay is what a host also is: one proxying origin handed to every session
+//! it accepts, as publisher and subscriber. A gate is what a join gives each
+//! session: an origin of its own with a claim on our path, answered from the
+//! outbound origin the camera publishes into. A viewer reads through a
+//! proxying inbound origin with a session to each relay, as a member does.
+//!
+//! Which session carries the stream is read from what each gate's session
+//! uploads, because that is the cost we care about and the one thing a
+//! route's metadata cannot show: a frame every 20 ms of 1000 bytes is about
+//! 50 kB/s, and a session carrying nothing sends almost nothing.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use moq_net::{announce, broadcast, origin, Hop, Timestamp, Version};
+use moq_net::origin::{self, Claim, Link, Priority, RouteKind, RouteOptions};
+use moq_net::Identity;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-const PATH: &str = "alice";
+use super::testing::{listed, millis, relaying};
+
+const PATH: &str = "alice/camera";
 const TRACK: &str = "video";
-/// Big enough that a session carrying it stands out from its keep-alives.
-static FRAME: [u8; 1000] = [0; 1000];
+const FRAME: usize = 1000;
+/// A session carrying the stream sends at least this...
+const CARRYING: u64 = 25_000;
+/// ...and one that carries nothing, under this (keep-alives, announcements,
+/// acknowledgements; measured at under 100 B/s).
+const IDLE: u64 = 8_000;
 
 /// Long enough for anything on loopback, short enough that a hang fails fast.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-fn lite(name: &str) -> Version {
-    name.parse().expect("a version this moq-net knows")
-}
+/// How long to watch for something that should not happen.
+const QUIET: Duration = Duration::from_millis(800);
+
+/// The longest a reader may wait between two frames across a change of
+/// route that is meant to be invisible: frames come every 20 ms, and the
+/// switches measured here left gaps of about 30 ms.
+const SEAMLESS: Duration = Duration::from_millis(300);
 
 /// Aborts its task when dropped, so a test that fails leaves nothing behind.
 struct Task(JoinHandle<()>);
@@ -43,31 +63,44 @@ impl Drop for Task {
     }
 }
 
-/// One shared origin behind a listener: a relay, or a host.
+fn crypto() {
+    // Both rustls backends are in the tree, so it will not pick one itself;
+    // main does the same for the app.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+fn on_loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// One shared origin behind a listener on the loopback address: a relay, or
+/// a host.
 struct Relay {
     origin: origin::Producer,
-    addr: SocketAddr,
+    port: u16,
     sessions: Arc<Mutex<Vec<moq_net::Session>>>,
     _accepting: Task,
 }
 
 impl Relay {
-    /// `versions` empty accepts every version, as a default server does.
-    async fn start(versions: &[Version]) -> Relay {
-        install_crypto();
-        let origin = moq_tokio::origin::spawn();
+    /// Proxying, as a relay's origin is and a host's must be.
+    async fn start() -> Relay {
+        Relay::sharing(relaying()).await
+    }
+
+    async fn sharing(origin: origin::Producer) -> Relay {
+        crypto();
         let mut config = moq_tokio::server::Config::default();
-        config.listen.bind = Some(moq_tokio::listen::Bind::Addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))));
+        config.listen.bind = Some(moq_tokio::listen::Bind::Addr(on_loopback(0)));
         config.listen.tls.generate = vec!["localhost".to_string()];
-        config.listen.version = versions.to_vec();
         config.publisher = Some(origin.consume());
         config.subscriber = Some(origin.clone());
         let mut server = config.init().expect("server config").bind().await.expect("bind");
-        let addr = server.local_addr().expect("bound address");
+        let port = server.local_addr().expect("bound address").port();
         let sessions = Arc::new(Mutex::new(Vec::new()));
         let kept = sessions.clone();
         let accepting = tokio::spawn(async move {
-            while let Some(request) = server.accept().await {
+            while let Ok(request) = server.accept().await {
                 let kept = kept.clone();
                 tokio::spawn(async move {
                     if let Ok(session) = request.ok().await {
@@ -78,525 +111,975 @@ impl Relay {
         });
         Relay {
             origin,
-            addr,
+            port,
             sessions,
             _accepting: Task(accepting),
         }
     }
 
-    fn hop(&self) -> Hop {
-        self.origin.hop()
-    }
-
     fn url(&self) -> url::Url {
-        format!("moql://{}", self.addr).parse().unwrap()
+        at(self.port)
     }
 
-    /// Ends every session at once, the way a relay that dies does, then stops
+    /// Ends every session at once, as a relay that dies does, and stops
     /// accepting. The close is given a moment to reach the wire before the
     /// endpoint goes, so peers learn of it now and not at their idle timeout.
     async fn stop(self) {
         for session in self.sessions.lock().unwrap().iter() {
-            session.abort(moq_net::Error::Cancel);
+            session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    /// Tells every session it holds to go elsewhere, with no address and no
+    /// deadline, as a relay that starts to drain does, closing none.
+    fn goaway(&self) {
+        for session in self.sessions.lock().unwrap().iter() {
+            session.goaway(moq_net::goaway::Goaway::new()).expect("a first goaway");
+        }
+    }
+
+    fn sessions(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
 }
 
-fn install_crypto() {
-    // Both rustls backends are in the tree, so it will not pick one itself;
-    // main does the same for the app.
-    let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+fn at(port: u16) -> url::Url {
+    format!("moqt://localhost:{port}").parse().unwrap()
 }
 
-/// A client as the app builds one, minus iroh. `versions` empty offers all.
-fn client(versions: &[Version]) -> moq_tokio::Client {
-    install_crypto();
+/// A client as the app builds one, minus iroh, sending from the loopback
+/// address as the servers listen on it: left to its default it binds a
+/// dual-stack port, which macOS may number like another test's server, and
+/// that server then takes this client's answers (see `sessions`' tests).
+fn client_config() -> moq_tokio::client::Config {
+    crypto();
     let mut config = moq_tokio::client::Config::default();
-    // On the loopback address as the servers are: a dual-stack port can
-    // share its number with another test's server, which then takes this
-    // client's answers (see `sessions`' socket tests).
-    config.connect.bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    config.connect.bind = Some(on_loopback(0));
     config.connect.tls.insecure = Some(true);
-    config.connect.version = versions.to_vec();
-    config.init().expect("client config").with_reconnect(false)
+    config.connect.backoff.timeout = Some(PATIENCE.into());
+    config
 }
 
-async fn established(connection: moq_tokio::Connection) -> moq_tokio::Connection {
-    tokio::time::timeout(PATIENCE, connection.established())
+fn client() -> moq_tokio::Client {
+    client_config().init().expect("client config")
+}
+
+async fn established(connecting: moq_tokio::Connecting) -> moq_tokio::Connection {
+    tokio::time::timeout(PATIENCE, connecting)
         .await
         .expect("connected in time")
         .expect("connected")
 }
 
-/// A broadcast with one track, a group every 20 ms while it lives.
-struct Publishing {
-    broadcast: broadcast::Producer,
+/// Our camera: a route on the outbound origin, a frame every 20 ms carrying
+/// its own number.
+struct Camera {
+    outbound: origin::Producer,
+    route: origin::Route,
     _writing: Task,
 }
 
-fn publish(origin: &origin::Producer, announce: bool) -> Publishing {
-    let broadcast = origin.create_broadcast(PATH).unwrap();
-    let mut track = broadcast.create_track(TRACK, None).unwrap();
-    if announce {
-        broadcast.announce(origin::Route::default()).unwrap();
-    }
+fn camera() -> Camera {
+    let outbound = moq_tokio::origin::spawn();
+    let route = outbound.route(PATH, RouteOptions::hidden()).unwrap();
+    let mut track = route.broadcast().create_track(TRACK, millis()).unwrap();
+    route.announce().unwrap();
     let writing = tokio::spawn(async move {
         for n in 0u64.. {
-            if track.write_frame(Timestamp::from_millis(n * 20).unwrap(), FRAME.as_slice()).is_err() {
+            let mut payload = n.to_be_bytes().to_vec();
+            payload.resize(FRAME, 0);
+            let frame = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(n * 20).unwrap(), payload);
+            if track.write_frame(frame).is_err() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-    Publishing {
-        broadcast,
+    Camera {
+        outbound,
+        route,
         _writing: Task(writing),
     }
 }
 
-/// The group sequences a viewer receives, as they arrive. The channel closes
-/// when the subscription ends.
-fn watch_groups(broadcast: broadcast::Consumer) -> (mpsc::UnboundedReceiver<u64>, Task) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let reading = tokio::spawn(async move {
-        let Ok(track) = broadcast.track(TRACK) else { return };
-        let Ok(mut subscriber) = track.subscribe(None).await else { return };
-        while let Ok(Some(group)) = subscriber.recv_group().await {
-            if tx.send(group.sequence).is_err() {
-                return;
-            }
-        }
-    });
-    (rx, Task(reading))
-}
-
-async fn next_group(groups: &mut mpsc::UnboundedReceiver<u64>) -> Option<u64> {
-    tokio::time::timeout(PATIENCE, groups.recv()).await.expect("a group in time")
-}
-
-/// Waits for `count` more groups, all past `after`.
-async fn groups_past(groups: &mut mpsc::UnboundedReceiver<u64>, after: u64, count: usize) -> u64 {
-    let mut last = after;
-    let mut seen = 0;
-    while seen < count {
-        let sequence = next_group(groups).await.expect("the subscription is still live");
-        if sequence > after {
-            seen += 1;
-        }
-        last = last.max(sequence);
-    }
-    last
-}
-
-/// The next update for our path, within `wait`.
-async fn update_within(announced: &mut announce::Consumer, wait: Duration) -> Option<announce::Update> {
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        let update = tokio::time::timeout_at(deadline, announced.next()).await.ok()??;
-        if update.prefix.as_str() == PATH {
-            return Some(update);
-        }
-    }
-}
-
-/// A bounce of our path, within `wait`: withdrawn, then announced again,
-/// perhaps re-priced between. The announcement it ends with.
-async fn bounced(announced: &mut announce::Consumer, wait: Duration) -> announce::Update {
-    let withdrawn = update_within(announced, wait).await.expect("the path is bounced");
-    assert_eq!(withdrawn.kind, announce::Kind::Retracted, "a change of route is withdrawn first: {withdrawn:?}");
-    loop {
-        let update = update_within(announced, wait).await.expect("the path is announced again");
-        match update.kind {
-            announce::Kind::Announced => return update,
-            announce::Kind::Updated => continue,
-            announce::Kind::Retracted => panic!("withdrawn twice: {update:?}"),
-        }
-    }
-}
-
-/// Every update for our path until nothing changes for `quiet`.
-async fn settle(announced: &mut announce::Consumer, quiet: Duration) -> Vec<announce::Update> {
-    let mut updates = Vec::new();
-    while let Some(update) = update_within(announced, quiet).await {
-        updates.push(update);
-    }
-    updates
-}
-
-/// The session a route reached us through: the last hop of its chain is the
-/// origin that answered our session, a relay's or a host's.
-fn through(route: &origin::Route) -> Hop {
-    *route.hops.as_slice().last().expect("a remote route names who sent it")
-}
-
-/// Two of our endpoints, both with their default version lists, settle on
-/// moq-lite-06. A server that stops at moq-lite-05, as an older relay does,
-/// gets moq-lite-05 from the same client: the cap is the server's.
-#[tokio::test]
-async fn our_endpoints_negotiate_lite06_and_an_older_server_caps_it() {
-    let current = Relay::start(&[]).await;
-    let older = Relay::start(&[lite("moq-lite-05"), lite("moq-lite-04")]).await;
-    let client = client(&[]);
-
-    let to_current = established(client.connect(current.url())).await;
-    let to_older = established(client.connect(older.url())).await;
-
-    assert_eq!(to_current.version(), Some(lite("moq-lite-06")));
-    assert_eq!(to_older.version(), Some(lite("moq-lite-05")));
-}
-
-/// One publisher reached through two relays is one broadcast to a viewer on
-/// both: announced once, both routes starting with the publisher's own hop,
-/// and the last hop naming the relay. When the relay in use dies, the library
-/// never carries the subscription across: the broadcast ends, the path is
-/// bounced (withdrawn, then announced again through the other relay), and a
-/// fresh request reads on from there. What the call's attendance loop takes
-/// as a change of route rather than a leave (`grace.rs`).
-#[tokio::test]
-async fn one_publisher_through_two_relays_is_one_broadcast_bounced_on_failover() {
-    let a = Relay::start(&[]).await;
-    let b = Relay::start(&[]).await;
-
-    let outbound = moq_tokio::origin::spawn();
-    let _publishing = publish(&outbound, true);
-    let publisher = client(&[]).with_publisher(&outbound);
-    let _p_a = established(publisher.connect(a.url())).await;
-    let _p_b = established(publisher.connect(b.url())).await;
-
-    let inbound = moq_tokio::origin::spawn();
-    let viewer = client(&[]).with_subscriber(inbound.clone());
-    let _v_a = established(viewer.connect(a.url())).await;
-    let _v_b = established(viewer.connect(b.url())).await;
-
-    let mut announced = inbound.consume().announced();
-    let updates = settle(&mut announced, Duration::from_millis(800)).await;
-    assert_eq!(updates[0].kind, announce::Kind::Announced, "{updates:?}");
-    assert!(
-        updates[1..].iter().all(|update| update.kind == announce::Kind::Updated),
-        "a second route is an update, never a second broadcast: {updates:?}"
-    );
-    let route = updates.last().unwrap().route.clone();
-    assert_eq!(route.hops.as_slice()[0], outbound.hop(), "the publisher's identity leads");
-    assert_eq!(route.hops.len(), 2);
-    let serving = through(&route);
-    assert!(serving == a.hop() || serving == b.hop());
-
-    let broadcast = inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let (mut groups, _reading) = watch_groups(broadcast.clone());
-    let before = groups_past(&mut groups, 0, 3).await;
-
-    let (dying, surviving) = if serving == a.hop() { (a, b) } else { (b, a) };
-    let surviving_hop = surviving.hop();
-    dying.stop().await;
-
-    let update = bounced(&mut announced, PATIENCE).await;
-    assert_eq!(through(&update.route), surviving_hop);
-    assert_eq!(update.route.hops.as_slice()[0], outbound.hop());
-
-    // The old subscription ends; a fresh one reads on through the other relay.
-    tokio::time::timeout(PATIENCE, broadcast.closed()).await.expect("the old broadcast ends");
-    let again = inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let (mut groups, _reading) = watch_groups(again);
-    groups_past(&mut groups, before, 5).await;
-    drop(surviving);
-}
-
-/// A publisher's own price on a session is honoured on moq-lite-06: the viewer
-/// prefers the cheaper relay even though the dearer one connected last, which
-/// would otherwise win as the newest route.
-#[tokio::test]
-async fn a_priced_session_loses_to_a_cheaper_one_on_lite06() {
-    let cheap = Relay::start(&[]).await;
-    let dear = Relay::start(&[]).await;
-
-    let outbound = moq_tokio::origin::spawn();
-    let _publishing = publish(&outbound, true);
-    let publisher = client(&[]).with_publisher(&outbound);
-    let _p_cheap = established(publisher.connect(cheap.url())).await;
-    let _p_dear = established(publisher.clone().with_cost(100).connect(dear.url())).await;
-
-    let inbound = moq_tokio::origin::spawn();
-    let viewer = client(&[]).with_subscriber(inbound.clone());
-    let _v_cheap = established(viewer.connect(cheap.url())).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _v_dear = established(viewer.connect(dear.url())).await;
-
-    let mut announced = inbound.consume().announced();
-    let updates = settle(&mut announced, Duration::from_millis(800)).await;
-    let route = &updates.last().expect("announced").route;
-    assert_eq!(through(route), cheap.hop(), "{updates:?}");
-    assert!(route.cost.warm < 100, "{:?}", route.cost);
-}
-
-/// Over moq-lite-05 a route carries no cost, and it arrives as free to reach:
-/// it outranks an equally long moq-lite-06 route, which pays a default price
-/// per link. So with an older relay and a host on the newer version, viewers
-/// prefer the older relay without anyone pricing anything, and a price set on
-/// the lite-05 session is ignored.
-#[tokio::test]
-async fn a_lite05_route_outranks_a_lite06_one_of_the_same_length() {
-    let older = Relay::start(&[lite("moq-lite-05")]).await;
-    let current = Relay::start(&[]).await;
-
-    let outbound = moq_tokio::origin::spawn();
-    let _publishing = publish(&outbound, true);
-    let publisher = client(&[]).with_publisher(&outbound);
-    let _p_older = established(publisher.clone().with_cost(100).connect(older.url())).await;
-    let _p_current = established(publisher.connect(current.url())).await;
-
-    let inbound = moq_tokio::origin::spawn();
-    let viewer = client(&[]).with_subscriber(inbound.clone());
-    let _v_older = established(viewer.connect(older.url())).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _v_current = established(viewer.connect(current.url())).await;
-
-    let mut announced = inbound.consume().announced();
-    let updates = settle(&mut announced, Duration::from_millis(800)).await;
-    let route = &updates.last().expect("announced").route;
-    assert_eq!(through(route), older.hop(), "{updates:?}");
-    assert_eq!(route.cost.warm, 0, "{:?}", route.cost);
-}
-
-/// A moq-lite-06 link priced at zero beats a moq-lite-05 route of the same
-/// length: both are free to reach, but the older one's path is of unknown
-/// price and ranks last on that, where the newer one's is known to be free.
-/// This is what moving the call to a host rests on: a member dials the chosen
-/// host free, and everyone's media then flows through it rather than through
-/// the older relay.
-#[tokio::test]
-async fn a_free_lite06_route_beats_a_lite05_one_of_the_same_length() {
-    let older = Relay::start(&[lite("moq-lite-05")]).await;
-    let current = Relay::start(&[]).await;
-
-    let outbound = moq_tokio::origin::spawn();
-    let _publishing = publish(&outbound, true);
-    let publisher = client(&[]).with_publisher(&outbound);
-    let _p_older = established(publisher.clone().connect(older.url())).await;
-    let _p_current = established(publisher.with_cost(0).connect(current.url())).await;
-
-    let inbound = moq_tokio::origin::spawn();
-    let viewer = client(&[]).with_subscriber(inbound.clone());
-    let _v_older = established(viewer.clone().connect(older.url())).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _v_current = established(viewer.with_cost(0).connect(current.url())).await;
-
-    let mut announced = inbound.consume().announced();
-    let updates = settle(&mut announced, Duration::from_millis(800)).await;
-    let route = &updates.last().expect("announced").route;
-    assert_eq!(through(route), current.hop(), "{updates:?}");
-    assert_eq!(route.cost.warm, 0, "{:?}", route.cost);
-}
-
-/// What one session offers of ours: an origin of its own, sharing our
-/// publishing identity so every route to us still names one publisher, into
-/// which our broadcast is offered or from which it is withdrawn.
+/// What a join gives one session: an origin of its own with a claim on our
+/// path, answered from the outbound origin. Dropping it withdraws the claim.
 struct Gate {
     origin: origin::Producer,
-}
-
-/// Our broadcast offered through one gate. Dropping it withdraws the offer.
-struct Offer {
+    claim: Arc<Claim>,
     _serving: Task,
 }
 
 impl Gate {
-    fn new(outbound: &origin::Producer) -> Gate {
-        Gate {
-            origin: moq_tokio::origin::spawn_config(origin::Config::new(outbound.hop())),
-        }
-    }
-
-    fn offer(&self, broadcast: &broadcast::Producer) -> Offer {
-        let dynamic = self.origin.dynamic(PATH, origin::Route::default()).unwrap();
-        let broadcast = broadcast.consume();
-        // The handler owns the route: ending it retracts the advertisement.
+    fn offer(camera: &Camera, options: RouteOptions) -> Gate {
+        let origin = moq_tokio::origin::spawn();
+        let claim = Arc::new(origin.claim(PATH, options).unwrap());
+        let handler = claim.clone();
+        let source = camera.outbound.consume();
         let serving = tokio::spawn(async move {
-            while let Ok(request) = dynamic.requested_broadcast().await {
-                request.accept(broadcast.clone());
+            while let Some(request) = handler.requested().await {
+                match source.request(PATH, None).await {
+                    Ok(broadcast) => request.serve(broadcast),
+                    Err(error) => request.reject(error),
+                }
             }
         });
-        Offer {
+        Gate {
+            origin,
+            claim,
             _serving: Task(serving),
         }
     }
+
+    async fn dial(&self, relay: &Relay) -> moq_tokio::Connection {
+        established(client().with_publisher(&self.origin).connect(relay.url())).await
+    }
 }
 
-/// Bytes per second a session sends, measured over `over`.
+/// One identity given to every gate of a run, so the gates are one stream.
+fn shared(identity: &Identity) -> RouteOptions {
+    RouteOptions::default().with_identity(identity.clone(), 0)
+}
+
+/// What a reader of the path saw, in order.
+#[derive(Debug)]
+enum Seen {
+    /// `follow` handed out another broadcast.
+    Broadcast,
+    /// A frame arrived.
+    Frame,
+    /// `follow` said the path went offline.
+    Offline,
+}
+
+/// Reads the path as a viewer would: `follow`, and the video of each
+/// broadcast it yields, for as long as it lasts.
+struct Reader {
+    seen: mpsc::UnboundedReceiver<(Instant, Seen)>,
+    log: Vec<(Instant, Seen)>,
+    _following: Task,
+}
+
+impl Reader {
+    /// Drops what it read of a broadcast once `follow` hands out the next,
+    /// as the follow docs ask.
+    fn follow(origin: &origin::Producer) -> Reader {
+        Reader::start(origin, false)
+    }
+
+    /// Keeps reading every broadcast `follow` hands out until it ends.
+    fn hoarding(origin: &origin::Producer) -> Reader {
+        Reader::start(origin, true)
+    }
+
+    fn start(origin: &origin::Producer, keep: bool) -> Reader {
+        let consumer = origin.consume();
+        let (tx, seen) = mpsc::unbounded_channel();
+        let following = tokio::spawn(async move {
+            let mut following = consumer.follow(PATH, None).unwrap();
+            let mut readers = Vec::new();
+            loop {
+                let broadcast = match following.available().await {
+                    Ok(Some(broadcast)) => broadcast,
+                    Ok(None) => {
+                        let _ = tx.send((Instant::now(), Seen::Offline));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let _ = tx.send((Instant::now(), Seen::Broadcast));
+                if !keep {
+                    readers.clear();
+                }
+                let tx = tx.clone();
+                readers.push(Task(tokio::spawn(async move {
+                    let subscribed = match broadcast.track(TRACK) {
+                        Ok(track) => track.subscribe(None).await.ok(),
+                        Err(_) => None,
+                    };
+                    let Some(mut subscriber) = subscribed else { return };
+                    while let Ok(Some(mut group)) = subscriber.recv_group().await {
+                        while let Ok(Some(_)) = group.read_frame().await {
+                            let _ = tx.send((Instant::now(), Seen::Frame));
+                        }
+                    }
+                })));
+            }
+        });
+        Reader {
+            seen,
+            log: Vec::new(),
+            _following: Task(following),
+        }
+    }
+
+    /// Waits for `count` frames that arrive from now on, keeping everything
+    /// seen meanwhile, including what was waiting in the channel from before.
+    async fn frames(&mut self, count: usize) {
+        let since = Instant::now();
+        let mut frames = 0;
+        while frames < count {
+            let seen = tokio::time::timeout(PATIENCE, self.seen.recv())
+                .await
+                .expect("frames in time")
+                .expect("still reading");
+            if seen.0 >= since && matches!(seen.1, Seen::Frame) {
+                frames += 1;
+            }
+            self.log.push(seen);
+        }
+    }
+
+    /// Keeps everything seen for `over`.
+    async fn watch(&mut self, over: Duration) {
+        let until = tokio::time::Instant::now() + over;
+        while let Ok(Some(seen)) = tokio::time::timeout_at(until, self.seen.recv()).await {
+            self.log.push(seen);
+        }
+    }
+
+    /// Waits until `follow` says the path went offline.
+    async fn offline(&mut self) {
+        loop {
+            let seen = tokio::time::timeout(PATIENCE, self.seen.recv())
+                .await
+                .expect("offline in time")
+                .expect("still reading");
+            let offline = matches!(seen.1, Seen::Offline);
+            self.log.push(seen);
+            if offline {
+                return;
+            }
+        }
+    }
+
+    /// How many broadcasts `follow` handed out after `since`.
+    fn broadcasts(&self, since: Instant) -> usize {
+        self.log.iter().filter(|(at, seen)| *at >= since && matches!(seen, Seen::Broadcast)).count()
+    }
+
+    /// How many times `follow` said the path went offline after `since`.
+    fn offlines(&self, since: Instant) -> usize {
+        self.log.iter().filter(|(at, seen)| *at >= since && matches!(seen, Seen::Offline)).count()
+    }
+
+    /// The longest wait between two frames, from the last one before `since`.
+    fn longest_gap(&self, since: Instant) -> Duration {
+        let frames: Vec<Instant> = self.log.iter().filter(|(_, seen)| matches!(seen, Seen::Frame)).map(|(at, _)| *at).collect();
+        let first = frames.iter().rposition(|at| *at < since).unwrap_or(0);
+        frames[first..].windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default()
+    }
+}
+
+/// How often a session's counters are sampled while someone reads them
+/// (moq-net's `POLL_INTERVAL`), and a margin.
+const SAMPLED: Duration = Duration::from_millis(150);
+
+/// Bytes a second a connection sends, measured over `over`.
 async fn upload(connection: &moq_tokio::Connection, over: Duration) -> u64 {
     let monitor = connection.monitor();
-    let sent = || monitor.stats().and_then(|stats| stats.bytes_sent).expect("the transport counts bytes");
-    let start = sent();
-    tokio::time::sleep(over).await;
-    (sent() - start) * 1000 / over.as_millis() as u64
+    rate(over, || monitor.stats().and_then(|stats| stats.bytes_sent).unwrap_or(0)).await
 }
 
-/// The publisher, a gate per relay, and a viewer on both relays.
-struct Offering {
-    a: Relay,
-    b: Relay,
-    outbound: origin::Producer,
-    publishing: Publishing,
-    gate_a: Gate,
-    gate_b: Gate,
-    p_a: moq_tokio::Connection,
-    _p_b: moq_tokio::Connection,
-    inbound: origin::Producer,
-    _v_a: moq_tokio::Connection,
-    _v_b: moq_tokio::Connection,
+/// A counter's rate over `over`, read every 20 ms so the session keeps
+/// sampling its transport.
+async fn rate(over: Duration, total: impl Fn() -> u64) -> u64 {
+    let ask = |until: Instant| {
+        let total = &total;
+        async move {
+            while Instant::now() < until {
+                total();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            total()
+        }
+    };
+    let start = ask(Instant::now() + SAMPLED).await;
+    let end = ask(Instant::now() + over).await;
+    end.saturating_sub(start) * 1000 / over.as_millis() as u64
 }
 
-impl Offering {
-    async fn new() -> Offering {
-        let a = Relay::start(&[]).await;
-        let b = Relay::start(&[]).await;
-        let outbound = moq_tokio::origin::spawn();
-        let publishing = publish(&outbound, false);
-        let gate_a = Gate::new(&outbound);
-        let gate_b = Gate::new(&outbound);
-        let p_a = established(client(&[]).with_publisher(&gate_a.origin).connect(a.url())).await;
-        let p_b = established(client(&[]).with_publisher(&gate_b.origin).connect(b.url())).await;
-        let inbound = moq_tokio::origin::spawn();
-        let viewer = client(&[]).with_subscriber(inbound.clone());
-        let v_a = established(viewer.connect(a.url())).await;
-        let v_b = established(viewer.connect(b.url())).await;
-        Offering {
-            a,
-            b,
-            outbound,
-            publishing,
-            gate_a,
-            gate_b,
-            p_a,
-            _p_b: p_b,
-            inbound,
-            _v_a: v_a,
-            _v_b: v_b,
+/// What two sessions upload at once, over half a second.
+async fn uploads(a: &moq_tokio::Connection, b: &moq_tokio::Connection) -> (u64, u64) {
+    let over = Duration::from_millis(500);
+    tokio::join!(upload(a, over), upload(b, over))
+}
+
+/// Which of two sessions carries the stream: `Some(0)` or `Some(1)` when one
+/// does and the other is idle, `None` otherwise.
+fn carrier((a, b): (u64, u64)) -> Option<usize> {
+    match (a, b) {
+        (a, b) if a >= CARRYING && b < IDLE => Some(0),
+        (a, b) if b >= CARRYING && a < IDLE => Some(1),
+        _ => None,
+    }
+}
+
+/// Waits until `which` alone carries, failing after `PATIENCE`.
+async fn carried_by(a: &moq_tokio::Connection, b: &moq_tokio::Connection, which: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let rates = uploads(a, b).await;
+        if carrier(rates) == Some(which) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never carried by {which} alone: {rates:?} B/s");
+    }
+}
+
+/// The next route event for our path within `wait`.
+async fn next_route(routes: &mut origin::Routes, wait: Duration) -> Option<(RouteKind, origin::RouteInfo)> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let event = tokio::time::timeout_at(deadline, routes.next()).await.ok()??;
+        if event.announce.prefix.as_str() == PATH {
+            return Some((event.kind, event.announce.route));
         }
     }
 }
 
-/// Two sessions stay up for receiving while our broadcast is offered on only
-/// one; the other relay never hears of it. The offer then moves to the other
-/// session, opened there before it is withdrawn here, with no redial: the
-/// viewer sees the path bounced through the other relay, and a fresh request
-/// reads on there. Once the viewer lets the old read go, the old session
-/// stops uploading.
-#[tokio::test]
-async fn an_offer_moves_between_live_sessions_without_a_redial() {
-    let call = Offering::new().await;
-    let offer_a = call.gate_a.offer(&call.publishing.broadcast);
-
-    let mut announced = call.inbound.consume().announced();
-    let first = update_within(&mut announced, PATIENCE).await.expect("announced");
-    assert_eq!(through(&first.route), call.a.hop());
-    let mut at_b = call.b.origin.consume().announced();
-    assert!(
-        update_within(&mut at_b, Duration::from_millis(500)).await.is_none(),
-        "the session we do not offer on carries nothing of ours"
-    );
-
-    let broadcast = call.inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let (mut groups, reading) = watch_groups(broadcast);
-    let before = groups_past(&mut groups, 0, 3).await;
-    let uploading = upload(&call.p_a, Duration::from_millis(500)).await;
-
-    let moved = Instant::now();
-    let _offer_b = call.gate_b.offer(&call.publishing.broadcast);
-    let at_relay = update_within(&mut at_b, PATIENCE).await.expect("offered at b");
-    assert_eq!(at_relay.route.hops.as_slice(), [call.outbound.hop()], "one publisher identity across gates");
-    drop(offer_a);
-
-    let update = bounced(&mut announced, PATIENCE).await;
-    assert_eq!(through(&update.route), call.b.hop());
-    let took = moved.elapsed();
-    assert!(took < Duration::from_secs(2), "the move took {took:?}");
-    eprintln!("offer moved: bounced after {took:?}");
-
-    // As the call's readers do on a bounce: the old read goes, a fresh one starts.
-    drop(reading);
-    let again = call.inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let (mut groups, _reading) = watch_groups(again);
-    groups_past(&mut groups, before, 5).await;
-    let after = upload(&call.p_a, Duration::from_millis(500)).await;
-    assert!(after * 5 < uploading, "the old session still uploads {after} B/s, was {uploading} B/s");
+/// Every route event for our path until nothing changes for `quiet`.
+async fn settle(routes: &mut origin::Routes, quiet: Duration) -> Vec<(RouteKind, origin::RouteInfo)> {
+    let mut events = Vec::new();
+    while let Some(event) = next_route(routes, quiet).await {
+        events.push(event);
+    }
+    events
 }
 
-/// Withdrawing an offer is not a hang-up. Retracting the only route ends the
-/// viewer's broadcast for new requests, but a track already flowing carries on
-/// through the withdrawn session, uploading, for as long as the viewer reads
-/// it; an offer elsewhere is announced as new rather than spliced in. So a
-/// move must open the new offer before closing the old one, and a viewer that
-/// sees a retraction must drop what it holds.
-#[tokio::test]
-async fn a_withdrawn_offer_keeps_its_tracks_in_flight() {
-    let call = Offering::new().await;
-    let offer_a = call.gate_a.offer(&call.publishing.broadcast);
-
-    let mut announced = call.inbound.consume().announced();
-    update_within(&mut announced, PATIENCE).await.expect("announced");
-    let broadcast = call.inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let (mut groups, _reading) = watch_groups(broadcast);
-    let before = groups_past(&mut groups, 0, 3).await;
-    let uploading = upload(&call.p_a, Duration::from_millis(500)).await;
-
-    drop(offer_a);
-    let retracted = update_within(&mut announced, PATIENCE).await.expect("retracted");
-    assert_eq!(retracted.kind, announce::Kind::Retracted);
-    let _offer_b = call.gate_b.offer(&call.publishing.broadcast);
-    let again = update_within(&mut announced, PATIENCE).await.expect("announced again");
-    assert_eq!(again.kind, announce::Kind::Announced, "a new broadcast, not a move");
-
-    groups_past(&mut groups, before, 25).await;
-    let after = upload(&call.p_a, Duration::from_millis(500)).await;
-    assert!(after * 2 > uploading, "the withdrawn session still uploads: {after} B/s, was {uploading} B/s");
-
-    drop(_reading);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let stopped = upload(&call.p_a, Duration::from_millis(500)).await;
-    assert!(stopped * 5 < uploading, "once nobody reads, it stops: {stopped} B/s, was {uploading} B/s");
+/// Waits until our path is listed present. An announcement stream
+/// coalesces what it has not handed out yet, so a path listed and then
+/// withdrawn before anyone looked is never listed at all.
+async fn present(announced: &mut moq_net::announce::Consumer) {
+    loop {
+        let event = tokio::time::timeout(PATIENCE, announced.next()).await.expect("listed in time").expect("listing");
+        if listed(&event) == Some((PATH, true)) {
+            return;
+        }
+    }
 }
 
-/// A track that is written once and then left alone, as a catalog is, read
-/// across a move of the offer, and then asked for afresh: at the viewer's own
-/// origin where the read was carried across, and by a viewer who joins the
-/// relay the offer moved to afterwards. Every one of them gets the group
-/// the publisher has, with moq-net 0.3 at every node.
-///
-/// Pinned because the production relay runs an older moq-net, behind which a
-/// later reader was seen to get nothing until the publisher wrote again;
-/// this says the carried-over read alone does not cause that here, so the
-/// publisher's rewrite (`fresh.rs`) is for the older relay, and for whatever
-/// changes this.
+/// Whether our path was listed absent within `over`.
+async fn went_absent(announced: &mut moq_net::announce::Consumer, over: Duration) -> bool {
+    let until = tokio::time::Instant::now() + over;
+    while let Ok(Some(event)) = tokio::time::timeout_at(until, announced.next()).await {
+        if listed(&event) == Some((PATH, false)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A viewer with a session to each relay.
+struct Viewer {
+    inbound: origin::Producer,
+    _sessions: Vec<moq_tokio::Connection>,
+}
+
+async fn viewer(relays: &[&Relay]) -> Viewer {
+    viewer_on(relays, relaying()).await
+}
+
+async fn viewer_on(relays: &[&Relay], inbound: origin::Producer) -> Viewer {
+    let mut sessions = Vec::new();
+    for relay in relays {
+        sessions.push(established(client().with_subscriber(inbound.clone()).connect(relay.url())).await);
+    }
+    Viewer {
+        inbound,
+        _sessions: sessions,
+    }
+}
+
+/// A camera offered through a gate on each of two relays, and a viewer on
+/// both.
+struct Call {
+    a: Relay,
+    b: Relay,
+    _camera: Camera,
+    gate_a: Gate,
+    gate_b: Gate,
+    p_a: moq_tokio::Connection,
+    p_b: moq_tokio::Connection,
+    viewer: Viewer,
+}
+
+impl Call {
+    async fn new(options_a: RouteOptions, options_b: RouteOptions) -> Call {
+        let a = Relay::start().await;
+        let b = Relay::start().await;
+        let camera = camera();
+        let gate_a = Gate::offer(&camera, options_a);
+        let gate_b = Gate::offer(&camera, options_b);
+        let p_a = gate_a.dial(&a).await;
+        let p_b = gate_b.dial(&b).await;
+        let viewer = viewer(&[&a, &b]).await;
+        Call {
+            a,
+            b,
+            _camera: camera,
+            gate_a,
+            gate_b,
+            p_a,
+            p_b,
+            viewer,
+        }
+    }
+
+    async fn carrier(&self) -> Option<usize> {
+        carrier(uploads(&self.p_a, &self.p_b).await)
+    }
+
+    async fn carried_by(&self, which: usize) {
+        carried_by(&self.p_a, &self.p_b, which).await
+    }
+}
+
+/// Every path of ours speaks moq-lite-07: two of our endpoints with their
+/// default version lists settle on it.
 #[tokio::test]
-async fn a_later_reader_of_a_quiet_track_carried_across_a_move_gets_its_group() {
-    const QUIET: &str = "catalog.json";
-    let call = Offering::new().await;
-    let mut quiet = call.publishing.broadcast.create_track(QUIET, None).unwrap();
-    quiet.write_frame(Timestamp::from_millis(1).unwrap(), FRAME.as_slice()).unwrap();
-    let offer_a = call.gate_a.offer(&call.publishing.broadcast);
+async fn our_endpoints_negotiate_lite07() {
+    let relay = Relay::start().await;
+    let connection = established(client().connect(relay.url())).await;
+    assert_eq!(connection.version(), Some("moq-lite-07".parse().unwrap()));
+}
 
-    let mut announced = call.inbound.consume().announced();
-    update_within(&mut announced, PATIENCE).await.expect("announced");
-    let broadcast = call.inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let mut first = broadcast.track(QUIET).unwrap().subscribe(None).await.unwrap();
-    let group = tokio::time::timeout(PATIENCE, first.recv_group()).await.expect("in time").unwrap();
-    assert_eq!(group.map(|group| group.sequence), Some(0));
+/// Two gates offering one path under one identity are one stream: the
+/// viewer pulls it through one session only, and when that relay dies the
+/// library carries the reader across to the other with no new broadcast, no
+/// offline, no withdrawal of the path and no gap a viewer would see. The
+/// route event is an update in place.
+#[tokio::test]
+async fn one_identity_switches_relays_invisibly_when_the_carrier_dies() {
+    let identity = Identity::random();
+    let call = Call::new(shared(&identity), shared(&identity)).await;
+    let mut routes = call.viewer.inbound.consume().routes();
+    let mut announced = call.viewer.inbound.consume().announced();
+    present(&mut announced).await;
+    let mut reader = Reader::follow(&call.viewer.inbound);
+    reader.frames(10).await;
+    settle(&mut routes, Duration::from_millis(300)).await;
+    let carrying = call.carrier().await.expect("one session carries, never both");
 
-    let _offer_b = call.gate_b.offer(&call.publishing.broadcast);
-    drop(offer_a);
-    let update = update_within(&mut announced, PATIENCE).await.expect("the route moves");
-    assert_eq!(through(&update.route), call.b.hop());
+    let Call { a, b, p_a, p_b, .. } = call;
+    let (dying, _kept, surviving) = if carrying == 0 { (a, b, &p_b) } else { (b, a, &p_a) };
+    let stopped = Instant::now();
+    dying.stop().await;
 
-    let later = call.inbound.consume().routed_broadcast(PATH).await.unwrap();
-    let mut second = later.track(QUIET).unwrap().subscribe(None).await.unwrap();
-    let group = tokio::time::timeout(PATIENCE, second.recv_group()).await.expect("the later reader here gets a group");
-    assert_eq!(group.unwrap().map(|group| group.sequence), Some(0));
+    let (kind, _) = next_route(&mut routes, PATIENCE).await.expect("the route changes");
+    assert_eq!(kind, RouteKind::Update, "within one identity a change of way is an update");
+    assert!(!went_absent(&mut announced, QUIET).await, "the path is never listed absent");
+    reader.frames(25).await;
+    assert_eq!(reader.broadcasts(stopped), 0, "follow hands out nothing new");
+    assert_eq!(reader.offlines(stopped), 0);
+    let gap = reader.longest_gap(stopped);
+    assert!(gap < SEAMLESS, "the reader waited {gap:?} for a frame");
+    assert!(upload(surviving, Duration::from_millis(500)).await >= CARRYING);
+}
 
-    let theirs = moq_tokio::origin::spawn();
-    let _joined = established(client(&[]).with_subscriber(theirs.clone()).connect(call.b.url())).await;
-    let broadcast = tokio::time::timeout(PATIENCE, theirs.consume().routed_broadcast(PATH)).await.expect("in time").unwrap();
-    let mut third = broadcast.track(QUIET).unwrap().subscribe(None).await.unwrap();
-    let group = tokio::time::timeout(PATIENCE, third.recv_group()).await.expect("a later viewer at the relay gets a group");
-    assert_eq!(group.unwrap().map(|group| group.sequence), Some(0));
+/// Two gates under two identities are two streams. Only one is pulled,
+/// while the reader drops what it read of a broadcast once follow hands out
+/// the next. When the carrying relay dies, the route event is a restart,
+/// the path stays listed, and follow hands out the other identity's
+/// broadcast, which reads on at once.
+#[tokio::test]
+async fn another_identity_restarts_the_reader_when_the_carrier_dies() {
+    let call = Call::new(RouteOptions::default(), RouteOptions::default()).await;
+    let mut routes = call.viewer.inbound.consume().routes();
+    let mut announced = call.viewer.inbound.consume().announced();
+    present(&mut announced).await;
+    let mut reader = Reader::follow(&call.viewer.inbound);
+    reader.frames(10).await;
+    settle(&mut routes, Duration::from_millis(300)).await;
+    let carrying = call.carrier().await.expect("one session carries, never both");
+
+    let Call { a, b, .. } = call;
+    let (dying, _kept) = if carrying == 0 { (a, b) } else { (b, a) };
+    let stopped = Instant::now();
+    dying.stop().await;
+
+    let (kind, _) = next_route(&mut routes, PATIENCE).await.expect("the route changes");
+    assert_eq!(kind, RouteKind::Restart, "another identity taking the path is a restart");
+    assert!(!went_absent(&mut announced, QUIET).await, "the path stays listed");
+    reader.frames(25).await;
+    assert_eq!(reader.broadcasts(stopped), 1, "follow hands out the other identity's broadcast");
+    assert_eq!(reader.offlines(stopped), 0);
+}
+
+/// A broadcast that lost the path to another identity stays with its
+/// readers for as long as its own route lasts, and goes on pulling through
+/// its session: a reader that keeps it costs a second upload. Dropping it
+/// when follow hands out the next one stops that.
+#[tokio::test]
+async fn a_read_left_on_the_old_identity_keeps_its_session_uploading() {
+    for hoarding in [true, false] {
+        let a = Relay::start().await;
+        let b = Relay::start().await;
+        let camera = camera();
+        let gate_a = Gate::offer(&camera, RouteOptions::default().with_cost(20));
+        let p_a = gate_a.dial(&a).await;
+        let viewer = viewer(&[&a, &b]).await;
+        let mut reader = if hoarding { Reader::hoarding(&viewer.inbound) } else { Reader::follow(&viewer.inbound) };
+        reader.frames(10).await;
+
+        // Cheaper, under an identity of its own: it takes the path.
+        let gate_b = Gate::offer(&camera, RouteOptions::default().with_cost(10));
+        let p_b = gate_b.dial(&b).await;
+        let since = Instant::now();
+        reader.frames(10).await;
+        reader.watch(Duration::from_millis(300)).await;
+        assert_eq!(reader.broadcasts(since), 1, "follow hands out the cheaper identity's broadcast");
+
+        let (up_a, up_b) = uploads(&p_a, &p_b).await;
+        assert!(up_b >= CARRYING, "the new identity is pulled: {up_b} B/s");
+        match hoarding {
+            true => assert!(up_a >= CARRYING, "the old one too, while it is read: {up_a} B/s"),
+            false => assert!(up_a < IDLE, "the old one goes quiet once its read is dropped: {up_a} B/s"),
+        }
+    }
+}
+
+/// A cheaper claim wins, and `Claim::set_cost` on a live claim moves the
+/// winner: the viewer hears the new price within moments, the other session
+/// takes over the upload and the first goes quiet, and the reader never
+/// notices. Only the winning route is reported: re-pricing the loser while
+/// it stays the loser says nothing downstream. One unit cheaper wins, at
+/// once; nothing holds the old winner in place.
+#[tokio::test]
+async fn a_live_reprice_moves_the_carrier_without_a_restart() {
+    let identity = Identity::random();
+    let call = Call::new(shared(&identity).with_cost(10), shared(&identity).with_cost(20)).await;
+    let mut routes = call.viewer.inbound.consume().routes();
+    let began = Instant::now();
+    let mut reader = Reader::follow(&call.viewer.inbound);
+    reader.frames(10).await;
+    let events = settle(&mut routes, Duration::from_millis(300)).await;
+    assert_eq!(events.last().expect("announced").1.cost().value(), 12, "{events:?}");
+    call.carried_by(0).await;
+
+    let repriced = Instant::now();
+    call.gate_b.claim.set_cost(5).unwrap();
+    let (kind, route) = next_route(&mut routes, PATIENCE).await.expect("the new price arrives");
+    let heard = repriced.elapsed();
+    assert_eq!((kind, route.cost().value()), (RouteKind::Update, 7));
+    assert!(heard < Duration::from_millis(500), "heard after {heard:?}");
+    call.carried_by(1).await;
+    eprintln!("reprice: heard after {heard:?}, carried by the other within {:?}", repriced.elapsed());
+
+    // The loser re-priced, still the loser: nothing reaches the viewer.
+    call.gate_a.claim.set_cost(9).unwrap();
+    assert!(next_route(&mut routes, QUIET).await.is_none(), "a loser's price is not reported");
+
+    // One unit dearer than the other is enough to lose, at once.
+    call.gate_b.claim.set_cost(10).unwrap();
+    let (_, route) = next_route(&mut routes, PATIENCE).await.expect("the winner changes");
+    assert_eq!(route.cost().value(), 11);
+    call.carried_by(0).await;
+    reader.frames(10).await;
+    assert_eq!(reader.broadcasts(began), 1, "one broadcast all along");
+    assert!(reader.longest_gap(repriced) < SEAMLESS);
+}
+
+/// `Route::set_cost` on a live exact route re-prices it in place too.
+#[tokio::test]
+async fn a_live_route_reprices_in_place() {
+    let relay = Relay::start().await;
+    let camera = camera();
+    let _publishing = established(client().with_publisher(&camera.outbound).connect(relay.url())).await;
+    let viewer = viewer(&[&relay]).await;
+    let mut routes = viewer.inbound.consume().routes();
+    let (kind, route) = next_route(&mut routes, PATIENCE).await.expect("announced");
+    assert_eq!((kind, route.cost().value()), (RouteKind::Start, 2));
+
+    camera.route.set_cost(40).unwrap();
+    let (kind, route) = next_route(&mut routes, PATIENCE).await.expect("re-priced");
+    assert_eq!((kind, route.cost().value()), (RouteKind::Update, 42));
+}
+
+/// A route's cost at a reader is the claim's own plus every link's on the
+/// way, each link priced by whoever dialled it, and an unpriced link costs
+/// one. A relay passes on its winner's cost and adds nothing of its own.
+#[tokio::test]
+async fn link_costs_add_up_along_the_way() {
+    let relay = Relay::start().await;
+    let camera = camera();
+    let gate = Gate::offer(&camera, RouteOptions::default().with_cost(10));
+    let _publishing = gate.dial(&relay).await;
+    let inbound = relaying();
+    let _viewing = established(client().with_cost(7).with_subscriber(inbound.clone()).connect(relay.url())).await;
+
+    let mut at_relay = relay.origin.consume().routes();
+    let (_, route) = next_route(&mut at_relay, PATIENCE).await.expect("announced at the relay");
+    assert_eq!(route.cost().value(), 10 + 1, "the claim, and the gate's unpriced link");
+    let mut at_viewer = inbound.consume().routes();
+    let (_, route) = next_route(&mut at_viewer, PATIENCE).await.expect("announced at the viewer");
+    assert_eq!(route.cost().value(), 10 + 1 + 7, "and the viewer's own link");
+}
+
+/// A link cannot be free on moq-lite-07: our own side refuses to send a
+/// zero price in its SETUP, so the dial fails. A link's price is set at the
+/// dial and nothing changes it on a live session.
+#[tokio::test]
+async fn a_free_link_is_refused_on_lite07() {
+    let relay = Relay::start().await;
+    let dialled = tokio::time::timeout(PATIENCE, client().with_cost(0).connect(relay.url()))
+        .await
+        .expect("an answer in time");
+    assert!(dialled.is_err(), "a free link is refused");
+    let _accepted = established(client().with_cost(1).connect(relay.url())).await;
+}
+
+/// A route of equal rank that arrives later takes the path over: within one
+/// identity that is invisible to the reader, but it moves the upload. Seen
+/// every time, whichever relay's or gate's node id is lower, and whether the
+/// viewer's origin takes the sessions as local or as peers. moq-net's docs
+/// say the opposite (a route of equal rank that arrives later never
+/// displaces the one in use); this pins what it does.
+#[tokio::test]
+async fn an_equal_newcomer_takes_the_path_over() {
+    for link in [Link::Local, Link::Peer] {
+        let identity = Identity::random();
+        let a = Relay::start().await;
+        let b = Relay::start().await;
+        let camera = camera();
+        let gate_a = Gate::offer(&camera, shared(&identity).with_cost(10));
+        let p_a = gate_a.dial(&a).await;
+        let viewer = viewer_on(&[&a, &b], relaying().with_link(link)).await;
+        let mut reader = Reader::follow(&viewer.inbound);
+        reader.frames(10).await;
+
+        let arrived = Instant::now();
+        let gate_b = Gate::offer(&camera, shared(&identity).with_cost(10));
+        let p_b = gate_b.dial(&b).await;
+        carried_by(&p_a, &p_b, 1).await;
+        reader.frames(10).await;
+        assert_eq!(reader.broadcasts(arrived), 0, "{link:?}: invisible to the reader");
+        assert!(reader.longest_gap(arrived) < SEAMLESS, "{link:?}");
+    }
+}
+
+/// A link's priority ranks before any price, and a route ranks by the
+/// lowest priority on its way: promoting the link we read on gains nothing
+/// while the links before it are neutral, and demoting the other one does
+/// what promoting was meant to.
+#[tokio::test]
+async fn link_priority_beats_cost_but_only_a_demotion_counts() {
+    let identity = Identity::random();
+    let a = Relay::start().await;
+    let b = Relay::start().await;
+    let camera = camera();
+    let gate_a = Gate::offer(&camera, shared(&identity).with_cost(100));
+    let gate_b = Gate::offer(&camera, shared(&identity).with_cost(1));
+    let p_a = gate_a.dial(&a).await;
+    let p_b = gate_b.dial(&b).await;
+
+    let promoted = (Priority::new(1), Priority::default(), 1);
+    let demoted = (Priority::default(), Priority::new(-1), 0);
+    for (on_a, on_b, carries) in [promoted, demoted] {
+        let inbound = relaying();
+        let _via_a = established(client().with_subscriber(inbound.clone().with_priority(on_a)).connect(a.url())).await;
+        let _via_b = established(client().with_subscriber(inbound.clone().with_priority(on_b)).connect(b.url())).await;
+        let mut reader = Reader::follow(&inbound);
+        reader.frames(10).await;
+        carried_by(&p_a, &p_b, carries).await;
+    }
+}
+
+/// A host's shared origin passes its guests one another's routes only when
+/// it proxies. Without, a guest hears of the host's own broadcasts only, and
+/// a request for another guest's path finds nothing to route through.
+#[tokio::test]
+async fn a_host_passes_guests_on_only_as_a_proxy() {
+    for proxy in [false, true] {
+        let mut config = origin::Config::default();
+        config.proxy = proxy;
+        let host = Relay::sharing(moq_tokio::origin::spawn_config(config)).await;
+        let _own = host.origin.route("host/camera", RouteOptions::default()).unwrap();
+        let camera = camera();
+        let _publishing = established(client().with_publisher(&camera.outbound).connect(host.url())).await;
+        let inbound = relaying();
+        let _viewing = established(client().with_subscriber(inbound.clone()).connect(host.url())).await;
+
+        let mut announced = inbound.consume().announced();
+        let mut present = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout(QUIET, announced.next()).await {
+            if let Some((path, true)) = listed(&event) {
+                present.push(path.to_string());
+            }
+        }
+        present.sort();
+        let requested = tokio::time::timeout(PATIENCE, inbound.consume().request(PATH, None))
+            .await
+            .expect("an answer in time");
+        match proxy {
+            true => {
+                assert_eq!(present, [PATH, "host/camera"]);
+                assert!(requested.is_ok());
+            }
+            false => {
+                assert_eq!(present, ["host/camera"], "only the host's own");
+                let refused = matches!(requested, Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)));
+                assert!(refused, "{:?}", requested.map(|_| ()));
+            }
+        }
+    }
+}
+
+/// A route names the session it came in on only where the session was
+/// given a peer or upstream handle of the origin, and then by the id the
+/// session assigned its peer. On a local handle, as the app's are now, it
+/// names nothing. Reading works the same either way.
+#[tokio::test]
+async fn peer_node_names_the_session_only_on_a_peer_link() {
+    let relay = Relay::start().await;
+    let camera = camera();
+    let _publishing = established(client().with_publisher(&camera.outbound).connect(relay.url())).await;
+    for link in [Link::Local, Link::Peer, Link::Upstream] {
+        let inbound = relaying();
+        let viewing = established(client().with_subscriber(inbound.clone().with_link(link)).connect(relay.url())).await;
+        let mut routes = inbound.consume().routes();
+        let (_, route) = next_route(&mut routes, PATIENCE).await.expect("announced");
+        let expected = (link != Link::Local).then(|| viewing.peer_node());
+        assert_eq!(route.peer_node(), expected, "{link:?}");
+        Reader::follow(&inbound).frames(5).await;
+    }
+}
+
+/// Dropping the only claim ends the path: the route event says its
+/// publisher ended it, the path is listed absent and follow says it went
+/// offline. Nothing is withdrawn by hand.
+#[tokio::test]
+async fn dropping_the_only_claim_ends_the_path() {
+    let relay = Relay::start().await;
+    let camera = camera();
+    let gate = Gate::offer(&camera, RouteOptions::default());
+    let _publishing = gate.dial(&relay).await;
+    let viewer = viewer(&[&relay]).await;
+    let mut routes = viewer.inbound.consume().routes();
+    let mut announced = viewer.inbound.consume().announced();
+    present(&mut announced).await;
+    let mut reader = Reader::follow(&viewer.inbound);
+    reader.frames(5).await;
+    settle(&mut routes, Duration::from_millis(200)).await;
+
+    drop(gate);
+    let (kind, _) = next_route(&mut routes, PATIENCE).await.expect("the route goes");
+    assert_eq!(kind, RouteKind::End);
+    assert!(went_absent(&mut announced, PATIENCE).await);
+    reader.offline().await;
+}
+
+/// The only relay dying is not at once a leave: the route is first held
+/// unavailable, still listed, then goes offline with the path listed absent
+/// and follow saying so, within moments (about 0.7 s measured). Any grace
+/// on our side counts from the second step, not the first.
+#[tokio::test]
+async fn the_only_relay_dying_holds_the_route_unavailable_then_takes_it_offline() {
+    let relay = Relay::start().await;
+    let camera = camera();
+    let gate = Gate::offer(&camera, RouteOptions::default());
+    let _publishing = gate.dial(&relay).await;
+    let viewer = viewer(&[&relay]).await;
+    let mut routes = viewer.inbound.consume().routes();
+    let mut reader = Reader::follow(&viewer.inbound);
+    reader.frames(5).await;
+    settle(&mut routes, Duration::from_millis(200)).await;
+
+    let stopped = Instant::now();
+    relay.stop().await;
+    let (kind, route) = next_route(&mut routes, PATIENCE).await.expect("the route changes");
+    assert_eq!(kind, RouteKind::Update);
+    assert!(!route.available(), "held, unavailable");
+    let (kind, _) = next_route(&mut routes, PATIENCE).await.expect("then it goes");
+    assert_eq!(kind, RouteKind::Offline, "offline, not ended: its publisher may still serve it");
+    let gone = stopped.elapsed();
+    reader.offline().await;
+    eprintln!("the only relay died: offline after {gone:?}");
+}
+
+/// Demand is per broadcast and only reads count: holding a resolved
+/// broadcast is not demand and sends nothing, the first reader turns it on
+/// within moments, a second reader and the first leaving change nothing,
+/// and the last leaving turns it off again, after which nothing is sent.
+#[tokio::test]
+async fn demand_follows_readers_and_an_unread_offer_sends_no_media() {
+    let relay = Relay::start().await;
+    let camera = camera();
+    let mut demand = camera.route.broadcast().demand();
+    assert!(!demand.wanted_changed().await.unwrap(), "nobody reads yet");
+    let gate = Gate::offer(&camera, RouteOptions::default());
+    let publishing = gate.dial(&relay).await;
+    let viewer = viewer(&[&relay]).await;
+
+    let _held = super::testing::served(&viewer.inbound.consume(), PATH).await.expect("resolved");
+    assert!(!demand.wanted());
+    assert!(upload(&publishing, Duration::from_millis(500)).await < IDLE, "an offer nobody reads costs no media");
+
+    let mut first = Reader::follow(&viewer.inbound);
+    let wanted = tokio::time::timeout(PATIENCE, demand.wanted_changed()).await.expect("wanted in time");
+    assert!(wanted.unwrap());
+    first.frames(5).await;
+    let mut second = Reader::follow(&viewer.inbound);
+    second.frames(5).await;
+    drop(first);
+    assert!(tokio::time::timeout(QUIET, demand.wanted_changed()).await.is_err(), "still wanted, nothing to say");
+
+    drop(second);
+    let wanted = tokio::time::timeout(PATIENCE, demand.wanted_changed()).await.expect("unwanted in time");
+    assert!(!wanted.unwrap());
+    assert!(upload(&publishing, Duration::from_millis(500)).await < IDLE);
+}
+
+/// A UDP forwarder on the loopback address: what a client dials, passed on
+/// to whichever server it points at now, counting what the client sends.
+struct Forward {
+    port: u16,
+    target: Arc<Mutex<SocketAddr>>,
+    sent: Arc<AtomicUsize>,
+    _forwarding: Task,
+}
+
+impl Forward {
+    async fn to(port: u16) -> Forward {
+        let socket = tokio::net::UdpSocket::bind(on_loopback(0)).await.unwrap();
+        let upstream = tokio::net::UdpSocket::bind(on_loopback(0)).await.unwrap();
+        let target = Arc::new(Mutex::new(on_loopback(port)));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let local = socket.local_addr().unwrap().port();
+        let (to, counted) = (target.clone(), sent.clone());
+        let forwarding = tokio::spawn(async move {
+            let mut client: Option<SocketAddr> = None;
+            let (mut out, mut back) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                tokio::select! {
+                    got = socket.recv_from(&mut out) => {
+                        let Ok((len, from)) = got else { return };
+                        client = Some(from);
+                        counted.fetch_add(1, Ordering::Relaxed);
+                        let target = *to.lock().unwrap();
+                        let _ = upstream.send_to(&out[..len], target).await;
+                    }
+                    got = upstream.recv_from(&mut back) => {
+                        let Ok((len, _)) = got else { return };
+                        if let Some(client) = client {
+                            let _ = socket.send_to(&back[..len], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        Forward {
+            port: local,
+            target,
+            sent,
+            _forwarding: Task(forwarding),
+        }
+    }
+}
+
+/// A connection's first dial is never tried again, however long the handle
+/// is held: once it fails it stays closed and sends nothing more, though
+/// the same address now answers a fresh dial. Only an established session
+/// reconnects. Here the first answer is a refusal; that a dial into nothing
+/// ends the same way is read in moq-tokio's docs, not seen here.
+#[tokio::test]
+async fn the_first_dial_is_never_retried() {
+    crypto();
+    let mut config = moq_tokio::server::Config::default();
+    config.listen.bind = Some(moq_tokio::listen::Bind::Addr(on_loopback(0)));
+    config.listen.tls.generate = vec!["localhost".to_string()];
+    config.listen.version = vec!["moq-lite-05".parse().unwrap()];
+    let mut refusing = config.init().unwrap().bind().await.unwrap();
+    let port = refusing.local_addr().unwrap().port();
+    let _refusing = Task(tokio::spawn(async move {
+        while let Ok(request) = refusing.accept().await {
+            let _ = request.ok().await;
+        }
+    }));
+    let forward = Forward::to(port).await;
+    let mut config = client_config();
+    config.connect.version = vec!["moq-lite-07".parse().unwrap()];
+    let connecting = config.init().unwrap().connect(at(forward.port));
+    let first = tokio::time::timeout(PATIENCE, connecting.clone()).await.expect("an answer in time");
+    assert!(first.is_err(), "refused");
+
+    let relay = Relay::start().await;
+    *forward.target.lock().unwrap() = on_loopback(relay.port);
+    let before = forward.sent.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(forward.sent.load(Ordering::Relaxed), before, "not a packet more");
+    assert_eq!(relay.sessions(), 0);
+    let closed = matches!(connecting.monitor().state().phase, moq_tokio::connection::Phase::Closed { .. });
+    assert!(closed);
+
+    let _fresh = established(client().connect(at(forward.port))).await;
+}
+
+/// A relay that says GOAWAY with no address and no deadline: its routes
+/// rank below the other relay's at once, so the viewer's copy moves there,
+/// invisibly within one identity. Our client then migrates to the same
+/// relay on a new session, whose route wins again. Nothing reaches the
+/// reader but frames.
+#[tokio::test]
+async fn a_goaway_moves_the_route_off_and_back_without_a_restart() {
+    let identity = Identity::random();
+    let call = Call::new(shared(&identity).with_cost(1), shared(&identity).with_cost(5)).await;
+    let mut routes = call.viewer.inbound.consume().routes();
+    let mut reader = Reader::follow(&call.viewer.inbound);
+    reader.frames(10).await;
+    settle(&mut routes, Duration::from_millis(200)).await;
+    call.carried_by(0).await;
+    let sessions = call.a.sessions();
+
+    let told = Instant::now();
+    call.a.goaway();
+    let (kind, route) = next_route(&mut routes, PATIENCE).await.expect("the route moves");
+    assert_eq!((kind, route.cost().value()), (RouteKind::Update, 7), "to the other relay");
+    let (kind, route) = next_route(&mut routes, PATIENCE).await.expect("and back");
+    assert_eq!((kind, route.cost().value()), (RouteKind::Update, 3), "the migrated session's route");
+    assert!(call.p_a.connects() >= 2, "our client migrated");
+    assert!(call.a.sessions() > sessions, "to the same relay");
+    call.carried_by(0).await;
+    reader.frames(10).await;
+    assert_eq!(reader.broadcasts(told), 0);
+    assert!(reader.longest_gap(told) < SEAMLESS);
+}
+
+/// A track written once and then left alone, as a catalog is, read across
+/// an invisible switch, and asked for afresh afterwards on the same
+/// broadcast and on a fresh resolution: every reader gets the group the
+/// publisher has.
+#[tokio::test]
+async fn a_quiet_track_still_answers_a_later_reader_after_a_switch() {
+    const CATALOG: &str = "catalog.json";
+    let identity = Identity::random();
+    let a = Relay::start().await;
+    let b = Relay::start().await;
+    let camera = camera();
+    let mut catalog = camera.route.broadcast().create_track(CATALOG, millis()).unwrap();
+    let written = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), vec![1u8; 10]);
+    catalog.write_frame(written).unwrap();
+    let gate_a = Gate::offer(&camera, shared(&identity).with_cost(1));
+    let gate_b = Gate::offer(&camera, shared(&identity).with_cost(5));
+    let _p_a = gate_a.dial(&a).await;
+    let _p_b = gate_b.dial(&b).await;
+    let viewer = viewer(&[&a, &b]).await;
+
+    async fn read(broadcast: moq_net::broadcast::Consumer) -> moq_net::track::Subscriber {
+        let mut subscriber = broadcast.track(CATALOG).unwrap().subscribe(None).await.unwrap();
+        let group = tokio::time::timeout(PATIENCE, subscriber.recv_group()).await.expect("a group in time");
+        assert!(matches!(group, Ok(Some(_))), "a group");
+        subscriber
+    }
+    let broadcast = super::testing::served(&viewer.inbound.consume(), PATH).await.expect("resolved");
+    let _first = read(broadcast.clone()).await;
+    let mut routes = viewer.inbound.consume().routes();
+    settle(&mut routes, Duration::from_millis(200)).await;
+
+    a.stop().await;
+    next_route(&mut routes, PATIENCE).await.expect("the route moves");
+    let _second = read(broadcast).await;
+    let again = super::testing::served(&viewer.inbound.consume(), PATH).await.expect("resolved again");
+    let _third = read(again).await;
 }
