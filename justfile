@@ -37,8 +37,9 @@ call room=env("VDR_ROOM", ""): build
 # Join a room on a local relay (start one with `just relay`).
 local room="dev": (run "--relay http://localhost:4443/" + room)
 
-# Our relay (relay/) on localhost:4443, self-signed, anonymous. Join
-# http://localhost:<port>/<room>, or iroh://<id>/<room> with the id it prints.
+# Join http://localhost:<port>/<room>, or iroh://<id>/<room> with the id it prints.
+
+# Our relay (relay/) on localhost:4443, self-signed, anonymous; docs/testing.md.
 relay port="4443":
     cd {{app}} && cargo build --release -p vdr-relay
     RUST_LOG=info {{app}}/target/release/vdr-relay {{justfile_directory()}}/relay/localhost.toml --listen '[::]:{{port}}' --web-http-listen '[::]:{{port}}' --p2p-key {{justfile_directory()}}/relay/dev.key
