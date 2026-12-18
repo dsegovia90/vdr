@@ -12026,6 +12026,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License (MIT)
 ========================================================================
 Used by:
+  moq-audio 0.22.4  https://github.com/moq-dev/moq
   moq-tokio 0.22.3  https://github.com/moq-dev/moq
 
 MIT License
@@ -12445,7 +12446,6 @@ Used by:
   manganis-core 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/manganis/manganis-core
   manganis-macro 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/manganis/manganis-macro
   manganis 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/manganis/manganis
-  moq-audio 0.22.4  https://github.com/moq-dev/moq
   moq-crypto 0.22.0  https://github.com/moq-dev/moq
   moq-json 0.22.3  https://github.com/moq-dev/moq
   moq-msf 0.22.0  https://github.com/moq-dev/moq

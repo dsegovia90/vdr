@@ -152,23 +152,15 @@ pub(super) async fn report_aec(
     let mut ticker = tokio::time::interval(AEC_REPORT_EVERY);
     loop {
         ticker.tick().await;
-        let Some(stats) = statistics(&canceller) else {
-            tracing::debug!("[aec] this canceller gives no statistics; not reporting them");
-            return;
-        };
+        // None until a microphone has been processed, while cancellation is
+        // off, and while no microphone is open: nothing to say then.
+        let Some(stats) = canceller.statistics() else { continue };
         let snapshot = super::metrics::AecStats::new(&stats, None);
         tracing::info!("[aec] {snapshot}");
         if let Some(metrics) = &metrics {
             metrics.set_aec(snapshot);
         }
     }
-}
-
-/// The canceller's own statistics, when it gives them. moq-audio 0.22 keeps
-/// them on its standalone `aec::Processor` only; the device path's
-/// `aec::Control` has none to read, so for now there are none.
-fn statistics(_canceller: &moq_audio::aec::Control) -> Option<moq_audio::aec::Stats> {
-    None
 }
 
 /// How often the echo canceller's numbers are logged. Often enough to see it

@@ -123,8 +123,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # and never on the host (`cargo tree -i wgpu@29.0.4` prints nothing).
 #
 # All of the moq crates move together, so they are named by minor version and
-# the lock file holds the exact releases, except moq-tokio, which is patched
-# and so pinned exactly (below). Moving any of them is a change of its
+# the lock file holds the exact releases, except moq-tokio and moq-audio, which
+# are patched and so pinned exactly (below). Moving any of them is a change of its
 # own, never a bare `cargo update`. `async` is the poll-based handles' `Future` wrappers,
 # which everything here awaits.
 moq-net   = { version = "0.22", default-features = false, features = ["async"] }
@@ -143,8 +143,9 @@ kio = { version = "0.7", default-features = false, features = ["async"] }
 # a screen; on macOS it adds no package (ScreenCaptureKit is already in the
 # tree), on Linux it adds X11 capture.
 moq-video = { version = "0.22", default-features = false, features = ["openh264", "capture"] }
-# The echo canceller is no longer a feature: it is always built in.
-moq-audio = { version = "0.22", default-features = false, features = ["capture", "playback"] }
+# The echo canceller is no longer a feature: it is always built in. Pinned
+# exactly because it is patched: see the `[patch.crates-io]` below.
+moq-audio = { version = "=0.22.4", default-features = false, features = ["capture", "playback"] }
 # Was `moq-native`, renamed upstream. It has no features to choose any more:
 # its QUIC stack and crypto are its own, and it no longer carries iroh, which
 # `vdr-p2p` brings, through the dial and accept hook of our patch. Pinned
@@ -194,3 +195,8 @@ blitz-dom = { path = "vendor/blitz-dom" }
 # vendor/moq-tokio/PATCH.md. Drop this once a release we can take has the hook.
 [patch.crates-io]
 moq-tokio = { path = "vendor/moq-tokio" }
+# A patched moq-audio: the speaker opens at the rate the device is running at
+# on macOS (a Bluetooth headset in call mode refuses any other), and the echo
+# canceller's statistics are readable on the device path. Each change is offered
+# upstream as its own diff. See vendor/moq-audio/PATCH.md.
+moq-audio = { path = "vendor/moq-audio" }
