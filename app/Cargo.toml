@@ -6,7 +6,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 # The app is the workspace root, so its lock file and target folder serve the
-# crates beside it. `vdr-p2p` (peer-to-peer sessions) is a member, not yet a
+# crates beside it. `vdr-p2p` (peer-to-peer sessions) is a member as well as a
 # dependency: test it with `cargo test -p vdr-p2p`, or `--workspace`.
 [workspace]
 members = [".", "../crates/vdr-p2p"]
@@ -63,10 +63,8 @@ bytes = "1"
 # light it. Pure Rust with no dependencies of its own.
 earshot = "2"
 futures-channel = "0.3"
-# `EndpointId`, which is how a peer is named on the command line, and the
-# `SecretKey` our identity file holds. moq-tokio no longer carries iroh, so
-# this is the only thing keeping it in the build, and for now only for those
-# two types: nothing here binds an endpoint yet (`net/iroh_stub.rs`).
+# `EndpointId`, which is how a peer is named on the command line and what
+# everything is keyed on. Only that type: the endpoint itself is `vdr-p2p`'s.
 iroh = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 # Settings persistence. `directories` gives the per-platform config
@@ -147,9 +145,12 @@ moq-video = { version = "0.22", default-features = false, features = ["openh264"
 moq-audio = { version = "0.22", default-features = false, features = ["capture", "playback"] }
 # Was `moq-native`, renamed upstream. It has no features to choose any more:
 # its QUIC stack and crypto are its own, and it no longer carries iroh, which
-# `net/iroh_stub.rs` stands in for until we bring our own. Pinned exactly
-# because it is patched: see the `[patch.crates-io]` below.
+# `vdr-p2p` brings, through the dial and accept hook of our patch. Pinned
+# exactly because it is patched: see the `[patch.crates-io]` below.
 moq-tokio = { version = "=0.22.3", default-features = false }
+# Peer-to-peer sessions (direct calls, hosting, a room's hosts): see
+# `net/p2p.rs`.
+vdr-p2p = { path = "../crates/vdr-p2p" }
 rustls = { version = "0.23", features = ["aws-lc-rs"], default-features = false }
 # The updater (`update/`). All four were already compiled in, through iroh,
 # blitz-net and the moq stack, at these versions: declaring them adds no

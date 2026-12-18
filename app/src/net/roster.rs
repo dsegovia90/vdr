@@ -71,15 +71,30 @@ pub(crate) struct Timing {
 
 /// Reads who is in the room at `url`, dialling it with a client of its own.
 pub(crate) async fn who(url: url::Url, timing: Timing) -> Result<Vec<Person>, Untold> {
+    // Refused before anything is bound, as the app refuses to join one.
+    if super::super::p2p::refused_relay(&url) {
+        return Err(Untold::Failed(super::super::p2p::NO_IROH_RELAYS.to_string()));
+    }
     let mut config = moq_tokio::client::Config::default();
     config.quic.idle_timeout = Some(super::IDLE_TIMEOUT.into());
-    let client = config.clone().init().map_err(|error| Untold::Failed(format!("could not build a client: {error:#}")))?;
-    // An `iroh://` room was read over a throwaway endpoint, which moq-tokio
-    // no longer has a transport for; refused until ours exists.
-    if url.scheme() == "iroh" {
-        return Err(Untold::Failed(crate::net::iroh_stub::UNSUPPORTED.to_string()));
+    if url.scheme() != "iroh" {
+        let client = config.clone().init().map_err(|error| Untold::Failed(format!("could not build a client: {error:#}")))?;
+        return read(client, url, timing).await;
     }
-    read(client, url, timing).await
+    // A throwaway key, never the app's identity file, and an endpoint that
+    // takes no sessions: nobody can reach this run, only it them.
+    let p2p = super::super::p2p::P2p::bind(super::super::p2p::Setup {
+        key: vdr_p2p::Key::Throwaway,
+        rendezvous: vdr_p2p::Rendezvous::N0,
+        listen: false,
+        bind: None,
+    })
+    .await
+    .map_err(Untold::Failed)?;
+    let client = p2p.client(&config).map_err(Untold::Failed)?;
+    let read = read(client, url, timing).await;
+    let _ = tokio::time::timeout(CLOSE_WITHIN, p2p.close()).await;
+    read
 }
 
 /// The reading itself, on a client the caller built: the app's, or a test's

@@ -151,10 +151,8 @@ fn Routing(local: Arc<PeerStats>, me: String) -> Element {
                 title: "Host rooms I'm in",
                 first: true,
                 description: "While you are in a room, its members can also connect through your computer, and their apps remember how, so the room can still meet if its relay is down. Their video may then travel over your connection and use your upload. Turning it off takes effect at once. Turning it on takes effect at once in a room you joined with it on, and otherwise the next time you join a room.",
-                notice: (!crate::net::iroh_stub::ACCEPTS).then(|| "Not available in this build yet: members cannot connect to your computer.".to_string()),
                 Switch {
                     on: hosting(),
-                    disabled: !crate::net::iroh_stub::ACCEPTS,
                     onclick: move |_| {
                         let next = !*hosting.peek();
                         hosting.set(next);
