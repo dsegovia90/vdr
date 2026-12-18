@@ -434,14 +434,14 @@ pub(super) trait Requests: Send + 'static {
 }
 
 impl Requests for moq_tokio::Listener {
-    fn next(&mut self) -> impl Future<Output = Option<moq_tokio::server::Request>> + Send {
-        async move { self.accept().await.ok() }
+    async fn next(&mut self) -> Option<moq_tokio::server::Request> {
+        self.accept().await.ok()
     }
 }
 
 impl Requests for super::p2p::Requests {
-    fn next(&mut self) -> impl Future<Output = Option<moq_tokio::server::Request>> + Send {
-        super::p2p::Requests::next(self)
+    async fn next(&mut self) -> Option<moq_tokio::server::Request> {
+        super::p2p::Requests::next(self).await
     }
 }
 

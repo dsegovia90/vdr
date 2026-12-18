@@ -2327,9 +2327,17 @@ mod tests {
         let mut sorted = tags.clone();
         sorted.sort();
         let mut want = vec![Way::Main];
-        want.extend(sorted.into_iter().map(Way::Backup));
-        want.extend([Way::Host(id('a')), Way::Host(id('e'))]);
-        assert_eq!(ways_of(&found), want, "the main relay again and the host that is backup b are left out");
+        if super::super::super::p2p::IROH_RELAYS {
+            want.extend(sorted.into_iter().map(Way::Backup));
+            want.extend([Way::Host(id('a')), Way::Host(id('e'))]);
+            assert_eq!(ways_of(&found), want, "the main relay again and the host that is backup b are left out");
+        } else {
+            // No relay takes an `iroh://` backup yet, so b is not dialled as
+            // one, and as a host with a door it is.
+            want.push(Way::Backup(tags[0].clone()));
+            want.extend([Way::Host(id('a')), Way::Host(id('b')), Way::Host(id('e'))]);
+            assert_eq!(ways_of(&found), want, "the main relay again and the iroh backup are left out");
+        }
         let c = found.iter().find(|target| target.way == Way::Backup(tags[0].clone())).unwrap();
         assert_eq!(c.url.as_str(), "https://c.example.com/team?jwt=one", "the first link listed for a relay, its own token");
         assert!(found.iter().filter(|target| target.way != Way::Backup(tags[0].clone())).all(|target| !target.url.as_str().contains("jwt=one")));
@@ -2627,8 +2635,8 @@ mod tests {
 }
 
 /// The set over real sessions on local sockets: raw QUIC to 127.0.0.1, as
-/// `routes.rs` and the served tests run them. The same set with a host
-/// reached over our peer-to-peer endpoint is in `call.rs`'s `p2p_tests`.
+/// `routes.rs` and the served tests run them; one test reaches a host over
+/// our peer-to-peer endpoint instead, as the app does.
 #[cfg(test)]
 mod socket_tests {
     use super::super::super::fresh::{EncodeAll as _, PublishAll as _};
@@ -3152,6 +3160,71 @@ mod socket_tests {
         let ended = tokio::time::timeout(WITHIN, m.ended).await.expect("ended in time").expect("an ending");
         assert_eq!(ended, TURNED_AWAY, "{ended}");
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    }
+
+    /// A host the call was moved to, reached over our peer-to-peer endpoint
+    /// (on loopback, no rendezvous), carries our media: its link is priced
+    /// at `CHOSEN_COST`, which moq-lite-07 accepts where it refused nothing,
+    /// and our camera reaches it straight, below any host's price.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_the_call_moved_to_is_dialled_peer_to_peer_and_carries_us() {
+        use super::super::super::p2p::{P2p, Setup};
+        const DOOR: &str = "00112233445566778899aabbccddeeff";
+        crypto();
+        let bind = |port: u16| {
+            P2p::bind(Setup {
+                key: vdr_p2p::Key::Throwaway,
+                rendezvous: vdr_p2p::Rendezvous::Local,
+                listen: true,
+                bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+            })
+        };
+        let relay = Meeting::start().await;
+        let host = bind(15531).await.unwrap();
+        let shared = crate::net::testing::relaying();
+        let (_accepting, _) = super::super::serve(super::super::Serve {
+            p2p: &host,
+            publisher: shared.consume(),
+            subscriber: shared.clone(),
+            door: Some(door::Hosting::with_door("team".into(), DOOR.into())),
+            estimates: None,
+            metrics: Arc::new(Metrics::default()),
+            forwarded: None,
+            guests: None,
+            heard: None,
+        })
+        .await
+        .unwrap();
+        let ours = bind(15532).await.unwrap();
+        for at in host.addrs() {
+            ours.hint(host.id(), at);
+        }
+        let host_id = host.id().to_string();
+        let local = Arc::new(PeerStats::default());
+        local.set_move_calls(true);
+        local.move_call(Some(host_id.clone()), "m");
+        assert_eq!(local.call_host().as_deref(), Some(host_id.as_str()));
+        let to_host = target(&relay.url(), &door::Known { id: host_id, door: DOOR.into() }).expect("a door");
+        let mut config = moq_tokio::client::Config::default();
+        config.connect.bind = Some(LOOPBACK);
+        config.connect.tls.insecure = Some(true);
+        config.connect.backoff.timeout = Some(GIVE_UP.into());
+        config.quic.ping_interval = Some(quiet::KEEP_ALIVE.into());
+        let client = ours.client(&config).unwrap();
+        let _m = member_as("m", vec![relay_at(relay.url()), to_host], client, local);
+        becomes(&shared, &camera_path("m"), true).await;
+        // First as the spare, while the relay carries; then, once the host's
+        // session has held for `HOLD`, as the carrier at the chosen price.
+        let started = Instant::now();
+        let mut seen = None;
+        while started.elapsed() < HOLD + WITHIN {
+            seen = route_within(&shared, &camera_path("m")).await;
+            if seen.as_ref().is_some_and(|route| route.cost().value() < HOST_COST) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("m never carried by the host: {seen:?}");
     }
 
     /// A hosting member's own camera, as a member dialling both the relay
