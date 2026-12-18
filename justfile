@@ -44,7 +44,7 @@ relay:
 
 # Lints and unit tests. CI runs the same, with clippy warnings as errors.
 check:
-    cd {{app}} && cargo clippy --all-targets && cargo test
+    cd {{app}} && cargo clippy --workspace --all-targets && cargo test --workspace
 
 # Regenerate the stylesheet by hand, to see errors dx would hide.
 tailwind:

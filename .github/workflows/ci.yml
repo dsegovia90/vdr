@@ -72,11 +72,12 @@ jobs:
           chmod +x "$RUNNER_TEMP/tailwindcss"
           "$RUNNER_TEMP/tailwindcss" --input tailwind.css --output assets/tailwind.css
 
+      # `--workspace`: the app and the crates beside it (`crates/vdr-p2p`).
       - name: clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: test
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
   # Nothing else here compiles `wayland-share`: the jobs above leave it off and
   # the licence check only reads metadata. On the moq-022 branch the moq crates
