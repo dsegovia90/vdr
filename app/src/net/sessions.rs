@@ -6859,6 +6859,12 @@ mod socket_tests {
         on_two_real_relays_a_join(false, Second::Announced).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_join_with_an_announced_backup_goes_on_when_the_main_relay_freezes() {
+        on_two_real_relays_a_join(true, Second::Announced).await;
+    }
+
     /// What the second relay is to the join.
     #[derive(Clone, Copy, PartialEq)]
     enum Second {
