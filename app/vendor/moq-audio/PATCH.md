@@ -45,8 +45,10 @@ mixer is built at the stream's rate, `playback/driver.rs:784-809`, and the echo
 reference is resampled from it to 48 kHz, `aec.rs`'s `channel`). When the
 microphone closes and the headset returns to its music rate, cpal reports
 `StreamInvalidated`, the driver rebuilds (`playback/driver.rs:981-984`), and the
-reopen finds the music rate running (read in cpal and the driver; not yet seen
-on a headset on 0.22).
+reopen finds the music rate running (read in cpal and the driver). On 0.1,
+with earbuds in real calls, the output reopened at 16 kHz mono within tens of
+milliseconds of the microphone opening and at 44.1 kHz stereo after it closed
+(observed); not yet seen on a headset on 0.22.
 
 **Tests:** `the_rate_the_device_is_running_at_beats_the_ones_we_prefer`,
 `the_running_rate_is_taken_from_inside_a_range`,
