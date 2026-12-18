@@ -4253,6 +4253,144 @@ mod socket_tests {
         assert!(gap < SWITCH, "video was gone {gap:?}");
     }
 
+    /// The identity `origin` serves `path` under, once it has a route to it.
+    async fn identity_at(origin: &moq_net::origin::Producer, path: &str) -> moq_net::Identity {
+        let deadline = Instant::now() + WITHIN;
+        loop {
+            if let Some(route) = route_within(origin, path).await {
+                return route.identity().clone();
+            }
+            assert!(Instant::now() < deadline, "{path} never reached the origin");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Every way in a join offers each of our broadcasts on is one stream:
+    /// the carrier and the spare name the same identity, our camera's and
+    /// our control broadcast's alike, and the identity is the one our
+    /// outbound route was given. A broadcast made again at the path is a
+    /// new stream, offered everywhere under its new identity.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_way_in_offers_each_broadcast_as_one_stream() {
+        let relay = Meeting::start().await;
+        let host = Meeting::start().await;
+        let outbound = crate::net::testing::relaying();
+        let local = Arc::new(PeerStats::default());
+        let (control, _announcing) = saying("m", &outbound, &local);
+        let camera = outbound.route(camera_path("m"), moq_net::origin::RouteOptions::default()).unwrap();
+        let _m = joined("m", vec![relay_at(relay.url()), host_at('a', host.url())], client(), local, outbound.clone());
+        routed(&relay.origin, &camera_path("m"), Through::Relay, "m never carried on the relay").await;
+        let spare = route_within(&host.origin, &camera_path("m")).await.expect("no spare on the host");
+        assert!(spare.cost().value() >= SPARE_COST, "{spare:?}");
+        for (path, route) in [(camera_path("m"), &camera), (super::super::control_path("m"), &control)] {
+            let (carried, spared) = (identity_at(&relay.origin, &path).await, identity_at(&host.origin, &path).await);
+            assert_eq!(carried, spared, "{path}: the carrier and the spare are two streams");
+            assert_eq!(carried, route.identity(), "{path}: not our route's own identity");
+        }
+
+        drop(camera);
+        let again = outbound.route(camera_path("m"), moq_net::origin::RouteOptions::default()).unwrap();
+        let deadline = Instant::now() + WITHIN;
+        while identity_at(&relay.origin, &camera_path("m")).await != again.identity()
+            || identity_at(&host.origin, &camera_path("m")).await != again.identity()
+        {
+            assert!(Instant::now() < deadline, "the camera made again was not offered as its new stream everywhere");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A relay stopping under a reader of the member: the library hands the
+    /// reader no new broadcast and never says the path went offline. The
+    /// read is carried across to the spare on the host in place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_stopping_hands_a_reader_no_new_stream() {
+        let relay = Meeting::start().await;
+        let host = Meeting::start().await;
+        let _m = member("m", vec![relay_at(relay.url()), host_at('a', host.url())]);
+        let v = member("v", vec![relay_at(relay.url()), host_at('a', host.url())]);
+        routed(&v.inbound, &camera_path("m"), Through::Relay, "v never had m through the relay").await;
+        becomes(&host.origin, &camera_path("m"), true).await;
+        let handed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offline = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (counting, going) = (handed.clone(), offline.clone());
+        let mut following = v.inbound.consume().follow(camera_path("m").as_str(), None).unwrap();
+        let _following = Abort(tokio::spawn(async move {
+            let mut kept = None;
+            loop {
+                match following.available().await {
+                    Ok(Some(broadcast)) => {
+                        counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut subscriber = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+                        kept = Some(Abort(tokio::spawn(async move {
+                            while let Ok(Some(mut group)) = subscriber.recv_group().await {
+                                while let Ok(Some(_)) = group.read_frame().await {}
+                            }
+                        })));
+                    }
+                    Ok(None) => {
+                        going.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => return,
+                }
+                let _ = &kept;
+            }
+        }));
+        until("the reader was never handed m", || count(&handed) == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        relay.stop().await;
+        routed(&v.inbound, &camera_path("m"), Through::Host, "v never had m through the host").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(count(&handed), 1, "the reader was handed another stream");
+        assert_eq!(count(&offline), 0, "the path went offline");
+    }
+
+    /// Someone restarting their app keeps their id but is a new stream at
+    /// every path of theirs. Their old copy frozen rather than gone (its
+    /// sessions not yet timed out, as after a crash), the new one joining
+    /// beside it: the viewer's tile is never taken down and shows the new
+    /// stream's frames within moments, once the frozen copy's routes rank
+    /// below it. Their old copy closed instead: the path goes and comes
+    /// back within the grace, and the tile shows the new stream again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_app_restarted_as_a_new_stream_is_shown_again_without_a_stuck_tile() {
+        for frozen in [true, false] {
+            let relay = Meeting::start().await;
+            let to_relay = Path::to(relay.port).await;
+            let v = member("v", vec![relay_at(relay.url())]);
+            let (_reading, _tiles, arrivals) = viewing_of("v", &v.inbound, Some("m"));
+            let outbound = crate::net::testing::relaying();
+            let mut old_camera = camera("m", &outbound);
+            let old = joined_asking("m", vec![relay_at(to_relay.url())], client(), Arc::new(PeerStats::default()), outbound, old_camera.keyframe.clone());
+            old_camera.turn_on();
+            arrivals.more(30, "no video from m's first copy").await;
+
+            let restarted = Instant::now();
+            let _old = if frozen {
+                to_relay.set(DROP);
+                Some((old, old_camera))
+            } else {
+                drop(old);
+                drop(old_camera);
+                None
+            };
+            let outbound = crate::net::testing::relaying();
+            let mut new_camera = camera("m", &outbound);
+            let _new = joined_asking("m", vec![relay_at(relay.url())], client(), Arc::new(PeerStats::default()), outbound, new_camera.keyframe.clone());
+            new_camera.turn_on();
+            let before = arrivals.count();
+            let deadline = restarted + Duration::from_secs(10);
+            while arrivals.count() < before + 30 {
+                assert!(Instant::now() < deadline, "frozen {frozen}: the tile never showed the new stream");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let back = restarted.elapsed();
+            past_the_grace(Instant::now()).await;
+            arrivals.more(10, "the new stream stopped").await;
+            eprintln!("restarted (old copy frozen {frozen}): new frames after {back:?}, tiles taken down {}", arrivals.left());
+            assert_eq!(arrivals.left(), 0, "frozen {frozen}: the tile was taken down");
+        }
+    }
+
     /// A network path between members and a server, over UDP, that can fail:
     /// it forwards everything, drops everything, or drops a share of the
     /// packets, both ways, as `loss` (a percentage) says from one packet to
