@@ -487,7 +487,9 @@ mod tests {
         let ana = &people[0];
         assert_eq!(ana.name.as_deref(), Some("Ana"), "cleaned as on a tile");
         assert_eq!(ana.subroom.as_deref(), Some("Kitchen"));
-        assert_eq!((ana.camera, ana.mic, ana.sharing, ana.hosting), (Some(true), Some(true), Some(false), Some(false)));
+        // Her microphone is on, but said off while this build sends none.
+        let mic = Some(crate::net::audio::MICROPHONE_SENT);
+        assert_eq!((ana.camera, ana.mic, ana.sharing, ana.hosting), (Some(true), mic, Some(false), Some(false)));
         let bo = &people[1];
         assert_eq!((bo.name.as_deref(), bo.camera, bo.mic), (Some("Bo"), Some(false), Some(false)));
         assert_eq!(people[2].name, None);
