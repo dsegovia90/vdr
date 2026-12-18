@@ -128,6 +128,8 @@ pub struct Client {
 	/// The settings each qmux dial starts from: the `[quic]` windows and stream count, so a
 	/// qmux session takes the same per-session numbers as a QUIC one.
 	qmux: qmux::Config,
+	/// The schemes handed to an application's transport, from [`Client::with_dialer`].
+	dialers: std::collections::HashMap<String, crate::custom::Dialer>,
 	/// Replaces the transport dial in tests, so the reconnect loop can run over
 	/// in-memory sessions on a paused clock.
 	#[cfg(test)]
@@ -241,6 +243,7 @@ impl Client {
 			tls,
 			quic,
 			qmux,
+			dialers: Default::default(),
 			#[cfg(test)]
 			dialer: None,
 			#[cfg(test)]
@@ -312,6 +315,19 @@ impl Client {
 		self
 	}
 
+	/// Dial every URL of `scheme` through `dialer`, a transport the application runs itself,
+	/// replacing what this client dialed that scheme with before; see [`crate::custom`].
+	///
+	/// Everything above the transport is unchanged: credentials, the connect timeout, backoff,
+	/// redials, and GOAWAY handling, and the [`Connection`](crate::Connection) that reports
+	/// them. Nothing below it applies either: the TLS settings, a client certificate, and
+	/// pinned addresses are the transport's own business.
+	pub fn with_dialer(mut self, scheme: impl Into<String>, dialer: crate::custom::Dialer) -> Self {
+		// A parsed URL's scheme is lowercase.
+		self.dialers.insert(scheme.into().to_ascii_lowercase(), dialer);
+		self
+	}
+
 	/// Override whether this client redials after a session drop.
 	///
 	/// Defaults to true. Each clone can choose its own reconnect policy.
@@ -345,6 +361,9 @@ impl Client {
 	/// Whether this client has a transport that can ever dial `url`, decided from its scheme
 	/// and the backends and certificate it was built with, not from a failed dial.
 	pub(crate) fn reaches(&self, url: &Url) -> bool {
+		if let Some(dialer) = self.dialers.get(url.scheme()) {
+			return !dialer.is_closed();
+		}
 		#[cfg(test)]
 		if self.dialer.is_some() {
 			return true;
@@ -424,6 +443,13 @@ impl Client {
 		attempt: moq_net::reconnect::Attempt<crate::connect::Addr>,
 	) -> crate::Result<Dialed> {
 		let (addr, client) = self.attempt(&attempt);
+		if let Some(dialer) = self.dialers.get(addr.url().scheme()) {
+			let connect = dialer.dial(addr.url().clone(), self.versions.clone()).await?;
+			// As a socket dial does, so a SETUP that carries the target carries this one.
+			let session = connect(client.moq.clone().with_url(addr.url().clone())).await?;
+			tracing::info!(version = %session.version(), transport = %crate::Transport::Custom, "connected");
+			return Ok(Dialed::new(session, crate::Transport::Custom));
+		}
 		// A configured certificate is never silently dropped. `http://` trusts a fingerprint
 		// fetched over plaintext and falls back to `ws://`, and `ws://`, `tcp://`, and
 		// `unix://` carry no TLS, so none can present it to an authenticated server.
@@ -741,7 +767,7 @@ fn race_error(quic: Error, websocket: Error) -> Error {
 	}
 }
 
-async fn connect_session<S: moq_net::transport::poll::Boxable>(
+pub(crate) async fn connect_session<S: moq_net::transport::poll::Boxable>(
 	client: &moq_net::Client,
 	transport: S,
 ) -> Result<moq_net::Session, moq_net::Error> {

@@ -6,6 +6,7 @@
 mod backend;
 mod broadcast;
 mod close_code;
+mod custom;
 mod datagram_delivery;
 mod datagram_tracks;
 mod fresh_port;

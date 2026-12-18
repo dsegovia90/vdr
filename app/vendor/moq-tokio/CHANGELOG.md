@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `custom` runs moq-tokio's client and server over a transport the application implements with `moq_net::transport::poll`. `Client::with_dialer` sends a URL scheme to a `custom::Dialer`, whose `Dials` the application answers with sessions, keeping the reconnect loop, `Monitor`, bandwidth estimates, and GOAWAY handover; `custom::accept` turns an accepted session into a `server::Request`. Such sessions report `Transport::Custom`.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.2...moq-tokio-v0.22.3) - 2026-12-13
 
 ### Other
