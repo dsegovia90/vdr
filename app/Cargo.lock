@@ -4976,8 +4976,6 @@ dependencies = [
 [[package]]
 name = "moq-tokio"
 version = "0.22.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1e3f37b386e75ca654e3adfd9640d8f5af0f87476942c2bde9cbb32d2ce17be"
 dependencies = [
  "bytes",
  "dns-lookup",

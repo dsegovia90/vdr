@@ -123,8 +123,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # and never on the host (`cargo tree -i wgpu@29.0.4` prints nothing).
 #
 # All of the moq crates move together, so they are named by minor version and
-# the lock file holds the exact releases. None of them is patched; should one
-# need a patch again, pin it exactly. Moving any of them is a change of its
+# the lock file holds the exact releases, except moq-tokio, which is patched
+# and so pinned exactly (below). Moving any of them is a change of its
 # own, never a bare `cargo update`. `async` is the poll-based handles' `Future` wrappers,
 # which everything here awaits.
 moq-net   = { version = "0.22", default-features = false, features = ["async"] }
@@ -147,8 +147,9 @@ moq-video = { version = "0.22", default-features = false, features = ["openh264"
 moq-audio = { version = "0.22", default-features = false, features = ["capture", "playback"] }
 # Was `moq-native`, renamed upstream. It has no features to choose any more:
 # its QUIC stack and crypto are its own, and it no longer carries iroh, which
-# `net/iroh_stub.rs` stands in for until we bring our own.
-moq-tokio = { version = "0.22", default-features = false }
+# `net/iroh_stub.rs` stands in for until we bring our own. Pinned exactly
+# because it is patched: see the `[patch.crates-io]` below.
+moq-tokio = { version = "=0.22.3", default-features = false }
 rustls = { version = "0.23", features = ["aws-lc-rs"], default-features = false }
 # The updater (`update/`). All four were already compiled in, through iroh,
 # blitz-net and the moq stack, at these versions: declaring them adds no
@@ -183,3 +184,10 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 # a blitz release we can take carries the fix.
 [patch."https://github.com/DioxusLabs/blitz"]
 blitz-dom = { path = "vendor/blitz-dom" }
+
+# A patched moq-tokio: a public way to dial and accept sessions over a transport
+# it does not run itself (ours, peer to peer), keeping its reconnect, monitor
+# and request handling. The same diff is offered upstream. See
+# vendor/moq-tokio/PATCH.md. Drop this once a release we can take has the hook.
+[patch.crates-io]
+moq-tokio = { path = "vendor/moq-tokio" }
