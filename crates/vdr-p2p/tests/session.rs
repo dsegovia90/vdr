@@ -401,3 +401,33 @@ async fn a_peer_is_found_by_id_alone_through_n0() {
     }
     eprintln!("path from the dialler: {first:?} at first, {last:?} after up to 5 s");
 }
+
+/// A session accepted holding its window back grants the peer only that much until the
+/// window is raised, as moq-net raises it when a server answers SETUP.
+#[tokio::test]
+async fn a_held_window_grants_nothing_more_until_it_is_raised() {
+    const HELD: u64 = 16 * 1024;
+    let server = local(15601, true).await;
+    let client = local(15602, false).await;
+    let accepting = {
+        let server = server.clone();
+        tokio::spawn(async move { server.accept().await.expect("open").session_with(HELD).await.expect("accepted") })
+    };
+    let dialled = tokio::time::timeout(WAIT, client.dial(server.addr())).await.expect("dial in time").expect("dial");
+    let accepted = tokio::time::timeout(WAIT, accepting).await.expect("accept in time").unwrap();
+
+    // Nothing reads on the server, so only the credit granted lets bytes through.
+    let mut send = dialled.open_uni(Default::default()).await.unwrap();
+    let writing = send.write_chunk(Bytes::from(vec![7u8; 256 * 1024]));
+    tokio::pin!(writing);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut writing).await.is_err(),
+        "a held session let more than its window through"
+    );
+
+    let mut raised = moq_net::transport::Limits::default();
+    raised.receive_window = std::num::NonZeroU64::new(4 << 20);
+    accepted.set_limits(raised).expect("the window can be raised");
+    tokio::time::timeout(WAIT, writing).await.expect("the raised window lets the rest through").unwrap();
+    drop(accepted);
+}

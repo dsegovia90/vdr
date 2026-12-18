@@ -1,6 +1,10 @@
 //! Binding an endpoint, dialling a peer by id, accepting peers.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use iroh::endpoint::{self as quic, VarInt};
 
@@ -131,6 +135,9 @@ pub struct Endpoint {
     inner: iroh::Endpoint,
     alpns: Vec<Vec<u8>>,
     rendezvous: Rendezvous,
+    idle: quic::IdleTimeout,
+    /// The accept configuration of [`Incoming::session_with`], built once per window.
+    held: Arc<Mutex<Option<(u64, quic::ServerConfig)>>>,
 }
 
 impl Endpoint {
@@ -143,12 +150,7 @@ impl Endpoint {
         }
 
         let idle = quic::IdleTimeout::try_from(options.idle_timeout).map_err(|err| BindError::Bind(err.to_string()))?;
-        let transport = quic::QuicTransportConfig::builder()
-            .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
-            .max_concurrent_uni_streams(VarInt::from_u32(MAX_STREAMS))
-            .receive_window(VarInt::from_u64(RECEIVE_WINDOW).expect("a few MiB fit a varint"))
-            .max_idle_timeout(Some(idle))
-            .build();
+        let transport = transport(idle, RECEIVE_WINDOW);
 
         let mut builder = match options.rendezvous {
             Rendezvous::N0 => iroh::Endpoint::builder(quic::presets::N0),
@@ -172,6 +174,8 @@ impl Endpoint {
             inner,
             alpns,
             rendezvous: options.rendezvous,
+            idle,
+            held: Arc::default(),
         })
     }
 
@@ -223,7 +227,27 @@ impl Endpoint {
     /// Finish each with [`Incoming::session`] in a task of its own, so one slow handshake
     /// does not hold up the next peer.
     pub async fn accept(&self) -> Option<Incoming> {
-        self.inner.accept().await.map(Incoming)
+        let incoming = self.inner.accept().await?;
+        Some(Incoming {
+            incoming,
+            endpoint: self.clone(),
+        })
+    }
+
+    /// The accept configuration granting a peer `window` bytes of connection credit.
+    fn holding(&self, window: u64) -> Result<quic::ServerConfig, AcceptError> {
+        let mut held = self.held.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((_, config)) = held.as_ref().filter(|(at, _)| *at == window) {
+            return Ok(config.clone());
+        }
+        let window = VarInt::from_u64(window).map_err(|err| AcceptError(err.to_string()))?;
+        let config = self
+            .inner
+            .create_server_config_builder(self.alpns.clone())
+            .set_transport_config(transport(self.idle, window.into_inner()))
+            .build();
+        *held = Some((window.into_inner(), config.clone()));
+        Ok(config)
     }
 
     /// Bytes sent and received so far by every session, direct and relayed.
@@ -245,18 +269,48 @@ impl Endpoint {
 }
 
 /// A peer knocking, not yet a session.
-pub struct Incoming(quic::Incoming);
+pub struct Incoming {
+    incoming: quic::Incoming,
+    endpoint: Endpoint,
+}
 
 impl Incoming {
     /// Completes the handshake. Its ALPN is one of ours, or the carrier refused it.
     pub async fn session(self) -> Result<Session, AcceptError> {
-        let accepting = self.0.accept().map_err(|err| AcceptError(err.to_string()))?;
+        let accepting = self.incoming.accept().map_err(|err| AcceptError(err.to_string()))?;
+        let conn = accepting.await.map_err(|err| AcceptError(err.to_string()))?;
+        Ok(Session::new(conn))
+    }
+
+    /// Completes the handshake granting the peer only `window` bytes of connection credit,
+    /// until the session's window is raised.
+    ///
+    /// For a server that admits a peer after reading its SETUP: credit cannot be taken
+    /// back, so a peer granted the full window at the handshake could bank it and spend
+    /// it after admission narrowed what it may send. moq-net raises the window when the
+    /// server answers SETUP (`moq_net::Server::with_receive_window`, applied through the
+    /// session's `set_limits`); hold back [`moq_net::transport::SETUP_RECEIVE_WINDOW`],
+    /// which fits SETUP and one in-band AUTH.
+    pub async fn session_with(self, window: u64) -> Result<Session, AcceptError> {
+        let config = self.endpoint.holding(window)?;
+        let accepting = self.incoming.accept_with(Arc::new(config)).map_err(|err| AcceptError(err.to_string()))?;
         let conn = accepting.await.map_err(|err| AcceptError(err.to_string()))?;
         Ok(Session::new(conn))
     }
 
     /// Turns the peer away without a handshake.
     pub fn refuse(self) {
-        self.0.refuse()
+        self.incoming.refuse()
     }
+}
+
+/// The transport settings every session of an endpoint runs with, granting `window` bytes
+/// of connection credit at the handshake.
+fn transport(idle: quic::IdleTimeout, window: u64) -> quic::QuicTransportConfig {
+    quic::QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
+        .max_concurrent_uni_streams(VarInt::from_u32(MAX_STREAMS))
+        .receive_window(VarInt::from_u64(window).expect("checked by the caller or a few MiB"))
+        .max_idle_timeout(Some(idle))
+        .build()
 }
