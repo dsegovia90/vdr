@@ -321,15 +321,11 @@ pub(super) fn targets(relay: &url::Url, backups: &[url::Url], hosts: &[door::Kno
 /// relay `relay`, one link per relay (the first given), at most
 /// `backup::BACKUPS_KEPT`. What a join holds sessions to, at the start and
 /// each time the set it is handed changes.
-///
-/// An `iroh://` backup is kept with the room but not dialled while no relay
-/// takes one (`p2p::refused_relay`): dropping it here rather than from the
-/// room's links means it is dialled again once one does.
 pub(super) fn backup_targets(relay: &url::Url, backups: &[url::Url]) -> Vec<Target> {
     let main = backup::identity(relay);
     let mut relays: Vec<Target> = backups
         .iter()
-        .filter(|url| backup::identity(url) != main && !super::super::p2p::refused_relay(url))
+        .filter(|url| backup::identity(url) != main)
         .map(|url| Target::backup(url.clone()))
         .collect();
     relays.sort_by(|a, b| a.way.cmp(&b.way));
@@ -2329,17 +2325,9 @@ mod tests {
         let mut sorted = tags.clone();
         sorted.sort();
         let mut want = vec![Way::Main];
-        if super::super::super::p2p::IROH_RELAYS {
-            want.extend(sorted.into_iter().map(Way::Backup));
-            want.extend([Way::Host(id('a')), Way::Host(id('e'))]);
-            assert_eq!(ways_of(&found), want, "the main relay again and the host that is backup b are left out");
-        } else {
-            // No relay takes an `iroh://` backup yet, so b is not dialled as
-            // one, and as a host with a door it is.
-            want.push(Way::Backup(tags[0].clone()));
-            want.extend([Way::Host(id('a')), Way::Host(id('b')), Way::Host(id('e'))]);
-            assert_eq!(ways_of(&found), want, "the main relay again and the iroh backup are left out");
-        }
+        want.extend(sorted.into_iter().map(Way::Backup));
+        want.extend([Way::Host(id('a')), Way::Host(id('e'))]);
+        assert_eq!(ways_of(&found), want, "the main relay again and the host that is backup b are left out");
         let c = found.iter().find(|target| target.way == Way::Backup(tags[0].clone())).unwrap();
         assert_eq!(c.url.as_str(), "https://c.example.com/team?jwt=one", "the first link listed for a relay, its own token");
         assert!(found.iter().filter(|target| target.way != Way::Backup(tags[0].clone())).all(|target| !target.url.as_str().contains("jwt=one")));

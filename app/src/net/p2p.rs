@@ -50,23 +50,6 @@ use moq_tokio::custom;
 /// Set on the endpoint, so dialling and accepting share it.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Whether an `iroh://<relay-id>/<room>` link to a relay is dialled.
-///
-/// **The one place to flip** once a relay that accepts peer-to-peer sessions
-/// exists: no relay on this version of the protocol does yet. A link to a
-/// room hosted by a person always carries its door, and is never one of
-/// these ([`refused_relay`]).
-pub(crate) const IROH_RELAYS: bool = false;
-
-/// What a refused `iroh://` relay link says.
-pub(crate) const NO_IROH_RELAYS: &str = "iroh:// relay links do not work in this version yet: no relay accepts them. Join an http(s) room, or a room hosted by a person (its link has a door)";
-
-/// Whether `url` is an `iroh://` relay link this build refuses: an `iroh`
-/// link without a door, which is a relay's, while [`IROH_RELAYS`] is off.
-pub(crate) fn refused_relay(url: &url::Url) -> bool {
-    !IROH_RELAYS && url.scheme() == "iroh" && !url.query_pairs().any(|(key, _)| key == super::door::PARAM)
-}
-
 /// Which identity the endpoint comes up with.
 ///
 /// Three answers, in order. `--secret` is forwarded into `IROH_SECRET` by
@@ -399,22 +382,6 @@ async fn watch_session(session: Weak<vdr_p2p::Session>, peer: vdr_p2p::PeerId, s
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn url(text: &str) -> url::Url {
-        text.parse().unwrap()
-    }
-
-    /// A relay's `iroh://` link is refused while no relay takes one; a host's,
-    /// which carries its door, never is, and other schemes are not judged.
-    #[test]
-    fn only_an_iroh_link_without_a_door_is_a_refused_relay() {
-        let id = "a".repeat(64);
-        assert!(refused_relay(&url(&format!("iroh://{id}/team"))));
-        assert!(refused_relay(&url(&format!("iroh://{id}/team?jwt=t"))));
-        assert!(!refused_relay(&url(&format!("iroh://{id}/team?door={}", "0".repeat(32)))));
-        assert!(!refused_relay(&url("https://relay.example.com/team")));
-        assert!(!refused_relay(&url("http://localhost:4443/team")));
-    }
 
     /// The key file the app has always used keeps its id, and is read, not
     /// replaced, on the next bind.

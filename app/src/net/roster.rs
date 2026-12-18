@@ -71,10 +71,6 @@ pub(crate) struct Timing {
 
 /// Reads who is in the room at `url`, dialling it with a client of its own.
 pub(crate) async fn who(url: url::Url, timing: Timing) -> Result<Vec<Person>, Untold> {
-    // Refused before anything is bound, as the app refuses to join one.
-    if super::super::p2p::refused_relay(&url) {
-        return Err(Untold::Failed(super::super::p2p::NO_IROH_RELAYS.to_string()));
-    }
     let mut config = moq_tokio::client::Config::default();
     config.quic.idle_timeout = Some(super::IDLE_TIMEOUT.into());
     if url.scheme() != "iroh" {
