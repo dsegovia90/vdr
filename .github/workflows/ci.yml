@@ -3,7 +3,9 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master]
+    # moq-022 is the long-lived branch for the move to the moq 0.22 crates; it
+    # takes pull requests of its own, so its merged state is checked too.
+    branches: [master, moq-022]
 
 # Actions are pinned to a commit, with the tag it was beside it: a tag can be
 # moved to different code, a commit cannot.
@@ -75,6 +77,52 @@ jobs:
 
       - name: test
         run: cargo test --locked
+
+  # Nothing else here compiles `wayland-share`: the jobs above leave it off and
+  # the licence check only reads metadata. On the moq-022 branch the moq crates
+  # bring their own features into the screen-capture portal's dependency graph,
+  # and a conflict there would otherwise first show in the release build. So
+  # this job compiles it, only for that branch: pull requests into it, pushes
+  # to it, and its final pull request into master.
+  wayland-share:
+    name: Linux with wayland-share
+    if: >-
+      github.ref == 'refs/heads/moq-022' ||
+      github.base_ref == 'moq-022' ||
+      github.head_ref == 'moq-022'
+    # Not 22.04 like the package: its PipeWire (0.3.48) is too old for the
+    # bindings, and the package's build makes a newer one from source. 24.04's
+    # is new enough, and which Ubuntu it is does not change what this job is
+    # for, which is whether the crates' features agree.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        run: |
+          ../deploy/client/linux-deps.sh
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpipewire-0.3-dev
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: app
+          key: wayland-share
+
+      # A check, not clippy: the question is whether it compiles. An empty
+      # stylesheet is enough for `asset!`, which only needs the file to exist.
+      - name: check
+        run: |
+          mkdir -p assets && touch assets/tailwind.css
+          cargo check --locked --all-targets --features wayland-share
 
   licences:
     name: third-party licences
