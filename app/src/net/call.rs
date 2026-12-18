@@ -2334,12 +2334,13 @@ struct Routing {
 /// going away, so membership is read off the same stream the media arrives on.
 ///
 /// **But a withdrawal is a leave only once it outlasts its grace**
-/// (`grace.rs`). The library ends a read whenever its route changes and says
-/// so by retracting the path and announcing it again at once, so a relay
-/// going or the call moving reaches us as a withdrawal and the same
-/// announcement. That is a change of route: the person's readers start again
-/// on the fresh broadcast, into the tile they already have, and nobody is
-/// told anyone left. A goodbye said in presence makes every withdrawal of
+/// (`grace.rs`). A change of route never reaches this loop: within one
+/// identity the library carries reads across, and another identity taking
+/// the path keeps it listed. What does is the path served by nothing that
+/// reaches us for a moment (the only way to them going, a quick rejoin), and
+/// that is no leave while it comes back within the grace: their readers,
+/// which follow the path themselves, are already reading it again, into the
+/// tile they have. A goodbye said in presence makes every withdrawal of
 /// theirs a leave at once.
 ///
 /// This replaced two separate waits on one well-known path, which was the thing
@@ -2463,13 +2464,11 @@ async fn attend(
             }
         };
         // A listing: each path present or absent, nothing for a re-priced
-        // route. A change of route within one identity no longer bounces
-        // the path (the library switches readers over unseen), and another
-        // identity taking a path keeps it present, which only a `follow`
-        // sees. Through a relay on moq-lite-06 every announcement carries
-        // an identity of its own, so a change of route there still arrives
-        // as a withdrawal and an announcement, which the grace below reads
-        // (inferred from moq-net's notes, not yet seen).
+        // route. A change of route within one identity is no change here
+        // (the library carries the reads across), and another identity
+        // taking a path keeps it present, which only the readers' own
+        // `follow` sees. Absent is the path served by nothing that reaches
+        // us: a leave, or the only way to them gone a moment.
         let (update, active) = match update {
             moq_net::announce::Event::Present(update) => (update, true),
             moq_net::announce::Event::Absent(update) => (update, false),
@@ -2515,6 +2514,17 @@ async fn attend(
             continue;
         }
         let returned = here.departures.announced(&id, strand);
+        // Back within the grace, or listed again while we read them: their
+        // readers follow the path themselves, and are already reading
+        // whatever serves it now. Starting them again would only cut a
+        // picture or a voice that carries on.
+        if here.reading(&id, strand) {
+            match returned {
+                Some(at) => tracing::info!("{id}'s {} is back after {} ms", strand_name(strand), at.elapsed().as_millis()),
+                None => tracing::debug!("{id}'s {} listed again; still reading it", strand_name(strand)),
+            }
+            continue;
+        }
         let broadcast = match inbound.request(path.as_str(), None).await {
             Ok(broadcast) => broadcast,
             Err(error) => {
@@ -2527,9 +2537,6 @@ async fn attend(
                 continue;
             }
         };
-        if let Some(at) = returned {
-            tracing::info!("{id}'s {} is back on a new route after {} ms", strand_name(strand), at.elapsed().as_millis());
-        }
         let stats = here.people.entry(id.clone()).or_default().clone();
         let asking = || follow::Asking {
             inbound: inbound.clone(),
@@ -2539,18 +2546,14 @@ async fn attend(
         match strand {
             Strand::Presence => {
                 here.present.insert(id.clone());
-                // The reader of the broadcast that ended, if any, is stopped
-                // before the new one starts: on its way out it drops their
-                // invite, which must not undo what the new one hears.
+                // A reader that ended (said goodbye) is stopped before the
+                // new one starts: on its way out it drops their invite, which
+                // must not undo what the new one hears.
                 if let Some(old) = here.listening.remove(&id) {
                     old.stop().await;
                 }
-                // Their routes are read again too, while our map is open. The
-                // old read is of the broadcast that ended, but a track in
-                // flight outlives it, and an older relay carries such a read
-                // across to whatever route it has left: seen pulling someone's
-                // routes through the relay from the host, after the call had
-                // moved there, for as long as the map stayed open.
+                // Their routes are read again too, while our map is open:
+                // the old read may still hang on the presence that went.
                 if let Some(old) = following.remove(&id) {
                     old.stop().await;
                     following.insert(id.clone(), Abort(tokio::spawn(follow_routes(inbound.clone(), id.clone(), stats.clone()))));
@@ -2569,8 +2572,8 @@ async fn attend(
                 );
             }
             Strand::Screen => {
-                // The tile they have, on a change of route; a new one otherwise.
-                // Its old reader goes before the new one starts, so the slot
+                // A new tile; the one they have if a reader of it ended. Its
+                // old reader goes before the new one starts, so the slot
                 // never has two.
                 let slot = match here.sharing.remove(&id) {
                     Some((slot, reader)) => {
@@ -2610,8 +2613,7 @@ async fn attend(
                 here.sharing.insert(id, (slot, reader));
             }
             Strand::Camera => {
-                // The same for a camera: the tile stays, its readers start
-                // again, the old ones gone first.
+                // The same for a camera.
                 let slot = match here.attending.remove(&id) {
                     Some((slot, readers)) => {
                         drop(readers);
@@ -2736,6 +2738,17 @@ impl Here {
             Strand::Presence => self.present.contains(id),
             Strand::Camera => self.attending.contains_key(id),
             Strand::Screen => self.sharing.contains_key(id) && !self.stopped_sharing(id),
+        }
+    }
+
+    /// Whether readers of `id`'s `strand` are running: they follow the
+    /// path themselves for as long as they run.
+    fn reading(&self, id: &str, strand: super::grace::Strand) -> bool {
+        use super::grace::Strand;
+        match strand {
+            Strand::Presence => self.present.contains(id) && self.listening.contains_key(id),
+            Strand::Camera => self.attending.contains_key(id),
+            Strand::Screen => self.sharing.contains_key(id),
         }
     }
 
@@ -3392,6 +3405,7 @@ fn peer_line(
         "audio_floor_ms": sync.map(|s| s.floor_ms),
         "audio_late_ms": sync.map(|s| s.late_ms),
         "video_late_ms": stats.video_late_ms(),
+        "video_stalls": stats.stalls(),
         "audio_rate": sync.map(|s| s.rate),
         "audio_removed_ms": sync.map(|s| s.removed_ms),
         "audio_skips": sync.map(|s| s.skips),
@@ -3501,27 +3515,37 @@ async fn listen(
         local: asked.rooms.local.clone(),
         from: id.clone(),
     };
-    let mut broadcast = Some(broadcast);
+    // Followed as a media reader follows (`follow::Streams`): a new stream
+    // of theirs (a restart of their app) is read at once, and a read that
+    // ends on one still served is asked for again, backing off while the
+    // broadcast stays open.
+    let asking = follow::Asking {
+        inbound,
+        path: control_path(&id),
+    };
+    let mut streams = follow::Streams::new(Some(&asking), &broadcast);
+    let mut next = Some(broadcast);
     // Whether we are asking again, so an outage is said once and its end too.
     let mut lost = false;
-    // Paced as a media reader is (`follow::Again`): at once after a change
-    // of route, backing off while the broadcast stays open.
     let mut again = follow::Again::default();
     let mut ended: Option<moq_net::broadcast::Consumer> = None;
     loop {
-        let broadcast = match broadcast.take() {
+        let broadcast = match next.take() {
             Some(broadcast) => broadcast,
             None => {
-                again.wait(ended.take().as_ref()).await;
-                match inbound.request(control_path(&id).as_str(), None).await {
-                    Ok(broadcast) => broadcast,
-                    Err(error) => {
-                        tracing::debug!("{id}'s presence is not there to ask for yet: {error:#}");
-                        continue;
-                    }
+                let ended = ended.take();
+                let fresh = tokio::select! {
+                    fresh = streams.next() => Some(fresh),
+                    _ = again.wait(ended.as_ref()) => None,
+                };
+                match (fresh, ended) {
+                    (Some(fresh), _) => fresh,
+                    (None, Some(ended)) if !ended.is_closed() => ended,
+                    (None, _) => streams.next().await,
                 }
             }
         };
+        streams.reading(&broadcast);
         again.began();
         let mut presence = match subscribe_presence(&broadcast).await {
             Ok(presence) => presence,
@@ -3534,7 +3558,16 @@ async fn listen(
             }
         };
         loop {
-            match presence.next().await {
+            let read = tokio::select! {
+                read = presence.next() => read,
+                fresh = streams.next() => {
+                    tracing::info!("{id}'s presence is a new stream; reading it");
+                    lost = false;
+                    next = Some(fresh);
+                    break;
+                }
+            };
+            match read {
                 Ok(Some(moq_json::Timed { value: Presence {
                     state,
                     camera,
@@ -4315,6 +4348,10 @@ impl follow::Reader for Video {
     /// camera is on: what the watch against a frozen read counts.
     fn delivered(&self) -> Option<(u64, bool)> {
         Some((self.slot.published(), self.stats.camera_on()))
+    }
+
+    fn stalled(&mut self) -> Option<u32> {
+        Some(self.stats.stalled())
     }
 
     /// The producer is gone, so the last frame must come off the screen
