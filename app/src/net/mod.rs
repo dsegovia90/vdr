@@ -35,12 +35,7 @@ pub(crate) mod moves;
 pub(crate) mod quality;
 mod quiet;
 mod report;
-// Compiled out, not deleted: every test there pins how moq-net 0.3 routed
-// one broadcast over several sessions (hop chains, warm and cold cost,
-// dynamic offers), none of which 0.22 has. Its replacement pins 0.22's
-// identities and claims instead; until then this is the record of what the
-// design leaned on.
-#[cfg(any())]
+#[cfg(test)]
 mod routes;
 pub(crate) mod runtime;
 mod share;
