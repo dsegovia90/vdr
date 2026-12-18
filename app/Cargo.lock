@@ -9337,10 +9337,12 @@ dependencies = [
  "iroh",
  "kio",
  "moq-net",
+ "moq-tokio",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
