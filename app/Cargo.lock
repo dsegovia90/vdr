@@ -5098,8 +5098,6 @@ dependencies = [
 [[package]]
 name = "moq-audio"
 version = "0.22.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c596b3ad4385cbf511c3d69b455b3cf4cda7bc3f1eee707f73e97068d67db360"
 dependencies = [
  "block2 0.6.2",
  "bytes",
