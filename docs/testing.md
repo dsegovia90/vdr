@@ -4,6 +4,60 @@ These are for running vdr from a script or beside a real call.
 [`AGENTS.md`](../AGENTS.md) has the rest of what a test run needs to know;
 the module docs in `app/src/args.rs` list every flag.
 
+## A relay on this machine
+
+`just relay` builds this repository's relay (`relay/`, the `vdr-relay`
+binary: moq-relay with a peer-to-peer listener) and runs it with
+`relay/localhost.toml`: QUIC on UDP 4443, the certificate's fingerprint and
+WebSocket on TCP 4443, a self-signed certificate, and every room open to
+anyone. Join with `--relay http://localhost:4443/<room>` (`just local
+<room>` does), or with `iroh://<id>/<room>` using the id it prints on start
+(`peer-to-peer id …`). Its peer-to-peer key is `relay/dev.key`
+(gitignored), made on the first run, so the id stays the same. `just relay
+4450` runs it on another port.
+
+`vdr-relay --help` lists every flag. The config file is moq-relay 0.22's own
+format: a key it does not know stops it at startup, and the empty prefix
+(`public = ""`), not `"**"`, opens every path.
+
+**With tokens.** moq-relay 0.22 checks no tokens itself: it asks an auth
+server about each session. Install moq-cli 0.22, whose `moq` has the server
+and the token tool (a few minutes to build; `--no-default-features` leaves
+out the media back ends it does not need here; the auth server of older
+moq-cli releases is refused by this relay):
+
+```sh
+cargo install moq-cli --version 0.22.4 --locked --no-default-features
+moq auth generate --out root.jwk                  # once
+moq auth serve --listen 127.0.0.1:4440 --key root.jwk
+```
+
+Copy `relay/localhost.toml` and replace `public = ""` with `url =
+"http://127.0.0.1:4440"` (a relay takes one or the other, never both), run
+`app/target/release/vdr-relay <copy>` (after `just relay` has built it once),
+and sign a token for a room:
+
+```sh
+moq auth sign --key root.jwk --root <room> --publish "" --subscribe ""
+```
+
+Join with `http://localhost:4443/<room>?jwt=<token>`. A wrong or missing
+token is refused at once.
+
+**The tests that need a real relay** are ignored by default. They start
+`vdr-relay` processes on loopback ports of their own, and the token test also
+runs `moq auth serve`:
+
+```sh
+cd app && cargo build --release -p vdr-relay
+VDR_TEST_RELAY_BIN=$PWD/target/release/vdr-relay VDR_TEST_MOQ_BIN=$(which moq) \
+  cargo test -- --ignored --test-threads=1 --nocapture real_relay on_our_relay
+```
+
+Each relay's config and log are in the system temp folder under
+`vdr-test-relay-<port>/`. A relay told to stop drains its sessions and exits
+only at its ten-second deadline, so these tests are slow.
+
 ## Several instances on one machine
 
 To run several without touching the machine's camera or audio, give each a

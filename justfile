@@ -37,16 +37,9 @@ call room=env("VDR_ROOM", ""): build
 # Join a room on a local relay (start one with `just relay`).
 local room="dev": (run "--relay http://localhost:4443/" + room)
 
-# The stock moq relay on localhost:4443, self-signed, anonymous.
-relay:
-    cd ~/projects/demos/moq && cargo build --release --bin moq-relay
-    cd ~/projects/demos/moq/demo/relay && RUST_LOG=info ../../target/release/moq-relay localhost.toml
-
-# Join http://localhost:<port>/<room>, or iroh://<id>/<room> with the id it prints.
-# Its key is relay/dev.key (gitignored), made on first run.
-
-# Our relay (relay/), self-signed and anonymous, with its peer-to-peer listener.
-vdr-relay port="4444":
+# Our relay (relay/) on localhost:4443, self-signed, anonymous. Join
+# http://localhost:<port>/<room>, or iroh://<id>/<room> with the id it prints.
+relay port="4443":
     cd {{app}} && cargo build --release -p vdr-relay
     RUST_LOG=info {{app}}/target/release/vdr-relay {{justfile_directory()}}/relay/localhost.toml --listen '[::]:{{port}}' --web-http-listen '[::]:{{port}}' --p2p-key {{justfile_directory()}}/relay/dev.key
 

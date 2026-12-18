@@ -144,7 +144,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The development config this crate ships (`just vdr-relay`) is one the relay takes.
+    /// The development config this crate ships (`just relay`) is one the relay takes.
     #[test]
     fn the_localhost_config_loads() {
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/localhost.toml");
