@@ -57,20 +57,82 @@ pub(super) struct Ext {
     fresh: u64,
 }
 
-impl moq_mux::catalog::hang::CatalogExt for Ext {}
+// No `CatalogExt` impl of ours: moq-msf implements it for every type that
+// can be a catalog's root section.
 
 fn is_zero(count: &u64) -> bool {
     *count == 0
+}
+
+/// An encoder's output for one frame, or for a flush, as one batch.
+///
+/// moq-video's encoder takes a frame and hands its output back through
+/// `receive`, one unit at a time; the encode loop and its tests were written
+/// for a batch per frame (what was published, how many bytes, a refusal
+/// applying to the frame), and keep that shape through this.
+pub(super) trait EncodeAll {
+    fn encode_all(&mut self, frame: &moq_video::Frame) -> Result<Vec<moq_video::encode::Encoded>, moq_video::Error>;
+    fn flush_all(&mut self) -> Result<Vec<moq_video::encode::Encoded>, moq_video::Error>;
+}
+
+impl EncodeAll for moq_video::encode::Encoder {
+    fn encode_all(&mut self, frame: &moq_video::Frame) -> Result<Vec<moq_video::encode::Encoded>, moq_video::Error> {
+        self.encode(frame)?;
+        let mut out = Vec::new();
+        while let Some(encoded) = self.receive()? {
+            out.push(encoded);
+        }
+        Ok(out)
+    }
+
+    fn flush_all(&mut self) -> Result<Vec<moq_video::encode::Encoded>, moq_video::Error> {
+        self.flush()?;
+        let mut out = Vec::new();
+        while let Some(encoded) = self.receive()? {
+            out.push(encoded);
+        }
+        Ok(out)
+    }
+}
+
+/// Publishes one batch from [`EncodeAll`], stopping at the first unit the
+/// track refuses: what follows a refused unit cannot be decoded without it.
+pub(super) trait PublishAll {
+    fn publish_all(&mut self, encoded: &[moq_video::encode::Encoded]) -> Result<(), moq_video::Error>;
+}
+
+impl PublishAll for Video {
+    fn publish_all(&mut self, encoded: &[moq_video::encode::Encoded]) -> Result<(), moq_video::Error> {
+        for unit in encoded {
+            self.publish(unit)?;
+        }
+        Ok(())
+    }
+}
+
+/// The next decoded frame. A read can also say the stream has a gap or that
+/// the encoder ended; a tile shows the last frame it had through either,
+/// so only frames come out of here.
+pub(super) async fn next_video_frame(
+    consumer: &mut moq_video::decode::Consumer,
+) -> Result<Option<moq_video::Frame>, moq_video::Error> {
+    loop {
+        match consumer.read().await? {
+            Some(moq_video::decode::Read::Frame(frame)) => return Ok(Some(frame)),
+            Some(_) => continue,
+            None => return Ok(None),
+        }
+    }
 }
 
 /// The catalog every broadcast of ours carries.
 pub(super) type Catalog = moq_mux::catalog::Producer<Ext>;
 
 /// A video track published into a [`Catalog`].
-pub(super) type Video = moq_video::encode::Producer<Ext>;
+pub(super) type Video = moq_video::encode::Publisher;
 
 /// A catalog for `broadcast`, as hang's default but with room for [`Ext`].
-pub(super) fn catalog(broadcast: &mut moq_net::broadcast::Producer) -> Result<Catalog, moq_net::Error> {
+pub(super) fn catalog(broadcast: &mut moq_net::broadcast::Producer) -> Result<Catalog, moq_mux::Error> {
     let config = moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<Ext>::default());
     Catalog::new(broadcast, config)
 }
@@ -139,7 +201,8 @@ pub(super) fn rewrite(catalog: &mut Catalog) -> bool {
     if snapshot.video.renditions.is_empty() && snapshot.audio.renditions.is_empty() {
         return false;
     }
-    match catalog.mutate(|catalog| catalog.ext.fresh = catalog.ext.fresh.wrapping_add(1)) {
+    // `None`: stamped on the broadcast's clock, as an edit made now.
+    match catalog.mutate(|catalog| catalog.ext.fresh = catalog.ext.fresh.wrapping_add(1), None) {
         Ok(()) => true,
         Err(error) => {
             tracing::debug!("could not write our catalog again: {error:#}");
@@ -201,28 +264,30 @@ mod tests {
 
     /// A broadcast with our catalog and a video rendition in it, encoded by
     /// software, as the camera's is.
-    async fn offering() -> (moq_net::origin::Producer, moq_net::broadcast::Producer, Catalog, Video) {
+    async fn offering() -> (moq_net::origin::Producer, moq_net::origin::Route, Catalog, Video) {
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin.create_broadcast("fresh").unwrap();
+        let broadcast_route = origin.route("fresh", moq_net::origin::RouteOptions::hidden()).unwrap();
+        let mut broadcast = broadcast_route.broadcast().clone();
         let catalog = catalog(&mut broadcast).unwrap();
-        let mut config = moq_video::encode::Config::new(160, 90, moq_video::Rate::new(30, 1).unwrap());
-        config.kind = moq_video::encode::Kind::Software;
+        let mut config = moq_video::encode::Config::new(160, 90, moq_video::FrameRate::new(30, 1).unwrap());
+        config.backend = moq_video::encode::Backend::Software;
         let rendition = config.probe().await.unwrap();
-        let track = broadcast.create_track("video.avc3", catalog.track_info(60)).unwrap();
-        let video = Video::with_track(track, catalog.clone(), rendition).unwrap();
-        broadcast.announce(moq_net::origin::Route::default()).unwrap();
-        (origin, broadcast, catalog, video)
+        let reserved = catalog.reserve().with_interval(config.effective_join());
+        let track = broadcast.create_track("video.avc3", reserved.track_info(60)).unwrap();
+        let video = Video::new(track, reserved, rendition).unwrap();
+        broadcast_route.announce().unwrap();
+        (origin, broadcast_route, catalog, video)
     }
 
     async fn next(catalog: &mut moq_mux::catalog::Consumer<()>) -> Option<super::super::follow::Catalog> {
         use moq_mux::catalog::Stream as _;
-        tokio::time::timeout(Duration::from_secs(2), catalog.next()).await.ok().and_then(|next| next.ok().flatten())
+        tokio::time::timeout(Duration::from_secs(2), catalog.next()).await.ok().and_then(|next| next.ok().flatten()).map(|timed| timed.value)
     }
 
     #[tokio::test]
     async fn an_unchanged_catalog_written_again_is_a_new_one_and_the_same_to_a_reader() {
         let (origin, _broadcast, mut catalog, _video) = offering().await;
-        let broadcast = origin.consume().request_broadcast("fresh").await.unwrap();
+        let broadcast = origin.consume().request("fresh", None).await.unwrap();
         let mut reading =
             moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang).await.unwrap();
         let first = next(&mut reading).await.expect("the first catalog");
@@ -235,7 +300,8 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_with_nothing_offered_is_not_written_early() {
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin.create_broadcast("empty").unwrap();
+        let broadcast_route = origin.route("empty", moq_net::origin::RouteOptions::hidden()).unwrap();
+        let mut broadcast = broadcast_route.broadcast().clone();
         let mut catalog = catalog(&mut broadcast).unwrap();
         assert!(!rewrite(&mut catalog));
         assert_eq!(catalog.snapshot().ext, Ext::default());

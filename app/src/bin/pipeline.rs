@@ -156,26 +156,27 @@ async fn run(
     );
 
     // ---- encoder + publisher ----------------------------------------------
-    let rate = moq_video::Rate::new(framerate, 1).context("a positive frame rate")?;
+    let rate = moq_video::FrameRate::new(framerate, 1).context("a positive frame rate")?;
     let enc_config = moq_video::encode::Config::new(real_w, real_h, rate);
     let rendition = enc_config.probe().await.context("probing encoder")?;
     let mut encoder = moq_video::encode::Encoder::new(&enc_config).context("building encoder")?;
     println!("encoder: {} ({:?})", encoder.name(), encoder.codec());
 
     let origin = moq_tokio::origin::spawn();
-    let mut broadcast = origin
-        .create_broadcast("cam.hang")
+    // Hidden until announced below; dropping the route withdraws it.
+    let route = origin
+        .route("cam.hang", moq_net::origin::RouteOptions::hidden())
         .context("creating broadcast")?;
-    let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())
+    let mut broadcast = route.broadcast().clone();
+    let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())
         .context("creating catalog")?;
+    let reserved = catalog.reserve().with_interval(enc_config.effective_join());
     let track = broadcast
-        .create_track("video.avc3", catalog.track_info(60))
+        .create_track("video.avc3", reserved.track_info(60))
         .context("creating video track")?;
-    let mut producer = moq_video::encode::Producer::with_track(track, catalog, rendition.clone())
+    let mut producer = moq_video::encode::Publisher::new(track, reserved, rendition.clone())
         .context("creating video producer")?;
-    broadcast
-        .announce(moq_net::origin::Route::default())
-        .context("announcing broadcast")?;
+    route.announce().context("announcing broadcast")?;
 
     // ---- subscriber --------------------------------------------------------
     // In-process consumes the producer's own broadcast; with a relay the same
@@ -189,15 +190,9 @@ async fn run(
             println!("via relay {url}");
             let url: url::Url = url.parse().context("--relay must be a URL")?;
 
+            // http(s) relays only: moq-tokio no longer carries iroh.
             let client_config = moq_tokio::client::Config::default();
-            let mut iroh = moq_tokio::iroh::Config::default();
-            iroh.enabled = Some(true);
-            let endpoint = iroh
-                .bind(&client_config.quic)
-                .await
-                .context("binding iroh endpoint")?
-                .context("iroh disabled")?;
-            let client = client_config.init()?.with_iroh(endpoint);
+            let client = client_config.init()?;
 
             // Separate origins so the returning broadcast is unambiguously the
             // relay's copy rather than our own.
@@ -215,22 +210,23 @@ async fn run(
                 match next {
                     Err(_) => anyhow::bail!("relay never announced our broadcast back"),
                     Ok(None) => anyhow::bail!("announce stream ended"),
-                    Ok(Some(update)) => {
+                    Ok(Some(moq_net::announce::Event::Present(update))) => {
                         // Ours, not merely the first announced: a relay host
                         // publishes its own broadcasts too, and pointing the
                         // decoder at one of those reports a missing track.
                         let path = update.prefix.to_string();
                         let is_ours = path.rsplit('/').next() == Some("cam.hang");
-                        if is_ours && update.kind == moq_net::announce::Kind::Announced {
+                        if is_ours {
                             println!("relay announced our broadcast back: {path}");
                             break inbound
                                 .consume()
-                                .request_broadcast(path.as_str())
+                                .request(path.as_str(), None)
                                 .await
                                 .context("opening our broadcast from the relay")?;
                         }
                         tracing::debug!(%path, "ignoring announce (not ours)");
                     }
+                    Ok(Some(_)) => {}
                 }
             };
             (found, Some(session))
@@ -289,21 +285,23 @@ async fn run(
         let surface = to_i420(&frame).context("converting frame")?;
         let ts = moq_net::Timestamp::from_micros(frame.timestamp.as_micros() as u64)
             .context("frame timestamp out of range")?;
-        let video_frame = moq_video::Frame::new(surface, ts);
+        let video_frame = moq_video::Frame::new(ts, surface);
 
-        let encoded = encoder.encode(&video_frame).context("encoding")?;
+        // The encoder hands its output back through `receive`, one unit at a time.
+        encoder.encode(&video_frame).context("encoding")?;
         counts.encoded.fetch_add(1, Ordering::Relaxed);
-        if !encoded.is_empty() {
+        while let Some(encoded) = encoder.receive().context("encoding")? {
             producer.publish(&encoded).context("publishing")?;
-            counts.published.fetch_add(encoded.len() as u64, Ordering::Relaxed);
+            counts.published.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    let flushed = encoder.flush().unwrap_or_default();
-    if !flushed.is_empty() {
-        producer.publish(&flushed).ok();
+    if encoder.flush().is_ok() {
+        while let Ok(Some(encoded)) = encoder.receive() {
+            producer.publish(&encoded).ok();
+        }
     }
-    producer.finish().ok();
+    let _finished = producer.finish().ok();
 
     tokio::time::sleep(Duration::from_millis(500)).await;
     decode_task.abort();

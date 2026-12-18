@@ -135,11 +135,14 @@ mod tests {
 
     #[test]
     fn only_a_frames_own_refusal_is_skipped() {
-        let rewind = moq_video::Error::Mux(moq_mux::Error::TimestampRewind(moq_mux::container::TimestampRewind));
+        let rewind = moq_video::Error::Mux(moq_mux::Error::TimestampRewind(moq_mux::container::TimestampRewind {
+            timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+            floor: moq_net::Timestamp::from_micros(1).unwrap(),
+        }));
         let keyless = moq_video::Error::Mux(moq_mux::Error::MissingKeyframe(moq_mux::container::MissingKeyframe));
         assert_eq!(refusal(&rewind), Some(Refusal::Rewind));
         assert_eq!(refusal(&keyless), Some(Refusal::NoKeyframe));
-        assert_eq!(refusal(&moq_video::Error::Net(moq_net::Error::Cancel)), None);
-        assert_eq!(refusal(&moq_video::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Cancel))), None);
+        assert_eq!(refusal(&moq_video::Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel))), None);
+        assert_eq!(refusal(&moq_video::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel)))), None);
     }
 }

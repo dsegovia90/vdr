@@ -83,14 +83,18 @@ impl Forwarded {
 
     /// The context for every session we dial.
     pub(super) fn outgoing(&self) -> moq_net::stats::Session {
-        self.registry.tier(Tier::new(OUT)).session("")
+        self.registry
+            .tier(Tier::new(moq_net::Path::new(OUT).expect("a canonical tier name")))
+            .session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()))
     }
 
     /// A context of its own for one guest's session, so that guest can be
     /// counted, and seen to be pulling or not, apart from the others.
     pub(super) fn guest(&self) -> moq_net::stats::Session {
         let n = self.guests.fetch_add(1, Ordering::Relaxed);
-        self.registry.tier(Tier::new(format!("{GUEST}{n}"))).session("")
+        self.registry
+            .tier(Tier::new(moq_net::Path::new(&format!("{GUEST}{n}")).expect("a canonical tier name")))
+            .session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()))
     }
 
     pub(super) fn set_serving(&self, on: bool) {
@@ -105,7 +109,7 @@ impl Forwarded {
     pub(super) fn sample(&self, elapsed: Duration, estimate: Option<u32>) -> Option<Hosting> {
         let Ok(mut state) = self.state.lock() else { return None };
         let state = &mut *state;
-        self.registry.report(&mut state.report);
+        self.registry.report(&mut state.report, moq_net::clock::Instant::now());
         let rows: Vec<Row> = state
             .report
             .traffic

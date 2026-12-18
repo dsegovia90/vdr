@@ -414,7 +414,7 @@ pub fn from_capture(frame: &cameras::Frame) -> Frame {
 pub fn from_decoded(frame: moq_video::Frame) -> Option<Frame> {
     let width = frame.surface.width();
     let height = frame.surface.height();
-    let timestamp = Duration::from_micros(frame.timestamp.as_micros() as u64);
+    let timestamp = Duration::from_micros(frame.timestamp.as_micros().unwrap_or(0) as u64);
     match frame.surface.into_i420() {
         Ok(i420) => Some(Frame {
             width,

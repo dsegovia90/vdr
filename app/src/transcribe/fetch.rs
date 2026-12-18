@@ -649,7 +649,7 @@ mod tests {
     /// As `main` does: with both rustls backends in the tree, none is chosen
     /// for us, and a client cannot be built without one.
     fn runtime() -> tokio::runtime::Runtime {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
     }
 

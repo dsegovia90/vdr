@@ -209,7 +209,10 @@ impl Sample {
             bytes_received: stats.bytes_received,
             packets_sent: stats.packets_sent,
             packets_lost: stats.packets_lost,
-            down_est_kbps: stats.estimated_recv_rate.map(|rate| (rate.as_bps() / 1000).min(u64::from(u32::MAX)) as u32),
+            // A session's stats no longer carry a receive estimate: moq-net
+            // gives it as a watch of its own (`Session::recv_bandwidth`),
+            // not yet wired here, so the downlink estimate is unknown.
+            down_est_kbps: None,
         }
     }
 

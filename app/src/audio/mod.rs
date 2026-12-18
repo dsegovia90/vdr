@@ -10,7 +10,7 @@
 
 pub(crate) mod boost;
 pub(crate) mod catchup;
-mod control;
+pub(crate) mod control;
 mod devices;
 pub(crate) mod segment;
 mod voice;

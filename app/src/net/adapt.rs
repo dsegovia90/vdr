@@ -242,19 +242,31 @@ impl Steer {
             self.control = (ceiling != 0).then(|| {
                 let mut control = moq_mux::rate::Control::new(self.stream.policy(ceiling));
                 if let Some(held) = held {
-                    control.update(Some(Rate::from_bps(held)), now);
+                    control.update(Some(Rate::from_bps(held)), moq_net::clock::Instant::from_std(now));
                 }
                 control
             });
         }
         let control = self.control.as_mut()?;
-        let moved = control.update(follow.map(Rate::from_bps), now).map(|rate| rate.as_bps());
-        moved.or_else(|| rebuilt.then(|| control.target().as_bps()))
+        let moved = control
+            .update(follow.map(Rate::from_bps), moq_net::clock::Instant::from_std(now))
+            .map(target_bps);
+        moved.or_else(|| rebuilt.then(|| target_bps(control.target())))
     }
 
     /// The target the policy holds now; zero with no encoder.
     pub(super) fn target(&self) -> u64 {
-        self.control.as_ref().map_or(0, |control| control.target().as_bps())
+        self.control.as_ref().map_or(0, |control| target_bps(control.target()))
+    }
+}
+
+/// A target in bits per second. `Disabled` asks for the rendition to be
+/// dropped for a lower one, which only a policy with a lower rendition does;
+/// ours has none, so it reads as nothing to send.
+fn target_bps(target: moq_mux::rate::Target) -> u64 {
+    match target {
+        moq_mux::rate::Target::Enabled(rate) => rate.as_bps(),
+        moq_mux::rate::Target::Disabled => 0,
     }
 }
 
@@ -1308,12 +1320,12 @@ mod tests {
     }
 
     /// The whole budget in process: our own tracks, at the priorities our
-    /// catalog gives them, divided by the real allocator. A local `consume`
-    /// counts as a subscriber, which is how moq-net's own tests do it.
+    /// catalog gives them, divided by the real allocator. A local
+    /// subscription counts as a subscriber.
     #[tokio::test]
     async fn audio_then_share_then_camera_divide_one_estimate() {
         use super::super::call::{SCREEN_PRIORITY, VIDEO_PRIORITY};
-        const AUDIO_PRIORITY: u8 = 80;
+        const AUDIO_PRIORITY: i8 = 80;
 
         let estimate = moq_net::bandwidth::Producer::new();
         let link = Link::new(&estimate);
@@ -1325,17 +1337,18 @@ mod tests {
         let audio = track("audio", AUDIO_PRIORITY);
         let share = track("screen", SCREEN_PRIORITY);
         let camera = track("camera", VIDEO_PRIORITY);
-        let _audio_sub = audio.consume();
-        let _camera_sub = camera.consume();
-        let share_sub = share.consume();
+        // A subscription is what makes a track wanted; a bare consumer is not.
+        let _audio_sub = audio.subscribe(None);
+        let _camera_sub = camera.subscribe(None);
+        let share_sub = share.subscribe(None);
 
         let _audio = link.allocator.reserve(&audio.demand(), Rate::from_bps(64_000));
         let share_reserved = link.allocator.reserve(&share.demand(), Rate::from_bps(2_500_000));
         let camera_reserved = link.allocator.reserve(&camera.demand(), Rate::from_bps(2_000_000));
-        link.camera.follow(camera_reserved.consumer());
+        link.camera.follow(camera_reserved.consume());
         link.camera.set_ceiling(2_000_000);
         let share_lane = Lane::default();
-        share_lane.follow(share_reserved.consumer());
+        share_lane.follow(share_reserved.consume());
 
         // No estimate yet: every slice says "hold".
         assert_eq!((share_lane.slice(), link.camera.slice()), (None, None));
@@ -1356,8 +1369,13 @@ mod tests {
         assert_eq!(64_000 + follows.unwrap() + link.camera.camera_floor(), 2_000_000);
 
         // Nobody watching the share: it claims nothing, the camera has it all.
+        // moq-net 0.22 still reports the share a slice then, the one it would
+        // get back, where 0.3 reported none; so only the camera is checked.
         drop(share_sub);
-        assert_eq!(share_lane.slice(), None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while link.camera.slice() != Some(1_936_000) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(link.camera.slice(), Some(1_936_000));
     }
 

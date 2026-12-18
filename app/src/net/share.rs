@@ -18,6 +18,8 @@
 //! here keeps the source open for exactly as long as the person shares, and
 //! cuts keyframes by the wall clock (see [`KEYFRAME_EVERY`]).
 
+#[allow(unused_imports)]
+use super::fresh::{EncodeAll as _, PublishAll as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,7 +53,10 @@ impl ShareSource {
 
     fn capture(&self) -> moq_video::capture::Source {
         match self {
-            Self::Display(id) => moq_video::capture::Source::Display(id.clone()),
+            // On Wayland a display no longer opens the desktop portal: that
+            // takes `Source::Portal` with a selection kept per share, which
+            // the Linux build does not use yet.
+            Self::Display(id) => moq_video::capture::Source::Display(id.clone().map(moq_video::capture::DisplaySelection::new).unwrap_or_default()),
             Self::Window(id) => moq_video::capture::Source::Window(id.clone()),
         }
     }
@@ -452,7 +457,7 @@ fn preview(frame: &moq_video::Frame) -> Option<crate::camera::Frame> {
         return Some(crate::camera::Frame {
             width,
             height,
-            timestamp: Duration::from_micros(frame.timestamp.as_micros() as u64),
+            timestamp: Duration::from_micros(frame.timestamp.as_micros().unwrap_or(0) as u64),
             pixels: crate::camera::Pixels::I420(i420.into_owned().into_data().into()),
         });
     }
@@ -473,8 +478,8 @@ pub(super) const STOP_WITHIN: Duration = Duration::from_millis(500);
 const REOPEN_WINDOW: Duration = Duration::from_secs(2);
 
 /// The share's frame rate as the encoder takes it.
-fn share_rate() -> moq_video::Rate {
-    moq_video::Rate::new(SHARE_FPS, 1).expect("a positive whole frame rate")
+fn share_rate() -> moq_video::FrameRate {
+    moq_video::FrameRate::new(SHARE_FPS, 1).expect("a positive whole frame rate")
 }
 
 /// The size to encode a `width` x `height` source at: its own size, divided by
@@ -500,13 +505,13 @@ fn encoder_config(
     width: u32,
     height: u32,
     quality: ShareQuality,
-    kind: Option<moq_video::encode::Kind>,
+    kind: Option<moq_video::encode::Backend>,
 ) -> moq_video::encode::Config {
     let mut config = moq_video::encode::Config::new(width, height, share_rate());
     config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(share_bitrate(width, height, quality)));
-    config.gop = moq_video::encode::Gop::keyframe_every(KEYFRAME_EVERY, share_rate());
+    config.join = KEYFRAME_EVERY;
     if let Some(kind) = kind {
-        config.kind = kind;
+        config.backend = kind;
     }
     config
 }
@@ -535,9 +540,12 @@ impl Opening {
     /// Readies the capture backend for this opening. Does nothing off
     /// Wayland's portal.
     fn prepare(self) {
-        if self.asks_afresh() {
-            moq_video::capture::forget_screen_grant();
-        }
+        // moq-video keeps the portal's restore token on the selection a
+        // share passes in, not in the process, so there is no grant to
+        // forget here: a fresh selection asks afresh and a kept one
+        // restores. Choosing which one to pass is the Wayland share's work,
+        // still to do, so this has nothing to ready yet.
+        let _ = self.asks_afresh();
     }
 }
 
@@ -546,7 +554,7 @@ fn capture_config(source: &ShareSource) -> moq_video::capture::Config {
     let mut config = moq_video::capture::Config::default();
     config.source = source.capture();
     config.framerate = Some(share_rate());
-    config.cursor = true;
+    config.cursor = moq_video::capture::Cursor::Drawn;
     config
 }
 
@@ -799,14 +807,18 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
     let quality = chosen.get();
     let mut config = encoder_config(width, height, quality, None);
 
-    let mut broadcast = match outbound.create_broadcast(screen_path(&me)) {
-        Ok(broadcast) => broadcast,
+    // The route owns the broadcast: created hidden so nobody finds it before
+    // its catalog has something in it, and held for the whole share, since
+    // dropping it withdraws the screen.
+    let screen_route = match outbound.route(screen_path(&me), moq_net::origin::RouteOptions::hidden()) {
+        Ok(route) => route,
         Err(error) => {
             tracing::warn!("[share] could not create the screen's broadcast: {error:#}");
             fail(format!("Could not share the screen: {error}"));
             return;
         }
     };
+    let mut broadcast = screen_route.broadcast().clone();
     let (catalog, mut producer) = match video_track(&mut broadcast, &mut config, SCREEN_PRIORITY).await {
         Ok(parts) => parts,
         Err(error) => {
@@ -834,7 +846,7 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
         broadcast.close();
         return;
     }
-    if let Err(error) = broadcast.announce(moq_net::origin::Route::default()) {
+    if let Err(error) = screen_route.announce() {
         tracing::warn!("[share] could not announce the screen: {error:#}");
         fail(format!("Could not share the screen: {error}"));
         broadcast.close();
@@ -872,7 +884,7 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
     let cap = share_bitrate(width, height, quality);
     let reservation = link.allocator.reserve(&producer.demand(), moq_net::bandwidth::Rate::from_bps(cap));
     let lane = Arc::new(adapt::Lane::default());
-    lane.follow(reservation.consumer());
+    lane.follow(reservation.consume());
     lane.set_ceiling(cap);
     if local.share_is_current(turn) {
         metrics.set_target_kbps(adapt::Stream::Share, (cap / 1000) as u32);
@@ -928,8 +940,8 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
 
     // Media finished, then presence, then the broadcast, so the room hears
     // "stopped sharing" and loses the screen together.
-    if let Ok(flushed) = encoder.flush() {
-        if !flushed.is_empty() && producer.publish(&flushed).is_ok() {
+    if let Ok(flushed) = encoder.flush_all() {
+        if !flushed.is_empty() && producer.publish_all(&flushed).is_ok() {
             metrics.share_sent(payload_bytes(&flushed));
         }
     }
@@ -982,12 +994,12 @@ fn rebuild(
     quality: ShareQuality,
     metrics: &Metrics,
 ) -> Result<(), String> {
-    if let Ok(flushed) = encoder.flush() {
-        if !flushed.is_empty() && producer.publish(&flushed).is_ok() {
+    if let Ok(flushed) = encoder.flush_all() {
+        if !flushed.is_empty() && producer.publish_all(&flushed).is_ok() {
             metrics.share_sent(payload_bytes(&flushed));
         }
     }
-    let next = encoder_config(width, height, quality, Some(config.kind.clone()));
+    let next = encoder_config(width, height, quality, Some(config.backend.clone()));
     *encoder = moq_video::encode::Encoder::new(&next)
         .map_err(|error| format!("could not rebuild the encoder: {error:#}"))?;
     *config = next;
@@ -1267,11 +1279,11 @@ async fn pump(
         frame.timestamp = moq_net::Timestamp::from_micros(started.elapsed().as_micros() as u64)
             .map_err(|error| format!("timestamp out of range: {error:#}"))?;
         let encoded = encoder
-            .encode(&frame)
+            .encode_all(&frame)
             .map_err(|error| format!("encode failed: {error:#}"))?;
         if !encoded.is_empty() {
             producer
-                .publish(&encoded)
+                .publish_all(&encoded)
                 .map_err(|error| format!("publish failed: {error:#}"))?;
             metrics.share_sent(payload_bytes(&encoded));
         }
