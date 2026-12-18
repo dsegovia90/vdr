@@ -3232,7 +3232,6 @@ mod socket_tests {
     /// priced. Unpriced, it would be one hop away directly and pulled from
     /// the host by every member.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
     async fn a_hosts_own_camera_is_reached_through_the_relay_not_straight_from_the_host() {
         let relay = Meeting::start().await;
         // The host: one origin for its camera, its session to the relay, and
@@ -3252,8 +3251,7 @@ mod socket_tests {
         becomes(&m.inbound, &camera_path("h"), true).await;
         // Both routes have time to arrive and be ranked.
         tokio::time::sleep(Duration::from_millis(800)).await;
-        let route = route_within(&m.inbound, &camera_path("h")).await.expect("a route to h");
-        assert_eq!(last_hop(&route), Some(hop_of(&relay.origin)), "{route:?}");
+        routed(&m.inbound, &camera_path("h"), Through::Relay, "m reaches the host's camera straight from it").await;
         drop(camera);
     }
 
@@ -3368,7 +3366,7 @@ mod socket_tests {
     /// which every route the host bridges would otherwise still prefer. And
     /// back again.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
+    #[ignore = "tells the host from the relay by a route's hops, which 0.22 does not show, and rests on the chosen host's price, which is being redone"]
     async fn a_call_moved_to_a_host_goes_through_it_and_back() {
         let relay = Meeting::older().await;
         let shared = crate::net::testing::relaying();
@@ -3690,7 +3688,7 @@ mod socket_tests {
     /// viewer on the relay and a host has m through the relay, through the
     /// host once the relay dies, and through the relay again once it is back.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rewritten with the move to moq 0.22"]
+    #[ignore = "reads arrival from a route's hops, which 0.22 does not show: rebuilt with the paths"]
     async fn a_viewer_reads_m_through_the_host_while_the_relay_is_down_and_the_relay_after() {
         use super::super::super::arrival::{self, Arrival};
         let relay = Meeting::start().await;
