@@ -21,3 +21,5 @@ CLAUDE.md
 
 # Local secrets: room URLs with join tokens (justfile reads VDR_ROOM)
 .env
+# The local relay's peer-to-peer identity (`just vdr-relay`)
+/relay/*.key

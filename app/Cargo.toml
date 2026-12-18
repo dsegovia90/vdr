@@ -7,9 +7,11 @@ license = "MIT OR Apache-2.0"
 
 # The app is the workspace root, so its lock file and target folder serve the
 # crates beside it. `vdr-p2p` (peer-to-peer sessions) is a member as well as a
-# dependency: test it with `cargo test -p vdr-p2p`, or `--workspace`.
+# dependency: test it with `cargo test -p vdr-p2p`, or `--workspace`. The relay
+# (`relay/`, binary `vdr-relay`) is a member so it shares the patched moq-tokio;
+# it is not part of the app or its packages.
 [workspace]
-members = [".", "../crates/vdr-p2p"]
+members = [".", "../crates/vdr-p2p", "../relay"]
 
 [features]
 # Screen sharing on Wayland: moq-video's portal + PipeWire capture. It is the
