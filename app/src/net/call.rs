@@ -282,7 +282,10 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
     // it. Its first dial is never retried (only an established session
     // reconnects), so a relay that is down at join fails the join at once,
     // where moq-tokio 0.19 retried for the backoff's budget.
+    // A relay that drains is dialled again once, not on every GOAWAY it
+    // sends; see `sessions::join`, which does the same.
     let session = client
+        .with_restart(moq_tokio::Restart::Handoff)
         .with_publisher(outbound)
         .with_subscriber(inbound)
         .connect(url);
@@ -318,8 +321,8 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
                 };
                 revision = observation.revision;
                 match observation.phase {
-                    moq_tokio::connection::Phase::Connected { version, .. } => {
-                        tracing::info!("session to {label} up, speaking {version}");
+                    moq_tokio::connection::Phase::Connected { version, transport, .. } => {
+                        tracing::info!("session to {label} up over {transport}, speaking {version}");
                         // With one peer, the first connect is the
                         // subscriber's to report: it arrives when the peer's
                         // video does. In a room the session itself is the
@@ -1077,6 +1080,56 @@ const REPORT_EVERY: u32 = 120;
 /// rather than the reconnection coming out.
 const IDLE_TIMEOUT: std::time::Duration = super::p2p::IDLE_TIMEOUT;
 
+/// How every session we dial is set up, before a join adds its own.
+pub(super) fn client_config() -> moq_tokio::client::Config {
+    let mut config = moq_tokio::client::Config::default();
+    config.connect.backoff = backoff();
+    // For sessions to a relay; our endpoint has the same timeout of its own.
+    config.quic.idle_timeout = Some(IDLE_TIMEOUT.into());
+    // **The WebSocket fallback stays, a long way behind QUIC.** An `http(s)`
+    // relay is dialled over QUIC and, after a head start, over a WebSocket
+    // as well, and whichever is up first carries the session (read in
+    // moq-tokio's `client.rs`, `race_moq_connect`); a WebSocket win is then
+    // probed back to QUIC 5 to 10 s later, with a blip as the session moves
+    // (seen). At the stock 200 ms head start the WebSocket wins whenever QUIC
+    // is slower than that: a `localhost` link to a relay bound to 127.0.0.1
+    // alone, where QUIC tries `::1` first (seen), and, inferred from the
+    // source, an `http://` link to a distant relay, whose QUIC dial first
+    // fetches the certificate's fingerprint over TCP. Kept for a network
+    // that passes no UDP, where it is the only way to a relay; peer-to-peer
+    // never uses it. Two seconds is far past any QUIC handshake that is
+    // going to work.
+    config.connect.websocket.delay = Some(WEBSOCKET_HEAD_START.into());
+    config
+}
+
+/// What a join with several ways in adds to [`client_config`].
+///
+/// A healthy session to an `http(s)` relay then hears something at least
+/// every second, which is what lets a join leave one that went quiet after
+/// two (see `quiet`). Only here: a join with one session has nothing to
+/// compare with, and is left as it was. iroh sessions ignore it.
+pub(super) fn several_ways(mut config: moq_tokio::client::Config) -> moq_tokio::client::Config {
+    config.quic.ping_interval = Some(quiet::KEEP_ALIVE.into());
+    config.connect.timeout = Some(DIAL_TIMEOUT.into());
+    config
+}
+
+/// How long QUIC has to connect to a relay before a WebSocket is tried
+/// beside it (see `run`).
+const WEBSOCKET_HEAD_START: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long one dial of a join's way in may take before it counts as failed.
+///
+/// moq-tokio's default is 30 s, and the first dial of a way that answers
+/// nothing (a dead backup, a host behind a firewall) runs to it: the retry
+/// window does not cut a dial short (read in moq-net's `reconnect.rs`,
+/// `Backoff::timeout`; pinned in `routes.rs`). Such a way showed as dialling
+/// for half a minute at a time. A handshake that works takes well under a
+/// second to a relay and a few seconds to a host found through the
+/// rendezvous; ten leaves room for a slow one.
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long to keep redialling a dropped peer before giving up on the call.
 const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1179,10 +1232,7 @@ async fn run(
 
     report(RemoteStatus::Binding);
 
-    let mut client_config = moq_tokio::client::Config::default();
-    client_config.connect.backoff = backoff();
-    // For sessions to a relay; our endpoint has the same timeout of its own.
-    client_config.quic.idle_timeout = Some(IDLE_TIMEOUT.into());
+    let client_config = client_config();
     let p2p = super::p2p::P2p::bind(super::p2p::Setup::app()).await?;
 
     let me = p2p.id();
@@ -1469,7 +1519,6 @@ async fn run(
         // What reading each person's route needs beside the route itself.
         let routing = Routing {
             ways: Arc::default(),
-            ours: outbound.node().get(),
             far: match &peering {
                 Peering::Join(url) if url.scheme() == "iroh" => url.host_str().map(str::to_string),
                 _ => None,
@@ -1552,13 +1601,7 @@ async fn run(
                     })
                     .await;
                 }
-                // A healthy session to an `http(s)` relay then hears
-                // something at least every second, which is what lets a join
-                // leave one that went quiet after two (see `quiet`). Only
-                // here: a join with one session has nothing to compare with,
-                // and is left as it was. iroh sessions ignore it.
-                let mut several_config = client_config.clone();
-                several_config.quic.ping_interval = Some(quiet::KEEP_ALIVE.into());
+                let several_config = several_ways(client_config.clone());
                 // Its `iroh://` members (the room's hosts, or the host whose
                 // invite this is) are dialled through our endpoint.
                 let client = p2p.client(&several_config)?;
@@ -2296,10 +2339,6 @@ struct Routing {
     /// The sessions of ours a route can name, and which way into the room
     /// each is.
     ways: Arc<arrival::Ways>,
-    /// Our own origin's hop. Read by nothing now that `routes.json` names
-    /// no hops; kept while the joins still set it.
-    #[allow(dead_code)]
-    ours: u64,
     /// The endpoint id we joined at, over iroh: a person, when the room is
     /// hosted with `--host`, or else a relay that is never in the room.
     far: Option<String>,
@@ -2899,10 +2938,13 @@ fn note_routes(
     let mut ways: std::collections::BTreeMap<String, Option<super::web::LastHop>> = std::collections::BTreeMap::new();
     for (id, stats) in people.iter().filter(|(id, stats)| stats.heard() && id.as_str() != me) {
         let node = came_in.get(&(id.clone(), Strand::Camera)).or_else(|| came_in.get(&(id.clone(), Strand::Presence)));
-        let Some(&node) = node else { continue };
-        let arrival = match in_room {
-            true => {
-                let Some(entry) = arrival::Entry::of(node, &routing.ways) else { continue };
+        // No route to them at all, or one through a session we no longer
+        // hold: nothing arrives, and what was said before is taken back
+        // rather than left standing (a reading of the relay outlived the
+        // relay's session that way, seen).
+        let arrival = match (node, in_room) {
+            (None, _) => None,
+            (Some(&node), true) => arrival::Entry::of(node, &routing.ways).map(|entry| {
                 if wanted {
                     // What we observed, and nothing of their word: a viewer
                     // has that from their presence.
@@ -2910,14 +2952,21 @@ fn note_routes(
                 }
                 let sending = stats.sending();
                 arrival::read(&entry, &arrival::Known { who: id, said: sending.as_ref(), far })
-            }
+            }),
             // A call dialled to one peer has no map of a room to draw.
-            false => arrival::Arrival::Direct,
+            (Some(_), false) => Some(arrival::Arrival::Direct),
         };
-        if said.get(id) != Some(&arrival) {
-            tracing::info!("{id} now arrives {}", arrival::arrival_log(&arrival));
-            stats.set_arrival(Some(arrival.clone()));
-            said.insert(id.clone(), arrival);
+        match arrival {
+            Some(arrival) if said.get(id) != Some(&arrival) => {
+                tracing::info!("{id} now arrives {}", arrival::arrival_log(&arrival));
+                stats.set_arrival(Some(arrival.clone()));
+                said.insert(id.clone(), arrival);
+            }
+            None if said.remove(id).is_some() => {
+                tracing::info!("{id} now arrives through no way in we hold");
+                stats.set_arrival(None);
+            }
+            _ => {}
         }
     }
     if !wanted {
@@ -6299,7 +6348,7 @@ mod said_tests {
             ((b.clone(), super::super::grace::Strand::Camera), Some(node.get())),
             ((c.clone(), super::super::grace::Strand::Presence), Some(node.get())),
         ]);
-        let routing = Routing { ways: ways.clone(), ours: 10, far: None };
+        let routing = Routing { ways: ways.clone(), far: None };
         let local = PeerStats::default();
         let me = "a".repeat(64);
         let mut said = std::collections::HashMap::new();
@@ -6323,6 +6372,10 @@ mod said_tests {
             ((c.clone(), super::super::grace::Strand::Presence), Some(moq_net::NodeId::random().get())),
         ]);
         note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
+        // c's reading is taken back rather than left saying the relay.
+        assert_eq!(said.get(&b), Some(&arrival::Arrival::Backup { tag: tag.to_string(), from: None }), "{said:?}");
+        assert_eq!(said.get(&c), None);
+        assert_eq!(people[&c].arrival(), None);
         let reported = super::super::web::read_routes(&local.routes_out().unwrap(), &me).unwrap();
         let ways_in: Vec<Option<super::super::web::LastHop>> = [&b, &c]
             .iter()
@@ -6372,7 +6425,6 @@ mod grace_tests {
             news: None,
             routing: Routing {
                 ways: Arc::default(),
-                ours: origin.node().get(),
                 far: None,
             },
         };

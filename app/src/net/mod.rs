@@ -33,6 +33,7 @@ pub(crate) mod p2p;
 mod loopback;
 pub(crate) mod moves;
 pub(crate) mod quality;
+mod price;
 mod quiet;
 mod report;
 #[cfg(test)]

@@ -93,6 +93,17 @@ pub(crate) const GRACE: Duration = Duration::from_secs(1);
 /// How much of each session's history is kept: longer than any limit.
 const MEMORY: Duration = Duration::from_secs(30);
 
+/// Whether a session on `transport` may be judged quiet at all: only one on
+/// QUIC (raw, or WebTransport, as `http(s)` relays are), which pings every
+/// [`KEEP_ALIVE`]. A WebSocket session has no such ping of ours, and its
+/// received count was seen to stay put while it carried a call (moq-net
+/// documents a WebSocket whose socket count cannot be read as reporting
+/// nothing moved), so it would be found quiet while it works, every time
+/// another session was heard. Not known yet is not judged either.
+pub(crate) fn judged(transport: Option<moq_tokio::Transport>) -> bool {
+    matches!(transport, Some(moq_tokio::Transport::Quic | moq_tokio::Transport::WebTransport | moq_tokio::Transport::Custom))
+}
+
 /// The silence after which a session to `url` is quiet, by its transport.
 pub(crate) fn limit(url: &url::Url, hosting: bool) -> Duration {
     let base = if url.scheme() == "iroh" { QUIET_IROH } else { QUIET_QUIC };
@@ -507,5 +518,15 @@ mod tests {
         hold.left(at(400));
         hold.left(at(521));
         assert_eq!(hold.hold(), Duration::from_secs(2), "over two minutes apart: no chain");
+    }
+
+    #[test]
+    fn only_a_session_on_quic_is_judged() {
+        use moq_tokio::Transport;
+        assert!(judged(Some(Transport::Quic)));
+        assert!(judged(Some(Transport::WebTransport)));
+        assert!(judged(Some(Transport::Custom)));
+        assert!(!judged(Some(Transport::WebSocket)));
+        assert!(!judged(None));
     }
 }

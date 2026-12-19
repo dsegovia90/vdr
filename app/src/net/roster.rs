@@ -408,7 +408,6 @@ mod tests {
             news: None,
             routing: Routing {
                 ways: Arc::default(),
-                ours: inbound.node().get(),
                 far: None,
             },
         };

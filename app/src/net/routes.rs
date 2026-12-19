@@ -1047,6 +1047,30 @@ async fn the_first_dial_is_never_retried() {
     let _fresh = established(client().connect(at(forward.port))).await;
 }
 
+/// A first dial into an address that answers nothing (a socket that never
+/// reads, so no refusal comes back either) runs to the dial's own deadline,
+/// `connect.timeout`, however short the retry window: the window only stops
+/// a new walk of the addresses starting (moq-net's `reconnect.rs`,
+/// `Backoff::timeout`), and the walk's last address runs to the deadline.
+/// moq-tokio's default deadline is 30 s, which is why such a dial seemed
+/// never to end under a 5 s window.
+#[tokio::test]
+async fn a_first_dial_into_nothing_ends_at_the_dial_deadline_not_the_retry_window() {
+    let silent = std::net::UdpSocket::bind(on_loopback(0)).unwrap();
+    let mut config = client_config();
+    config.connect.backoff.timeout = Some(Duration::from_millis(500).into());
+    config.connect.timeout = Some(Duration::from_secs(2).into());
+    let started = Instant::now();
+    let dialled = tokio::time::timeout(Duration::from_secs(10), config.init().unwrap().connect(at(silent.local_addr().unwrap().port())))
+        .await
+        .expect("the dial ended");
+    let took = started.elapsed();
+    assert!(dialled.is_err(), "nothing answered, yet it connected");
+    assert!(took >= Duration::from_millis(1900), "ended at the retry window, {took:?}");
+    assert!(took < Duration::from_secs(4), "ran past its own deadline, {took:?}");
+    drop(silent);
+}
+
 /// A relay that says GOAWAY with no address and no deadline: its routes
 /// rank below the other relay's at once, so the viewer's copy moves there,
 /// invisibly within one identity. Our client then migrates to the same
@@ -1165,6 +1189,69 @@ impl Drop for Binary {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// What one client does across our relay's drain under `restart`: each
+/// phase it reports, when, and how many sessions it started, from a SIGTERM
+/// to the relay's exit and a few seconds past it.
+async fn across_a_drain(port: u16, restart: moq_tokio::Restart) -> (Vec<(Duration, String)>, u64, Duration) {
+    let mut relay = Binary::start(port).expect("VDR_TEST_RELAY_BIN");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let camera = camera();
+    let gate = Gate::offer(&camera, RouteOptions::default());
+    let connecting = client().with_restart(restart).with_publisher(&gate.origin).connect(relay.url());
+    let _connected = established(connecting.clone()).await;
+    // Past the policy's healthy uptime (1 s), as a call's session is.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let monitor = connecting.monitor();
+    let before = monitor.presence().sessions_started;
+    let told = Instant::now();
+    relay.term();
+    let mut seen = Vec::new();
+    let mut revision = monitor.state().revision;
+    let mut exit = None;
+    while told.elapsed() < Duration::from_secs(14) {
+        if exit.is_none() && matches!(relay.child.try_wait(), Ok(Some(_))) {
+            exit = Some(told.elapsed());
+        }
+        if let Ok(Ok(observed)) = tokio::time::timeout(Duration::from_millis(50), monitor.state_changed(revision)).await {
+            revision = observed.revision;
+            let phase = match observed.phase {
+                moq_tokio::connection::Phase::Connecting { .. } => "connecting",
+                moq_tokio::connection::Phase::Connected { .. } => "connected",
+                moq_tokio::connection::Phase::Disconnected { .. } => "disconnected",
+                moq_tokio::connection::Phase::Migrating { .. } => "migrating",
+                moq_tokio::connection::Phase::Closed { .. } => "closed",
+                _ => "other",
+            };
+            seen.push((told.elapsed(), phase.to_string()));
+        }
+    }
+    let started = monitor.presence().sessions_started - before;
+    (seen, started, exit.unwrap_or(Duration::MAX))
+}
+
+/// How a client's restart policy meets our relay's drain (SIGTERM: a GOAWAY
+/// naming no address to every session, every session admitted afterwards
+/// sent one at once, a force-close at the ten-second deadline). Under
+/// `Redial` the client dials the draining relay again on every GOAWAY, about
+/// once a second until the deadline; under `Handoff` it dials once, and then
+/// serves on until the relay closes the session. Either way the relay holds
+/// on to the deadline, since a session is open throughout. Needs
+/// `VDR_TEST_RELAY_BIN`; run with `--ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn on_our_relay_a_drain_is_redialled_once_under_handoff_and_every_goaway_under_redial() {
+    if std::env::var("VDR_TEST_RELAY_BIN").is_err() {
+        eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+        return;
+    }
+    let (redial, redials, redial_exit) = across_a_drain(16010, moq_tokio::Restart::Redial).await;
+    let (handoff, handoffs, handoff_exit) = across_a_drain(16011, moq_tokio::Restart::Handoff).await;
+    eprintln!("Redial: {redials} sessions to the draining relay, exit at {redial_exit:?}: {redial:?}");
+    eprintln!("Handoff: {handoffs} sessions to the draining relay, exit at {handoff_exit:?}: {handoff:?}");
+    assert!(redials >= 3, "Redial dialled the draining relay {redials} times");
+    assert_eq!(handoffs, 1, "Handoff dialled the draining relay {handoffs} times");
 }
 
 /// One identity offered on two of our relays, the cheaper carrying, and a
