@@ -1489,6 +1489,8 @@ pub(super) fn join(args: Join) -> Peer {
                 // one naming no other address changes no status, so it is
                 // watched here; one that does is `Migrating`.
                 let mut going: Option<moq_net::goaway::Consumer> = None;
+                // Whether the live session's GOAWAY was already said.
+                let mut told = false;
                 let mut revision = 0;
                 let mut returns = Returns::default();
                 let monitor = connection.monitor();
@@ -1509,6 +1511,7 @@ pub(super) fn join(args: Join) -> Peer {
                             // without one has nothing more to say either.
                             going = None;
                             if notice.is_some() {
+                                told = true;
                                 say(Event::Draining);
                             }
                             continue;
@@ -1529,6 +1532,7 @@ pub(super) fn join(args: Join) -> Peer {
                             let priced = carries_price(version);
                             // Established by now, so this resolves at once.
                             going = connection.clone().await.ok().and_then(|live| live.draining());
+                            told = false;
                             if returns.connected(connects) {
                                 say(Event::Down);
                             }
@@ -1543,14 +1547,14 @@ pub(super) fn join(args: Join) -> Peer {
                         // draining, moved our media off and back for a
                         // change of transport (seen).
                         Ok((_, moq_tokio::connection::Phase::Migrating { transport, .. })) => {
-                            let told = going
+                            let heard = going
                                 .take()
                                 .is_some_and(|going| matches!(going.poll(&kio::Waiter::noop()), std::task::Poll::Ready(Ok(_))));
                             returns.left();
-                            if told {
-                                say(Event::Draining);
-                            } else {
-                                tracing::info!("moving the session to {label} off {transport}");
+                            match (std::mem::take(&mut told), heard) {
+                                (true, _) => {}
+                                (false, true) => say(Event::Draining),
+                                (false, false) => tracing::info!("moving the session to {label} off {transport}"),
                             }
                         }
                         Ok((_, moq_tokio::connection::Phase::Disconnected { .. })) => {
