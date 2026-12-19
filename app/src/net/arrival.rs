@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::backup::Way;
-use super::web::Hop;
+use super::web::LastHop;
 
 /// Through whom someone's broadcasts reach us.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,15 +192,16 @@ pub(crate) fn read(entry: &Entry, known: &Known<'_>) -> Arrival {
     }
 }
 
-/// The path between them and us as `routes.json` says it, nearest them
-/// first: the sender's first host when they name one, then the last hop.
-/// A backup is said as the meeting place, as the document has no word for
-/// one.
-pub(crate) fn path_of(arrival: &Arrival) -> Vec<Hop> {
-    match arrival {
-        Arrival::Direct => Vec::new(),
-        Arrival::Relay { from } | Arrival::Backup { from, .. } => from.iter().cloned().map(Hop::Person).chain([Hop::Venue]).collect(),
-        Arrival::Host { id, from } => from.iter().cloned().chain([id.clone()]).map(Hop::Person).collect(),
+/// Where a route came in, as `routes.json` says it: the observation alone,
+/// with nothing of the sender's word. The main relay is the meeting place
+/// whatever is on its far side (in a room hosted with `--host`, the host),
+/// which a viewer works out as it does for `via`.
+pub(crate) fn last_hop(entry: &Entry) -> LastHop {
+    match entry {
+        Entry::Here => LastHop::Guest,
+        Entry::Session(Way::Main) => LastHop::Venue,
+        Entry::Session(Way::Backup(tag)) => LastHop::Backup(tag.clone()),
+        Entry::Session(Way::Host(id)) => LastHop::Host(id.clone()),
     }
 }
 
@@ -308,13 +309,11 @@ mod tests {
     }
 
     #[test]
-    fn a_path_is_their_first_host_then_the_last_hop() {
-        let person = |id: &str| Hop::Person(id.to_string());
-        assert_eq!(path_of(&Arrival::Direct), []);
-        assert_eq!(path_of(&Arrival::Relay { from: None }), [Hop::Venue]);
-        assert_eq!(path_of(&Arrival::Relay { from: Some("h".into()) }), [person("h"), Hop::Venue]);
-        assert_eq!(path_of(&Arrival::Backup { tag: TAG.into(), from: None }), [Hop::Venue]);
-        assert_eq!(path_of(&host("k", Some("h"))), [person("h"), person("k")]);
+    fn the_last_hop_is_said_as_observed_and_a_backup_by_its_tag() {
+        assert_eq!(last_hop(&Entry::Here), LastHop::Guest);
+        assert_eq!(last_hop(&on(Way::Main)), LastHop::Venue);
+        assert_eq!(last_hop(&on(Way::Backup(TAG.into()))), LastHop::Backup(TAG.into()));
+        assert_eq!(last_hop(&on(Way::Host("h".into()))), LastHop::Host("h".into()));
     }
 
     #[test]

@@ -436,24 +436,16 @@ focus.
   past that is read as a build without backups reads every tag (its
   `lenient_via` makes it nothing said and its `lenient_held` drops it; both
   pinned in `web.rs`). A saved backup nobody holds or names is not drawn.
-  **Which relay a receiver's "relay" hop was is inferred, not read**
-  (`Person::venue_of`): a hop chain cannot tell the main relay from a
-  backup and the library cannot name a session's far hop, so someone
-  without `"relay"` in `held` is taken to read through the backup they send
-  to, or else the first they hold by tag; anyone holding the main relay,
-  through it. A meeting-place hop is named by the authors sure of it (at
-  most one relay-like session) before the unsure. Its known limit: when the
-  room splits, someone holding both who reads a sender on the backup alone
-  is drawn reading them through the main relay (tested). Nothing new on the
-  wire: `routes.json` is unchanged. They are what the Topology tab's map of the room is built
+  A receiver's report names a backup by its tag too (below), so which
+  relay carried someone is observed, never inferred. They are what the Topology tab's map of the room is built
   from (`net/web.rs`), so they go out at once when they change, in the
   announcer's existing poll, not at the clock refresh. Read leniently and
   cleaned with the sender's id, like `seen`. **"relay" means wherever the room
   meets**, which in a room hosted with `--host` is its creator: a guest there
   cannot tell its far side from a relay server, so the map works it out from
-  `meets_at` and who is in the room. The map takes people's word over the
-  routes we see (`arrival`), which name the last hop towards us, not the
-  sender's carrier.
+  `meets_at` and who is in the room. Each receiver's report (below) names
+  only the last hop towards it; everything before is stitched from other
+  people's reports and senders' words.
 - **A host heard of during the call is dialled then**, not at the next
   join (`net/sessions.rs`, `Learned`): presence's door goes to the join as well
   as to `rooms.json`. Two hosts that have not dialled each other make two
@@ -531,20 +523,29 @@ focus.
 - **Which way media travels on each link comes from `routes.json`**, a
   track of its own in the control broadcast beside presence, **asked for only
   while someone has the map open** (the Topology tab, with the settings
-  window open). Each receiver says the path every other
-  person's media takes to it (the last hop and the sender's first host,
-  `arrival::path_of`: a route names no hop beyond our own session),
-  its own origin and gate hops, and the hops it knows to be the meeting
-  place; a viewer names every hop from everyone's claims (`web::build_reported`).
+  window open). Each receiver says, for every other person, the one thing
+  it observes: which of its own sessions their media came in on (the
+  meeting place, a backup by tag, a host by id, or `"guest"`, a session
+  someone dialled to it; `arrival::last_hop`). A viewer stitches those
+  into paths (`web::build_reported`): the last leg as observed, the leg
+  before from that host's own report when the media came through a
+  person, and before a relay the sender's `via`, kept only where someone's
+  `held` says a session joins it to where the media was seen. Where
+  nothing joins them the path goes straight there and is shown as where
+  the sender's word and its receivers part. More than two hops (a host on
+  a host on the relay) cannot be seen from the relay's side. The module doc
+  of `net/web.rs` says what is observed, said and inferred.
   Costs nothing unseen, and keep it so: the map's mount sets
   `PeerStats::set_map_open`, and only then does `attend` keep a
   `follow_routes` reader per peer; the writer (`publish_routes`) waits on the
-  track's `used()` and writes nothing, and `note_routes` works nothing out,
+  track's demand (`wanted_changed`) and writes nothing, and `note_routes` works nothing out,
   while nobody is subscribed. The log says `following N people's routes` /
-  `following nobody's routes` and `our routes are (no longer) asked for`. An
-  older build neither asks nor publishes, and is drawn from `via`/`held` as
-  before. The document is capped at 16 KB before parsing and read field by
-  field (`web::clean_reported`).
+  `following nobody's routes` and `our routes are (no longer) asked for`.
+  Someone who reports nothing is drawn from `via`/`held` as before reports.
+  Each reader follows the person's control broadcast across streams
+  (`follow::Streams`), so another stream of it (an app restarted) is read
+  at once. The document is capped at 16 KB before parsing and read field
+  by field (`web::clean_reported`); one of another version is nothing said.
 
 ## Layout, paint and input gotchas
 
@@ -790,9 +791,9 @@ focus.
 | `net/follow.rs` | reading what a peer offers (video, voice, screen) for as long as they are here: follows the catalog, asks again for a broadcast whose read ended (at once once it has closed, backing off while it stays open), and replaces a video player that delivers nothing for `STALLED` while their camera is said to be on |
 | `net/grace.rs` | withdrawals waiting out their grace, per person and strand (presence, camera, screen): which are a change of route and which a leave (pure) |
 | `net/sessions.rs` | every join: the main relay, its backup relays and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids), and the backups as the interface's set changes (`Backups`, `reconcile_backups`), each backup's state for the Topology tab (`PeerStats::backup_reach`), the backups we announce (`said_backups`): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
-| `net/arrival.rs` | through whom each person's video arrives: the session of ours its route came in on (observed, `RouteInfo::peer_node`, kept as a way in by `Ways`) and the host they say they send to first (their word), and where ours goes, for the log, `--stats`' `node`, node health and the host borders on tiles (`read`, `path_of` and `through` are pure) |
+| `net/arrival.rs` | through whom each person's video arrives: the session of ours its route came in on (observed, `RouteInfo::peer_node`, kept as a way in by `Ways`) and the host they say they send to first (their word), and where ours goes, for the log, `--stats`' `node`, node health and the host borders on tiles (`read`, `last_hop` and `through` are pure) |
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
-| `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry (backup relays by tag, at most four, and which relay each receiver's "relay" means, inferred), with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
+| `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (each receiver's way in per sender: wire form, lenient reading, cleaning, id prefixes), stitching those into paths with senders' words, and the pure graph built from every entry (backup relays by tag, at most four), with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
 | `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays, backups among them, at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports, every health verdict and, if asked, backup relays and a fall-over to the first included) |
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure); `Doors`, what the interface hands the call for a join (our door, the room's hosts, its backups as a watch) |

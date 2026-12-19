@@ -22,50 +22,63 @@
 //!
 //! **A backup relay is said by its tag in either field** (`relay:` and eight
 //! hex, never its link) and drawn as a node of its own ([`Kind::Backup`]),
-//! at most [`BACKUPS_DRAWN`] of them. A receiver's reports cannot say
-//! whether a "relay" hop was the main relay or a backup, so whose is worked
-//! out from the receiver's own presence ([`Person::venue_of`]: inferred, with
-//! a known limit when the room splits).
+//! at most [`BACKUPS_DRAWN`] of them.
 //!
 //! **Which way media travels comes from the receivers, in `routes.json`**, a
 //! track of its own beside presence, asked for only while someone has the
-//! map open (see `call.rs`): each receiver says the path every other
-//! person's media takes to reach it, as its hop chains show, and which hops
-//! are its own. A viewer names every hop from all of those claims together
-//! ([`build_reported`]), so a gate is told from a relay, which no one
-//! receiver can do alone. The document:
+//! map open (see `call.rs`). Each receiver says, for every other person,
+//! the one thing it observes: **which of its own sessions their media came
+//! in on** ([`LastHop`]): its session to where the room meets, to a backup
+//! relay (by tag), to a host (by id), or a session someone dialled to it (a
+//! guest's, while it hosts). That is the route's last hop as the library
+//! names it (`arrival.rs`); a route carries no chain of hops beyond it, so
+//! nothing further back is anyone's observation. The document:
 //!
 //! ```json
-//! {"v":1,"o":4120938475123,"g":[77213,9001],"r":[5521],"n":3,
-//!  "d":["relay"],
-//!  "x":{"c9d8e7f6":[],"5a5a5a5a":["c9d8e7f6",88812]}}
+//! {"v":2,"d":"relay","x":{"c9d8e7f6":"5a5a5a5a","0b1c2d3e":"relay:0a1b2c3d",
+//!  "77aa77aa":"guest","5a5a5a5a":null}}
 //! ```
 //!
-//! `o` the author's origin hop, `g` its gates, `r` hops it knows to be the
-//! meeting place, `n` how many it hears, `d` the path of everyone not in `x`,
-//! and `x` the exceptions by endpoint-id prefix (`null`: not received). In a
-//! path a string is a person's prefix or `"relay"`, a number a hop nobody
-//! named, and `[]` is direct.
+//! `d` is the way in of everyone not in `x`, and `x` the exceptions by
+//! endpoint-id prefix: `"relay"` the meeting place (the same word as
+//! `via`'s), a backup's tag, a host's id prefix, `"guest"` a session someone
+//! dialled to the author, and `null` not received.
 //!
-//! **Presence is the fallback, as it was the whole picture before.** A peer
-//! on an older build publishes no report and never asks for one, and is
-//! drawn from `via` and `held` alone.
+//! **A viewer stitches everyone's one-hop reports into paths**
+//! ([`build_reported`]), sender to receiver:
 //!
-//! **How their media reaches us (`arrival`) is not used.** An arrival names the last hop towards *us*, not
-//! the sender's carrier: a member on the relay read through a host is
-//! `[member, gate, relay, host]`, which reads "via that host", and the relay
-//! before it cannot be told from a gate. Drawn as the sender's link, it would
-//! add an edge that is not there. A peer who says nothing (an older build,
-//! or one whose presence has not arrived) is drawn with an **assumed** link
-//! to the meeting place: a build without these fields joins through a single
-//! session to it, so that is where its media goes, but nobody said so.
+//! - **The last leg is observed**: the node the receiver saw the media come
+//!   in from. A sender seen on our session to the sender itself is direct.
+//! - **When that node is a person who reports too** (a host), what it saw
+//!   is the leg before, and so on back: a host serves what it forwards from
+//!   the route it reads itself (inferred from the library's origin, which
+//!   hands its readers and its sessions the same selected route).
+//! - **Before a relay, a backup, or a person who does not report, it is the
+//!   sender's word** (`via`), and only when someone's `held` says a session
+//!   joins the node they send to and the node the media was seen on: the
+//!   path then goes through both. Otherwise the path goes from the sender
+//!   straight to the node it was seen on, and that is drawn as **where a
+//!   sender's word and its receivers part** ([`disagreements`]): they say
+//!   one place, and nothing anyone says joins it to where their media was
+//!   seen. A host on a host on the relay (three hops) is one such case: what
+//!   lies between is nobody's observation and is lost.
+//! - **A guest's session names no one**: the media came in on a session
+//!   someone dialled to the receiver. It is taken to be the host the sender
+//!   says it sends to, when that host holds a session to the receiver, and
+//!   the sender itself otherwise (inferred, as `arrival` reads it).
+//!
+//! **Presence is the fallback, as it was the whole picture before.** A `via`
+//! always draws its sayer's media leaving for where it points, and for
+//! someone who reports nothing (their map and everyone's closed until a
+//! moment ago, or their document not yet here) coming back over it too
+//! (assumed: they receive where they send); `held` draws the sessions that
+//! carry nothing. A peer who says nothing (whose presence has not arrived)
+//! is drawn with an **assumed** link to the meeting place, since that is
+//! where a member joined through one session sends, though nobody said so.
 //!
 //! **Only what we can place is drawn.** An id that names nobody in the room as
 //! we see it makes no edge and no node, so a sender cannot grow the picture
 //! with made-up ids.
-//!
-//! It is the reports, which read every hop, that the map's directions come
-//! from.
 //!
 //! Pure, apart from [`person`], which samples a [`PeerStats`] the way a tile
 //! does, so the graph can be built on the interface's side from `local` and
@@ -164,79 +177,58 @@ pub(crate) fn clean_held(held: impl IntoIterator<Item = String>, sender: &str) -
     held
 }
 
-/// One step of the path someone's media takes to a receiver, as that
-/// receiver says it in `routes.json`.
+/// Which of a receiver's own sessions someone's media came in on: the one
+/// thing about their path it observes, as it says it in `routes.json`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Hop {
-    /// Someone in the room: a full endpoint id on the writer's side, the
-    /// prefix as said on the reader's.
-    Person(String),
-    /// Wherever the room meets, the same place as `via`'s "relay".
+pub enum LastHop {
+    /// A session someone dialled to the receiver: a guest's, while it
+    /// hosts. Whose is not named (see the module doc).
+    Guest,
+    /// Its session to wherever the room meets, the same place as `via`'s
+    /// "relay".
     Venue,
-    /// A hop of the route the receiver could not name: a relay's, or a
-    /// gate's, which its owner may claim in a document of its own.
-    Unnamed(u64),
+    /// Its session to a backup relay, by tag, never its link.
+    Backup(String),
+    /// Its session to a host: a full endpoint id on the writer's side, the
+    /// prefix as said on the reader's.
+    Host(String),
 }
 
 /// The most a `routes.json` document may be, checked before it is parsed.
-/// A hundred people each with an exception of a few hops is about 5 KB.
+/// A hundred people each an exception is under 3 KB.
 pub(crate) const ROUTES_BYTES: usize = 16 * 1024;
 /// At most this many exceptions in a document, written or read: more than a
 /// room of a hundred, so only a hostile sender comes near it.
 pub(crate) const EXCEPT_MAX: usize = 128;
-/// At most this many gate hops, and as many meeting-place hops: one per
-/// session, and a member dials at most nine (see [`HELD_MAX`]).
-pub(crate) const GATES_MAX: usize = 8;
-/// At most this many steps in a path. The library caps a route's chain at 32
-/// hops; a real one in this app is four at most.
-pub(crate) const PATH_MAX: usize = 8;
-/// At most this many relays no one has named are drawn, beside the ones we
-/// know of.
-pub const UNNAMED_MAX: usize = 50;
 /// How long an id prefix in `routes.json` is: the first of these that no one
 /// else in the writer's roster shares. Eight hex digits collide in a room of
 /// a hundred about once in four hundred thousand rooms.
 const PREFIXES: [usize; 3] = [8, 12, 16];
 /// The document's shape. Another value reads as nothing said, so a later
 /// build that changes a meaning changes this.
-const ROUTES_VERSION: u64 = 1;
-/// The meeting place in a path, as `via` says it.
+const ROUTES_VERSION: u64 = 2;
+/// The meeting place as a way in, as `via` says it.
 const ROUTES_VENUE: &str = VIA_RELAY;
+/// A session someone dialled to the author.
+const ROUTES_GUEST: &str = "guest";
 
 /// What we say in `routes.json`, with full ids: how every other person's
-/// media reaches us, and which hops are ours, so a viewer can tell our own
-/// hops from a relay's.
+/// media comes in to us.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Routes {
-    /// Our origin's hop: first in every route of ours.
-    pub(crate) origin: u64,
-    /// The hops of our gates, one per session of a join over several.
-    pub(crate) gates: Vec<u64>,
-    /// Hops we know to be the meeting place: the far side of our session to
-    /// it. Not in the document the plan first drew; without it, someone who
-    /// hears the relay only through a host could not name it, and a viewer
-    /// would draw the relay twice.
-    pub(crate) venue: Vec<u64>,
-    /// Each peer we hear: the path between, nearest them first (`[]` is
-    /// direct), or `None` when nothing of theirs reaches us.
-    pub(crate) paths: BTreeMap<String, Option<Vec<Hop>>>,
+    /// Each peer we hear: the session of ours their media came in on, or
+    /// `None` when nothing of theirs reaches us.
+    pub(crate) ways: BTreeMap<String, Option<LastHop>>,
 }
 
 /// What a receiver says in `routes.json`, as read and cleaned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reported {
-    /// The path of everyone not in `except`; `None` when not said.
-    pub default: Option<Vec<Hop>>,
-    /// Paths by endpoint-id prefix; `None` is "not received".
-    pub except: BTreeMap<String, Option<Vec<Hop>>>,
-    /// The author's origin hop.
-    pub origin: Option<u64>,
-    /// The author's gate hops.
-    pub gates: Vec<u64>,
-    /// Hops the author knows to be the meeting place.
-    pub venue: Vec<u64>,
-    /// How many people the author hears.
-    pub heard: Option<u32>,
+    /// The way in of everyone not in `except`; `None` when not said.
+    pub default: Option<LastHop>,
+    /// Ways in by endpoint-id prefix; `None` is "not received", and so is
+    /// a value that does not read.
+    pub except: BTreeMap<String, Option<LastHop>>,
 }
 
 /// The shortest prefix of `id` in [`PREFIXES`] that nobody else in `roster`
@@ -252,53 +244,40 @@ fn prefix<'a>(id: &'a str, roster: &[&str]) -> &'a str {
     id.get(..PREFIXES[PREFIXES.len() - 1]).unwrap_or(id)
 }
 
-/// `routes` as it goes out: every peer whose path is the commonest one
+/// `routes` as it goes out: every peer whose way in is the commonest one
 /// left to the default, the rest as exceptions, ids shortened against
 /// `roster` (everyone we know of, us included). Kept under
 /// [`ROUTES_BYTES`] by leaving exceptions out, last first, which a reader
 /// then takes for the default: wrong for them, never a document refused.
 pub(crate) fn say_routes(routes: &Routes, roster: &[&str]) -> Vec<u8> {
     use serde_json::{Map, Value};
-    let path = |hops: &[Hop]| -> Value {
-        Value::Array(
-            hops.iter()
-                .take(PATH_MAX)
-                .map(|hop| match hop {
-                    Hop::Person(id) => Value::from(prefix(id, roster)),
-                    Hop::Venue => Value::from(ROUTES_VENUE),
-                    Hop::Unnamed(hop) => Value::from(*hop),
-                })
-                .collect(),
-        )
+    let way = |hop: &LastHop| -> Value {
+        match hop {
+            LastHop::Guest => Value::from(ROUTES_GUEST),
+            LastHop::Venue => Value::from(ROUTES_VENUE),
+            LastHop::Backup(tag) => Value::from(tag.as_str()),
+            LastHop::Host(id) => Value::from(prefix(id, roster)),
+        }
     };
-    let mut counts: BTreeMap<&Vec<Hop>, usize> = BTreeMap::new();
-    for said in routes.paths.values().flatten() {
+    let mut counts: BTreeMap<&LastHop, usize> = BTreeMap::new();
+    for said in routes.ways.values().flatten() {
         *counts.entry(said).or_default() += 1;
     }
     // The commonest, and of equals the one that sorts first, so the same
-    // routes are always the same document.
+    // ways are always the same document.
     let default = counts.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(said, _)| *said);
     let mut except: Vec<(&str, Value)> = routes
-        .paths
+        .ways
         .iter()
         .filter(|(_, said)| said.as_ref() != default)
         .take(EXCEPT_MAX)
-        .map(|(id, said)| (prefix(id, roster), said.as_deref().map_or(Value::Null, path)))
+        .map(|(id, said)| (prefix(id, roster), said.as_ref().map_or(Value::Null, way)))
         .collect();
-    let hops = |hops: &[u64]| Value::Array(hops.iter().take(GATES_MAX).map(|&hop| Value::from(hop)).collect());
     loop {
         let mut doc = Map::new();
         doc.insert("v".into(), Value::from(ROUTES_VERSION));
-        doc.insert("o".into(), Value::from(routes.origin));
-        if !routes.gates.is_empty() {
-            doc.insert("g".into(), hops(&routes.gates));
-        }
-        if !routes.venue.is_empty() {
-            doc.insert("r".into(), hops(&routes.venue));
-        }
-        doc.insert("n".into(), Value::from(routes.paths.values().flatten().count()));
         if let Some(default) = default {
-            doc.insert("d".into(), path(default));
+            doc.insert("d".into(), way(default));
         }
         if !except.is_empty() {
             doc.insert("x".into(), Value::Object(except.iter().map(|(id, said)| (id.to_string(), said.clone())).collect()));
@@ -324,27 +303,16 @@ pub fn read_routes(bytes: &[u8], sender: &str) -> Option<Reported> {
 }
 
 /// What a document says, each field read on its own so a bad one costs
-/// only itself, in the manner of [`lenient_held`]: hop zero, ids that are
-/// not lowercase hex, and the sender's own id are dropped, and every list is
-/// capped. Another version reads as nothing said.
+/// only itself, in the manner of [`lenient_held`]: keys that are not
+/// lowercase hex, the sender's own id as a key or a host, and ways in that
+/// do not read are dropped, and the exceptions are capped. Another version
+/// reads as nothing said.
 pub fn clean_reported(doc: &serde_json::Value, sender: &str) -> Reported {
     use serde_json::Value;
     let Some(doc) = doc.as_object() else { return Reported::default() };
     if doc.get("v").is_some_and(|version| version.as_u64() != Some(ROUTES_VERSION)) {
         return Reported::default();
     }
-    let hop = |value: &Value| value.as_u64().filter(|&hop| hop != 0);
-    let hops = |value: Option<&Value>| {
-        let mut hops: Vec<u64> = value.and_then(Value::as_array).map(|list| list.iter().filter_map(hop).collect()).unwrap_or_default();
-        hops.sort_unstable();
-        hops.dedup();
-        hops.truncate(GATES_MAX);
-        hops
-    };
-    let path = |value: &Value| -> Option<Vec<Hop>> {
-        let steps = value.as_array()?;
-        Some(steps.iter().filter_map(|step| clean_hop(step, sender)).take(PATH_MAX).collect())
-    };
     let except = doc
         .get("x")
         .and_then(Value::as_object)
@@ -352,22 +320,16 @@ pub fn clean_reported(doc: &serde_json::Value, sender: &str) -> Reported {
             except
                 .iter()
                 .filter(|(key, _)| is_prefix(key) && !sender.starts_with(key.as_str()))
-                .filter_map(|(key, said)| match said {
-                    Value::Null => Some((key.clone(), None)),
-                    Value::Array(_) => Some((key.clone(), path(said))),
-                    _ => None,
-                })
+                // A way in that does not read is no way in: never the
+                // default, which the writer meant them not to have.
+                .map(|(key, said)| (key.clone(), clean_last(said, sender)))
                 .take(EXCEPT_MAX)
                 .collect()
         })
         .unwrap_or_default();
     Reported {
-        default: doc.get("d").and_then(path),
+        default: doc.get("d").and_then(|said| clean_last(said, sender)),
         except,
-        origin: doc.get("o").and_then(hop),
-        gates: hops(doc.get("g")),
-        venue: hops(doc.get("r")),
-        heard: doc.get("n").and_then(Value::as_u64).map(|heard| heard.min(u64::from(u32::MAX)) as u32),
     }
 }
 
@@ -376,11 +338,15 @@ fn is_prefix(text: &str) -> bool {
     (PREFIXES[0]..=64).contains(&text.len()) && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn clean_hop(step: &serde_json::Value, sender: &str) -> Option<Hop> {
-    match step {
-        serde_json::Value::String(text) if text == ROUTES_VENUE => Some(Hop::Venue),
-        serde_json::Value::String(text) if is_prefix(text) && !sender.starts_with(text.as_str()) => Some(Hop::Person(text.clone())),
-        serde_json::Value::Number(_) => step.as_u64().filter(|&hop| hop != 0).map(Hop::Unnamed),
+/// One way in as read: the two words, a backup's tag, or a host's prefix
+/// that is not the author's own (no session of theirs leads to themselves).
+fn clean_last(said: &serde_json::Value, sender: &str) -> Option<LastHop> {
+    let text = said.as_str()?;
+    match text {
+        ROUTES_VENUE => Some(LastHop::Venue),
+        ROUTES_GUEST => Some(LastHop::Guest),
+        tag if super::backup::valid_tag(tag) => Some(LastHop::Backup(text.to_string())),
+        prefix if is_prefix(prefix) && !sender.starts_with(prefix) => Some(LastHop::Host(text.to_string())),
         _ => None,
     }
 }
@@ -511,9 +477,6 @@ pub struct Person {
     /// The hosts they hold a session to, cleaned, and [`HELD_RELAY`] for the
     /// meeting place.
     pub held: Vec<String>,
-    /// Their origin's hop while they host, as their presence says: what
-    /// names them in a route's chain to anyone without their own report.
-    pub hop: Option<u64>,
 }
 
 impl Person {
@@ -537,38 +500,6 @@ impl Person {
             _ => None,
         };
         via.into_iter().chain(self.held.iter().map(String::as_str)).filter(|tag| super::backup::valid_tag(tag))
-    }
-
-    /// How many relay-like sessions they say they hold: the meeting place
-    /// and each backup relay.
-    fn relays_held(&self) -> usize {
-        let relays: BTreeSet<&String> = self.held.iter().filter(|held| *held == HELD_RELAY || super::backup::valid_tag(held)).collect();
-        relays.len()
-    }
-
-    /// Which relay a "relay" in their own report means. While they hold a
-    /// session to the meeting place, the meeting place. Without one, the
-    /// backup they send to, or else the first backup they hold in the order
-    /// a join prefers them (by tag); with none, the meeting place still.
-    ///
-    /// **Inferred, not read.** A route's hop chain cannot tell the main relay
-    /// from a backup (both are a relay's hop we did not dial as a host), and
-    /// the library gives no way to read the far side's hop of a session, so
-    /// a receiver cannot say which of its sessions a "relay" hop came in on.
-    /// Someone whose session to the meeting place is down has only backups
-    /// left to be its relay. Someone holding both is taken to read through
-    /// the meeting place, whose routes are the cheaper. **Its known limit**:
-    /// when the room splits, someone holding both who reads a sender that is
-    /// on the backup alone reads them through the backup, and is drawn
-    /// reading them through the meeting place.
-    fn venue_of<'p>(&'p self, venue: Option<&'p str>) -> Option<&'p str> {
-        if self.held.iter().any(|held| held == HELD_RELAY) {
-            return venue;
-        }
-        if let Some(Sending::Backup(tag)) = &self.via {
-            return Some(tag);
-        }
-        self.held.iter().filter(|held| super::backup::valid_tag(held)).min().map(String::as_str).or(venue)
     }
 }
 
@@ -601,17 +532,6 @@ pub struct Relay {
 /// The id a relay server is given when the room was joined by URL: never an
 /// endpoint id, and never the relay's address, which can be private.
 pub const RELAY_ID: &str = "relay";
-
-/// The id of a relay nobody named: its hop, which is a random number its
-/// process picked, not an address.
-fn unnamed_id(hop: u64) -> String {
-    format!("hop:{hop:016x}")
-}
-
-/// Whether `id` is a relay nobody named, for its label.
-pub fn is_unnamed(id: &str) -> bool {
-    id.starts_with("hop:")
-}
 
 /// Where "relay" points in a room, and the relay node to draw for it when it
 /// is a server rather than a person.
@@ -683,7 +603,6 @@ pub fn person(id: &str, me: bool, stats: &PeerStats) -> Person {
         me,
         via: stats.sending(),
         held: stats.held(),
-        hop: stats.host_hop().or_else(|| stats.offer().map(|offer| offer.hop)),
     }
 }
 
@@ -693,143 +612,171 @@ pub fn build(people: &[Person], relays: &[Relay], venue: Option<&str>) -> Web {
     build_reported(people, relays, venue, &BTreeMap::new())
 }
 
-/// Who a hop is, from everyone's claims.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Claim<'p> {
-    Person(&'p str),
-    /// A relay the room meets at: the meeting place, or the backup its
-    /// author is on ([`Person::venue_of`]); `None` when there is none to
-    /// draw.
-    Venue(Option<&'p str>),
-    /// Claimed by two: named by neither, and drawn as nobody.
-    Contested,
-}
-
-/// Who a hop is, from every claim made of it, each with whether its author
-/// is sure: a person of their own hops always, an author of its meeting
-/// place's hops only while it holds at most one relay-like session, since
-/// one holding the main relay and a backup cannot say which hop is which.
-/// The sure claims decide if there are any; two that differ name nobody.
-/// The same claims give the same answer in any order.
-fn settle<'p>(said: &BTreeSet<(bool, Claim<'p>)>) -> Claim<'p> {
-    let sure: BTreeSet<Claim> = said.iter().filter(|(sure, _)| *sure).map(|(_, claim)| *claim).collect();
-    let all: BTreeSet<Claim> = said.iter().map(|(_, claim)| *claim).collect();
-    let deciding = if sure.is_empty() { all } else { sure };
-    let mut each = deciding.into_iter();
-    match (each.next(), each.next()) {
-        (Some(claim), None) => claim,
-        _ => Claim::Contested,
-    }
-}
-
-/// A step of a path once named.
+/// Where a receiver saw someone's media come in, once named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step<'p> {
-    Node(&'p str),
-    Unnamed(u64),
+enum Seen<'p> {
+    /// On its session to this node.
+    At(&'p str),
+    /// On a session someone dialled to it.
+    Guest,
 }
 
-/// Each receiver's report turned into paths between people, by id: every
-/// hop named from the claims of every author (their own origin and gates),
-/// hosts' hops from presence, and the meeting place's hops; a hop still
-/// unclaimed is a relay of its own.
-///
-/// **A hop right after a sender who says nothing about their own hops is
-/// taken for their gate** and left out (assumed, not read): a gate sits
-/// there in every chain of a member joined over several sessions, and an
-/// older build does not say its gates, so it would otherwise draw a relay
-/// per session of everyone on one.
-fn resolve<'p>(
-    people: &'p [Person],
-    reported: &'p BTreeMap<String, Reported>,
-    venue: Option<&'p str>,
-) -> Vec<(&'p str, &'p str, Vec<Step<'p>>)> {
-    let mut ids: Vec<&str> = people.iter().map(|person| person.id.as_str()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let matching = |prefix: &str| -> Option<&'p str> {
-        let start = ids.partition_point(|id| *id < prefix);
-        let mut found = ids[start..].iter().take_while(|id| id.starts_with(prefix));
-        let first = found.next()?;
-        found.next().is_none().then_some(*first)
-    };
-    let known = |id: &str| ids.binary_search(&id).is_ok();
-    // Which relay each person's "relay" means; the first of an id wins, as
-    // the nodes do.
-    let mut venues: BTreeMap<&str, (Option<&'p str>, bool)> = BTreeMap::new();
-    for person in people.iter().rev() {
-        venues.insert(&person.id, (person.venue_of(venue), person.relays_held() <= 1));
-    }
-    let venue_for = |id: &str| venues.get(id).map_or((venue, true), |&said| said);
-    let mut said: BTreeMap<u64, BTreeSet<(bool, Claim<'p>)>> = BTreeMap::new();
-    let mut claim = |hop: u64, sure: bool, who: Claim<'p>| {
-        said.entry(hop).or_default().insert((sure, who));
-    };
-    for person in people {
-        if let Some(hop) = person.hop {
-            claim(hop, true, Claim::Person(&person.id));
-        }
-    }
-    for (author, report) in reported.iter().filter(|(author, _)| known(author)) {
-        for &hop in report.origin.iter().chain(&report.gates) {
-            claim(hop, true, Claim::Person(author));
-        }
-        let (theirs, sure) = venue_for(author);
-        for &hop in &report.venue {
-            claim(hop, sure, Claim::Venue(theirs));
-        }
-    }
-    let claims: BTreeMap<u64, Claim<'p>> = said.iter().map(|(&hop, said)| (hop, settle(said))).collect();
-    let mut paths = Vec::new();
-    for (receiver, report) in reported.iter().filter(|(author, _)| known(author)) {
-        let receiver = receiver.as_str();
-        let (their_venue, _) = venue_for(receiver);
-        // An exception whose prefix fits several people is nobody's, and
-        // those it fits are left undrawn rather than given the default the
-        // writer meant them not to have.
-        const UNSURE: &Option<Vec<Hop>> = &None;
-        let mut except: BTreeMap<&str, &Option<Vec<Hop>>> = BTreeMap::new();
-        for (key, said) in &report.except {
-            match matching(key) {
-                Some(id) => {
-                    except.entry(id).or_insert(said);
-                }
-                None => {
-                    let start = ids.partition_point(|id| *id < key.as_str());
-                    for id in ids[start..].iter().take_while(|id| id.starts_with(key.as_str())) {
-                        except.insert(id, UNSURE);
+/// Everyone's reports and words, ready to stitch into paths (see the module
+/// doc for the rule, and what in it is observed, said or inferred).
+struct Stitch<'p> {
+    /// For each receiver that reports, each sender it says anything of:
+    /// where it saw them come in, `None` for not received.
+    seen: BTreeMap<&'p str, BTreeMap<&'p str, Option<Seen<'p>>>>,
+    /// The node each person says their media goes to (`via`), when it is
+    /// one and not themselves.
+    says: BTreeMap<&'p str, &'p str>,
+    /// Pairs of nodes some `held` says a session joins, lower id first.
+    joined: BTreeSet<(&'p str, &'p str)>,
+    /// Everyone in the room, by id.
+    people: BTreeSet<&'p str>,
+}
+
+impl<'p> Stitch<'p> {
+    fn new(people: &'p [Person], reported: &'p BTreeMap<String, Reported>, venue: Option<&'p str>, nodes: &BTreeSet<&'p str>) -> Self {
+        let mut ids: Vec<&str> = people.iter().map(|person| person.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let matching = |prefix: &str| -> Option<&'p str> {
+            let start = ids.partition_point(|id| *id < prefix);
+            let mut found = ids[start..].iter().take_while(|id| id.starts_with(prefix));
+            let first = found.next()?;
+            found.next().is_none().then_some(*first)
+        };
+        let node = |id: &'p str| nodes.get(id).copied();
+        let named = |hop: &'p LastHop| -> Option<Seen<'p>> {
+            match hop {
+                LastHop::Guest => Some(Seen::Guest),
+                LastHop::Venue => venue.map(Seen::At),
+                LastHop::Backup(tag) => node(tag).map(Seen::At),
+                LastHop::Host(prefix) => matching(prefix).map(Seen::At),
+            }
+        };
+        let mut seen = BTreeMap::new();
+        for (receiver, report) in reported {
+            let Ok(at) = ids.binary_search(&receiver.as_str()) else { continue };
+            let receiver = ids[at];
+            // An exception whose prefix fits several people is nobody's, and
+            // those it fits are left undrawn rather than given the default the
+            // writer meant them not to have.
+            let mut except: BTreeMap<&str, Option<&LastHop>> = BTreeMap::new();
+            for (key, said) in &report.except {
+                match matching(key) {
+                    Some(id) => {
+                        except.entry(id).or_insert(said.as_ref());
+                    }
+                    None => {
+                        let start = ids.partition_point(|id| *id < key.as_str());
+                        for id in ids[start..].iter().take_while(|id| id.starts_with(key.as_str())) {
+                            except.insert(id, None);
+                        }
                     }
                 }
             }
-        }
-        for sender in people.iter().map(|person| person.id.as_str()).filter(|&id| id != receiver) {
-            let said = match except.get(sender) {
-                Some(said) => said.as_ref(),
-                None => report.default.as_ref(),
-            };
-            let Some(hops) = said else { continue };
-            let silent = !reported.contains_key(sender);
-            let steps = hops
+            let theirs: BTreeMap<&str, Option<Seen>> = ids
                 .iter()
-                .enumerate()
-                .filter_map(|(at, hop)| match hop {
-                    Hop::Person(prefix) => matching(prefix).map(Step::Node),
-                    Hop::Venue => their_venue.map(Step::Node),
-                    Hop::Unnamed(hop) => match claims.get(hop) {
-                        Some(Claim::Person(id)) => Some(Step::Node(id)),
-                        Some(Claim::Venue(at)) => at.map(Step::Node),
-                        Some(Claim::Contested) => None,
-                        None if at == 0 && silent => None,
-                        None => Some(Step::Unnamed(*hop)),
-                    },
+                .filter(|&&sender| sender != receiver)
+                .filter_map(|&sender| {
+                    let said = match except.get(sender) {
+                        Some(said) => *said,
+                        None => report.default.as_ref(),
+                    };
+                    // A way in that names nothing we can draw is no way in:
+                    // not drawn, rather than drawn wrong.
+                    Some((sender, Some(named(said?)?)))
                 })
-                // Their own hops and ours are no hop between them.
-                .filter(|step| !matches!(step, Step::Node(id) if *id == sender || *id == receiver))
                 .collect();
-            paths.push((sender, receiver, steps));
+            seen.insert(receiver, theirs);
+        }
+        let mut says = BTreeMap::new();
+        let mut joined = BTreeSet::new();
+        let pair = |a: &'p str, b: &'p str| if a < b { (a, b) } else { (b, a) };
+        for person in people {
+            let id = person.id.as_str();
+            let to = match &person.via {
+                Some(Sending::Relay) => venue,
+                Some(Sending::Host(to)) | Some(Sending::Backup(to)) => node(to),
+                Some(Sending::Guests) | None => None,
+            };
+            if let Some(to) = to.filter(|&to| to != id) {
+                says.entry(id).or_insert(to);
+            }
+            for held in &person.held {
+                let to = if held == HELD_RELAY { venue } else { node(held) };
+                if let Some(to) = to.filter(|&to| to != id) {
+                    joined.insert(pair(id, to));
+                }
+            }
+        }
+        Stitch { seen, says, joined, people: ids.into_iter().collect() }
+    }
+
+    fn joined(&self, a: &str, b: &str) -> bool {
+        let pair = if a < b { (a, b) } else { (b, a) };
+        self.joined.contains(&pair)
+    }
+
+    /// The path `sender`'s media takes to `receiver`, both included, or
+    /// `None` when `receiver` reports nothing of it: what it observed is
+    /// its last leg. `beyond` holds the receivers already on the way, so a
+    /// path never comes back through one.
+    fn path(&self, sender: &'p str, receiver: &'p str, beyond: &mut Vec<&'p str>) -> Option<Vec<&'p str>> {
+        let seen = (*self.seen.get(receiver)?.get(sender)?)?;
+        // Seen coming in from a receiver already on the way: the reports
+        // contradict each other, and this one is not followed.
+        if matches!(seen, Seen::At(at) if beyond.contains(&at)) {
+            return None;
+        }
+        beyond.push(receiver);
+        let mut path = match seen {
+            Seen::At(at) if at == sender || at == receiver => vec![sender],
+            Seen::At(at) => self.before(sender, at, beyond),
+            // Whose session it was is not observed: the host they say they
+            // send to, when it holds one to the receiver; else their own.
+            Seen::Guest => match self.says.get(sender) {
+                Some(&host) if self.people.contains(host) && !beyond.contains(&host) && self.joined(host, receiver) => {
+                    self.before(sender, host, beyond)
+                }
+                _ => vec![sender],
+            },
+        };
+        beyond.pop();
+        path.push(receiver);
+        Some(path)
+    }
+
+    /// How `sender`'s media reached `at`, ending there: what `at` observed
+    /// when it is a person who reports, else the sender's word when a
+    /// stated session joins where they say they send to `at`, else
+    /// straight (where their word and what was seen part).
+    fn before(&self, sender: &'p str, at: &'p str, beyond: &mut Vec<&'p str>) -> Vec<&'p str> {
+        if !beyond.contains(&at) {
+            if let Some(path) = self.path(sender, at, beyond) {
+                return path;
+            }
+        }
+        match self.says.get(sender) {
+            Some(&to) if to != at && !beyond.contains(&to) && self.joined(to, at) => vec![sender, to, at],
+            _ => vec![sender, at],
         }
     }
-    paths
+
+    /// Every path the reports give, sender first, by id.
+    fn paths(&self) -> Vec<Vec<&'p str>> {
+        let mut paths = Vec::new();
+        for (&receiver, theirs) in &self.seen {
+            for &sender in theirs.keys() {
+                if let Some(path) = self.path(sender, receiver, &mut Vec::new()) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
 }
 
 /// The web of a room: `people` (us included), the relay servers to draw,
@@ -838,11 +785,12 @@ fn resolve<'p>(
 /// by their id.
 ///
 /// **Which way media travels is read from the receivers.** Each flow's
-/// path, sender to receiver, takes every link it crosses one way, and a
+/// path, sender to receiver, is stitched from everyone's reports and words
+/// (the module doc says how), takes every link it crosses one way, and a
 /// link's two directions are counted apart. Where nobody reports, presence
 /// stands in, as it always did: a `via` carries from its sayer to where it
 /// points, and back as well when the sayer reports nothing of what it
-/// receives (assumed: a build without reports receives where it sends).
+/// receives (assumed: someone who reports nothing receives where it sends).
 pub fn build_reported(
     people: &[Person],
     relays: &[Relay],
@@ -868,8 +816,7 @@ pub fn build_reported(
             health: None,
         });
     }
-    // A tag is never an id, the word or an unnamed hop, so it takes no
-    // other node's place; the name is left to the map, which says it.
+    // A tag is never an id or the word, so it takes no other node's place; the name is left to the map, which says it.
     for tag in &backups {
         base.entry(tag).or_insert_with(|| Node {
             kind: Kind::Backup,
@@ -899,32 +846,15 @@ pub fn build_reported(
     }
     let venue = venue.filter(|venue| base.contains_key(venue));
 
-    let paths = resolve(people, reported, venue);
-    let unnamed: BTreeSet<u64> = paths
-        .iter()
-        .flat_map(|(_, _, steps)| steps.iter())
-        .filter_map(|step| match step {
-            Step::Unnamed(hop) => Some(*hop),
-            Step::Node(_) => None,
-        })
-        .collect();
-    let unnamed: BTreeMap<u64, String> = unnamed.into_iter().take(UNNAMED_MAX).map(|hop| (hop, unnamed_id(hop))).collect();
     let mut nodes: Vec<Node> = base.into_values().collect();
-    for id in unnamed.values() {
-        nodes.push(Node { kind: Kind::Relay, id: id.clone(), name: None, can_host: false, me: false, says: None, health: None });
-    }
-    nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let index = |id: &str| nodes.binary_search_by(|node| node.id.as_str().cmp(id)).ok();
 
-    let mut flows: Vec<Flow> = paths
+    let ids: BTreeSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let mut flows: Vec<Flow> = Stitch::new(people, reported, venue, &ids)
+        .paths()
         .iter()
-        .filter_map(|(sender, receiver, steps)| {
-            let mut path = vec![index(sender)?];
-            path.extend(steps.iter().filter_map(|step| match step {
-                Step::Node(id) => index(id),
-                Step::Unnamed(hop) => unnamed.get(hop).and_then(|id| index(id)),
-            }));
-            path.push(index(receiver)?);
+        .filter_map(|path| {
+            let mut path: Vec<usize> = path.iter().map(|id| index(id)).collect::<Option<_>>()?;
             path.dedup();
             (path.len() >= 2).then_some(Flow { path })
         })
@@ -1422,34 +1352,39 @@ mod tests {
         says(who, via, held)
     }
 
-    /// `author`'s report, through the wire and back, with `paths` by full id.
-    fn report(
-        author: &str,
-        origin: u64,
-        gates: &[u64],
-        venue: &[u64],
-        paths: &[(&str, Option<Vec<Hop>>)],
-        roster: &[&str],
-    ) -> (String, Reported) {
-        let routes = Routes {
-            origin,
-            gates: gates.to_vec(),
-            venue: venue.to_vec(),
-            paths: paths.iter().map(|(id, path)| (id.to_string(), path.clone())).collect(),
-        };
+    /// `author`'s report, through the wire and back, with ways in by full id.
+    fn report(author: &str, ways: &[(&str, Option<LastHop>)], roster: &[&str]) -> (String, Reported) {
+        let routes = Routes { ways: ways.iter().map(|(id, way)| (id.to_string(), way.clone())).collect() };
         let document = say_routes(&routes, roster);
         (author.to_string(), read_routes(&document, author).expect("our own document reads"))
     }
 
-    fn named(id: &str) -> Hop {
-        Hop::Person(id.to_string())
+    fn on_host(id: &str) -> Option<LastHop> {
+        Some(LastHop::Host(id.to_string()))
     }
+
+    fn on_backup(tag: &str) -> Option<LastHop> {
+        Some(LastHop::Backup(tag.to_string()))
+    }
+
+    const ON_RELAY: Option<LastHop> = Some(LastHop::Venue);
+    const ON_GUEST: Option<LastHop> = Some(LastHop::Guest);
 
     /// Whether media travels from `a` to `b` on their edge.
     fn carries(web: &Web, a: &str, b: &str) -> bool {
         let (from, to) = if a < b { (a, b) } else { (b, a) };
         let edge = web.edges.iter().find(|edge| edge.from == from && edge.to == to).unwrap_or_else(|| panic!("no edge {a} {b}"));
         if a == from { edge.carries_forth() } else { edge.carries_back() }
+    }
+
+    /// The path drawn for `from`'s media to `to`, by id, when there is one.
+    fn path(web: &Web, from: &str, to: &str) -> Option<Vec<String>> {
+        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == from && web.nodes[flow.receiver()].id == to)?;
+        Some(flow.path.iter().map(|&at| web.nodes[at].id.clone()).collect())
+    }
+
+    fn ids(path: &[&str]) -> Option<Vec<String>> {
+        Some(path.iter().map(|id| id.to_string()).collect())
     }
 
     #[test]
@@ -1463,67 +1398,69 @@ mod tests {
         assert_eq!(prefix(&x, &roster), "abcdef011111");
         assert_eq!(prefix(&z1, &roster), "0123456789abcdef", "even sixteen collide: the longest");
         let author = id('9');
-        let (_, said) = report(&author, 1, &[], &[], &[(&x, Some(vec![])), (&y, None), (&z1, Some(vec![named(&x)])), (&plain, Some(vec![Hop::Venue]))], &roster);
-        // x's path is the default (of equals, the one that sorts first);
-        // y's exception is under the lengthened prefix.
-        assert_eq!(said.default, Some(vec![]));
-        assert!(said.except.contains_key("abcdef012222") && said.except.contains_key("0123456789abcdef"));
+        let (_, said) = report(&author, &[(&x, on_host(&x)), (&y, None), (&z1, on_host(&x)), (&plain, ON_RELAY)], &roster);
+        // x's and z1's way in is the default; y's exception is under the
+        // lengthened prefix, and so is the host's.
+        assert_eq!(said.default, Some(LastHop::Host("abcdef011111".into())));
+        assert!(said.except.contains_key("abcdef012222") && said.except.contains_key("cccccccc"));
         // Read against the same roster: x and y each match one person, the
         // sixteen-digit prefix both z's, so it is dropped.
         let people: Vec<Person> = roster.iter().chain([&author.as_str()]).map(|who| person(who, None, &[])).collect();
         let reported = BTreeMap::from([(author.clone(), said)]);
         let web = build_reported(&people, &[], None, &reported);
-        let flow = |from: &str| web.flows.iter().find(|flow| web.nodes[flow.sender()].id == from && web.nodes[flow.receiver()].id == author);
-        assert_eq!(flow(&x).map(|flow| flow.path.len()), Some(2), "direct");
-        assert!(flow(&y).is_none(), "not received");
-        assert!(flow(&z1).is_none() && flow(&z2).is_none(), "ambiguous, so nobody's");
+        assert_eq!(path(&web, &x, &author), ids(&[&x, &author]), "on our session to them: direct");
+        assert!(path(&web, &y, &author).is_none(), "not received");
+        assert_eq!(path(&web, &z1, &author), ids(&[&z1, &x, &author]));
+        assert!(path(&web, &plain, &author).is_none(), "no meeting place in a direct call");
+        let (_, ambiguous) = report(&author, &[(&z1, on_host(&x)), (&x, ON_GUEST), (&y, ON_GUEST)], &[x.as_str(), z1.as_str(), z2.as_str()]);
+        let web = build_reported(&people, &[], None, &BTreeMap::from([(author.clone(), ambiguous)]));
+        assert!(path(&web, &z1, &author).is_none() && path(&web, &z2, &author).is_none(), "ambiguous, so nobody's");
     }
 
     #[test]
     fn the_default_and_exceptions_round_trip_and_null_is_not_received() {
-        let (a, b, c, d) = (id('a'), id('b'), id('c'), id('d'));
-        let roster = [a.as_str(), b.as_str(), c.as_str(), d.as_str()];
-        let (_, said) = report(&a, 10, &[11], &[99], &[(&b, Some(vec![Hop::Venue])), (&c, Some(vec![Hop::Venue])), (&d, None)], &roster);
-        assert_eq!(said.default, Some(vec![Hop::Venue]));
-        assert_eq!(said.except, BTreeMap::from([("dddddddd".to_string(), None)]));
-        assert_eq!((said.origin, said.gates.as_slice(), said.venue.as_slice(), said.heard), (Some(10), &[11][..], &[99][..], Some(2)));
-        // Everyone on the default says no exceptions at all.
-        let document = say_routes(&Routes { origin: 1, paths: BTreeMap::from([(b.clone(), Some(vec![]))]), ..Routes::default() }, &roster);
-        // Compared as JSON, not text: the order of the keys is serde_json's,
-        // which another crate in the build can change (qlog turns on its
+        let (a, b, c, d, e) = (id('a'), id('b'), id('c'), id('d'), id('e'));
+        let roster = [a.as_str(), b.as_str(), c.as_str(), d.as_str(), e.as_str()];
+        let (_, said) = report(&a, &[(&b, ON_RELAY), (&c, ON_RELAY), (&d, None), (&e, on_backup(TAG))], &roster);
+        assert_eq!(said.default, ON_RELAY);
+        assert_eq!(said.except, BTreeMap::from([("dddddddd".to_string(), None), ("eeeeeeee".to_string(), on_backup(TAG))]));
+        // Every way in reads as it was said.
+        for way in [LastHop::Guest, LastHop::Venue, LastHop::Backup(TAG.into()), LastHop::Host(b.clone())] {
+            let (_, said) = report(&a, &[(&c, Some(way.clone()))], &roster);
+            let way = match way {
+                LastHop::Host(_) => LastHop::Host("bbbbbbbb".into()),
+                way => way,
+            };
+            assert_eq!(said.default, Some(way));
+        }
+        // Everyone on the default says no exceptions at all. Compared as
+        // JSON, not text: the order of the keys is serde_json's, which
+        // another crate in the build can change (qlog turns on its
         // `preserve_order`), and no reader depends on it.
+        let document = say_routes(&Routes { ways: BTreeMap::from([(b.clone(), ON_RELAY), (c.clone(), ON_RELAY)]) }, &roster);
         let said: serde_json::Value = serde_json::from_slice(&document).unwrap();
-        assert_eq!(said, serde_json::json!({"d": [], "n": 1, "o": 1, "v": 1}));
+        assert_eq!(said, serde_json::json!({"d": "relay", "v": 2}));
+        // A host by prefix, a backup by tag, never a link.
+        let document = say_routes(&Routes { ways: BTreeMap::from([(b.clone(), on_host(&c)), (d.clone(), on_backup(TAG)), (e.clone(), on_backup(TAG))]) }, &roster);
+        let said: serde_json::Value = serde_json::from_slice(&document).unwrap();
+        assert_eq!(said, serde_json::json!({"d": TAG, "v": 2, "x": {"bbbbbbbb": "cccccccc"}}));
     }
 
     #[test]
     fn every_cap_holds() {
         // Too large to look at, whatever it says.
-        let padded = format!(r#"{{"v":1,"pad":"{}"}}"#, "x".repeat(ROUTES_BYTES));
+        let padded = format!(r#"{{"v":2,"pad":"{}"}}"#, "x".repeat(ROUTES_BYTES));
         assert!(read_routes(padded.as_bytes(), "").is_none());
-        // Every list capped.
+        // The exceptions capped.
         let except: serde_json::Map<String, serde_json::Value> =
-            (0..200).map(|n| (format!("{n:08x}"), serde_json::json!([]))).collect();
-        let doc = serde_json::json!({
-            "v": 1,
-            "g": (1..40).collect::<Vec<u64>>(),
-            "r": (1..40).collect::<Vec<u64>>(),
-            "d": (1..40).collect::<Vec<u64>>(),
-            "x": except,
-        });
-        let said = clean_reported(&doc, "");
+            (0..200).map(|n| (format!("{n:08x}"), serde_json::json!("relay"))).collect();
+        let said = clean_reported(&serde_json::json!({"v": 2, "x": except}), "");
         assert_eq!(said.except.len(), EXCEPT_MAX);
-        assert_eq!(said.gates.len(), GATES_MAX);
-        assert_eq!(said.venue.len(), GATES_MAX);
-        assert_eq!(said.default.map(|path| path.len()), Some(PATH_MAX));
         // The writer keeps under the size, leaving exceptions out.
-        let roster: Vec<String> = (0..300).map(|n| format!("{:08x}{}", n * 7919 + 1, "0".repeat(56))).collect();
+        let roster: Vec<String> = (0..2000).map(|n| format!("{:016x}{}", n * 7919 + 1, "0".repeat(48))).collect();
         let refs: Vec<&str> = roster.iter().map(String::as_str).collect();
-        let long: Vec<Hop> = (0..PATH_MAX as u64).map(|hop| Hop::Unnamed(u64::MAX - hop)).collect();
         let routes = Routes {
-            origin: 1,
-            paths: roster.iter().enumerate().map(|(n, id)| (id.clone(), Some(if n % 2 == 0 { long.clone() } else { vec![Hop::Unnamed(n as u64 + 1)] }))).collect(),
-            ..Routes::default()
+            ways: roster.iter().enumerate().map(|(n, id)| (id.clone(), if n % 2 == 0 { on_host(&roster[(n + 1) % roster.len()]) } else { ON_RELAY })).collect(),
         };
         let document = say_routes(&routes, &refs);
         assert!(document.len() <= ROUTES_BYTES, "{}", document.len());
@@ -1535,40 +1472,46 @@ mod tests {
     fn one_bad_field_costs_only_itself() {
         let me = id('e');
         let doc = serde_json::json!({
-            "v": 1,
-            "o": "nope",
-            "g": [1, "x", 0, 2, -3, 2],
-            "n": "many",
+            "v": 2,
             "d": 5,
             "x": {
-                "ZZZZZZZZ": [],
-                "abcdef01": "bad",
-                "eeeeeeee": [],
-                "aaaaaaaa": [1, "relay", {}, "bbbbbbbb", "eeeeeeee", 0, "Relay", 2.5],
+                "ZZZZZZZZ": "relay",
+                "abcdef01": ["relay"],
+                "eeeeeeee": "relay",
+                "aaaaaaaa": "bbbbbbbb",
+                "bbbbbbbb": "eeeeeeee",
                 "cccccccc": null,
+                "dddddddd": "Relay",
+                "ffffffff": "relay:https://x",
+                "11111111": "relay:0123abcd",
+                "22222222": "guest",
             },
         });
         let said = clean_reported(&doc, &me);
-        assert_eq!(said.origin, None);
-        assert_eq!(said.gates, vec![1, 2]);
-        assert_eq!(said.heard, None);
         assert_eq!(said.default, None);
         assert_eq!(
             said.except,
             BTreeMap::from([
-                ("aaaaaaaa".to_string(), Some(vec![Hop::Unnamed(1), Hop::Venue, Hop::Person("bbbbbbbb".into())])),
+                ("11111111".to_string(), on_backup(TAG)),
+                ("22222222".to_string(), ON_GUEST),
+                ("aaaaaaaa".to_string(), on_host("bbbbbbbb")),
+                ("abcdef01".to_string(), None),
+                ("bbbbbbbb".to_string(), None),
                 ("cccccccc".to_string(), None),
+                ("dddddddd".to_string(), None),
+                ("ffffffff".to_string(), None),
             ]),
-            "the author's own id, a non-hex key and a non-path value go; so do bad steps"
+            "the author's own id as a key or a host and a non-hex key go; a way in that does not read is not received"
         );
-        // Not an object, or another version: nothing said.
+        // Not an object, or another version (the old shape's included):
+        // nothing said.
         assert_eq!(clean_reported(&serde_json::json!([1, 2]), ""), Reported::default());
-        assert_eq!(clean_reported(&serde_json::json!({"v": 2, "o": 5}), ""), Reported::default());
+        assert_eq!(clean_reported(&serde_json::json!({"v": 1, "d": ["relay"]}), ""), Reported::default());
+        assert_eq!(clean_reported(&serde_json::json!({"v": 3, "d": "relay"}), ""), Reported::default());
         assert!(read_routes(b"{not json", "").is_none());
     }
 
-    /// A relay room of three, each joined over several sessions: every
-    /// chain names the sender's gate first, which its own report claims.
+    /// A relay room of three, everyone on the relay.
     fn relay_room() -> (Vec<Person>, BTreeMap<String, Reported>) {
         let (a, b, c) = (id('a'), id('b'), id('c'));
         let roster = [a.as_str(), b.as_str(), c.as_str()];
@@ -1577,54 +1520,21 @@ mod tests {
             person(&b, Some(Sending::Relay), &[HELD_RELAY]),
             person(&c, Some(Sending::Relay), &[HELD_RELAY]),
         ];
-        let gate = |who: &str| match who.as_bytes()[0] { b'a' => 11, b'b' => 21, _ => 31 };
         let reported = roster
             .iter()
-            .enumerate()
-            .map(|(n, &author)| {
-                let paths: Vec<(&str, Option<Vec<Hop>>)> = roster
-                    .iter()
-                    .filter(|&&other| other != author)
-                    .map(|&other| (other, Some(vec![Hop::Unnamed(gate(other)), Hop::Unnamed(99)])))
-                    .collect();
-                report(author, 10 * (n as u64 + 1), &[gate(author)], &[99], &paths, &roster)
+            .map(|&author| {
+                let ways: Vec<(&str, Option<LastHop>)> = roster.iter().filter(|&&other| other != author).map(|&other| (other, ON_RELAY)).collect();
+                report(author, &ways, &roster)
             })
             .collect();
         (people, reported)
-    }
-
-    /// The call moved to host h, which says its guests while holding the
-    /// relay. a follows the move and reads h directly; b does not, and reads
-    /// h through the relay. The map shows h sending to the relay only
-    /// because b's report says so, and not at all when nobody reads it there.
-    #[test]
-    fn a_host_the_call_moved_to_sends_to_the_relay_only_when_someone_reads_it_there() {
-        let (h, a, b) = (id('h'), id('a'), id('b'));
-        let roster = [h.as_str(), a.as_str(), b.as_str()];
-        let people = vec![
-            person(&h, Some(Sending::Guests), &[HELD_RELAY]),
-            person(&a, Some(Sending::Host(h.clone())), &[&h, HELD_RELAY]),
-            person(&b, Some(Sending::Relay), &[HELD_RELAY]),
-        ];
-        let from_a = report(&a, 2, &[], &[], &[(&h, Some(vec![])), (&b, Some(vec![Hop::Venue]))], &roster);
-        let through_relay = report(&b, 3, &[], &[], &[(&h, Some(vec![Hop::Venue])), (&a, Some(vec![Hop::Venue]))], &roster);
-        let reported: BTreeMap<String, Reported> = [from_a.clone(), through_relay].into_iter().collect();
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
-        assert!(carries(&web, &h, RELAY_ID), "b reads h through the relay, and the map must show it");
-        assert!(carries(&web, RELAY_ID, &b));
-        assert!(carries(&web, &h, &a));
-
-        let direct = report(&b, 3, &[], &[], &[(&h, Some(vec![])), (&a, Some(vec![Hop::Venue]))], &roster);
-        let reported: BTreeMap<String, Reported> = [from_a, direct].into_iter().collect();
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
-        assert!(!carries(&web, &h, RELAY_ID), "nobody reads h through the relay, and its own word is its guests");
     }
 
     #[test]
     fn in_a_relay_room_every_link_to_the_relay_carries_both_ways() {
         let (people, reported) = relay_room();
         let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
-        assert_eq!(web.nodes.len(), 4, "gates are their owners', so no relay is made of one");
+        assert_eq!(web.nodes.len(), 4);
         assert_eq!(web.flows.len(), 6);
         for c in ['a', 'b', 'c'] {
             assert!(carries(&web, &id(c), RELAY_ID) && carries(&web, RELAY_ID, &id(c)), "{c}");
@@ -1635,20 +1545,56 @@ mod tests {
         assert!(people.iter().all(|person| disagreements(&web, &person.id).is_empty()));
     }
 
+    /// The call moved to host h, which says its guests while holding the
+    /// relay. a follows the move and reads h directly; b does not, and reads
+    /// h through the relay. The map shows h sending to the relay only
+    /// because b's report says so, and not at all when nobody reads it there.
+    #[test]
+    fn a_host_the_call_moved_to_sends_to_the_relay_only_when_someone_reads_it_there() {
+        let (h, a, b) = (id('d'), id('a'), id('b'));
+        let roster = [h.as_str(), a.as_str(), b.as_str()];
+        let people = vec![
+            person(&h, Some(Sending::Guests), &[HELD_RELAY]),
+            person(&a, host(&h), &[&h, HELD_RELAY]),
+            person(&b, Some(Sending::Relay), &[HELD_RELAY]),
+        ];
+        let from_a = report(&a, &[(&h, on_host(&h)), (&b, ON_RELAY)], &roster);
+        let through_relay = report(&b, &[(&h, ON_RELAY), (&a, ON_RELAY)], &roster);
+        let reported: BTreeMap<String, Reported> = [from_a.clone(), through_relay].into_iter().collect();
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        assert!(carries(&web, &h, RELAY_ID), "b reads h through the relay, and the map must show it");
+        assert!(carries(&web, RELAY_ID, &b));
+        assert!(carries(&web, &h, &a));
+        // a's media reaches b by a's word, joined to the relay by h's session.
+        assert_eq!(path(&web, &a, &b), ids(&[&a, &h, RELAY_ID, &b]));
+        assert!(disagreements(&web, &a).is_empty());
+
+        let direct = report(&b, &[(&h, on_host(&h)), (&a, ON_RELAY)], &roster);
+        let reported: BTreeMap<String, Reported> = [from_a, direct].into_iter().collect();
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        let (at_h, relay) = (web.index_of(&h).unwrap(), web.index_of(RELAY_ID).unwrap());
+        assert!(
+            !web.flows.iter().any(|flow| flow.sender() == at_h && flow.between().contains(&relay)),
+            "nobody reads h through the relay, and its own word is its guests"
+        );
+        // What it does carry to the relay is a's, by a's word.
+        assert_eq!(path(&web, &a, &b), ids(&[&a, &h, RELAY_ID, &b]));
+    }
+
     #[test]
     fn a_call_moved_to_a_host_carries_through_it_and_leaves_the_relay_held() {
         let (a, b, h) = (id('a'), id('b'), id('d'));
         let roster = [a.as_str(), b.as_str(), h.as_str()];
         let people = vec![
-            Person { can_host: true, hop: Some(50), ..person(&h, Some(Sending::Relay), &[HELD_RELAY]) },
+            Person { can_host: true, ..person(&h, Some(Sending::Relay), &[HELD_RELAY]) },
             Person { me: true, ..person(&a, host(&h), &[HELD_RELAY, &h]) },
             person(&b, host(&h), &[HELD_RELAY, &h]),
         ];
         let reported = BTreeMap::from([
-            report(&a, 10, &[11, 12], &[99], &[(&b, Some(vec![named(&h)])), (&h, Some(vec![]))], &roster),
-            report(&b, 20, &[21, 22], &[99], &[(&a, Some(vec![named(&h)])), (&h, Some(vec![]))], &roster),
-            // The host hears its guests straight off their sessions.
-            report(&h, 50, &[], &[99], &[(&a, Some(vec![])), (&b, Some(vec![]))], &roster),
+            report(&a, &[(&b, on_host(&h)), (&h, on_host(&h))], &roster),
+            report(&b, &[(&a, on_host(&h)), (&h, on_host(&h))], &roster),
+            // The host hears its guests on their sessions to it.
+            report(&h, &[(&a, ON_GUEST), (&b, ON_GUEST)], &roster),
         ]);
         let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
         for guest in [&a, &b] {
@@ -1656,6 +1602,7 @@ mod tests {
             let edge = web.edges.iter().find(|edge| &edge.from == guest && edge.to == RELAY_ID).unwrap();
             assert_eq!(edge.state, State::Held, "held, nothing on it");
         }
+        assert_eq!(path(&web, &b, &a), ids(&[&b, &h, &a]));
         // The host sends on to the relay, as it says, and nobody reports
         // hearing anything from it.
         assert!(carries(&web, &h, RELAY_ID) && !carries(&web, RELAY_ID, &h));
@@ -1663,112 +1610,227 @@ mod tests {
 
     #[test]
     fn with_the_relay_stopped_a_guest_sends_through_one_host_and_hears_the_other_straight() {
-        // H1 and H2 host; G sends via H1 and holds both; K sends via H2.
+        // H1 and H2 host, H2 dialled H1; G sends via H1 and holds both; K
+        // sends via H2.
         let (h1, h2, g, k) = (id('1'), id('2'), id('a'), id('b'));
         let roster = [h1.as_str(), h2.as_str(), g.as_str(), k.as_str()];
         let people = vec![
-            Person { can_host: true, hop: Some(100), ..person(&h1, Some(Sending::Guests), &[]) },
-            Person { can_host: true, hop: Some(200), ..person(&h2, Some(Sending::Guests), &[&h1]) },
+            Person { can_host: true, ..person(&h1, Some(Sending::Guests), &[]) },
+            Person { can_host: true, ..person(&h2, Some(Sending::Guests), &[&h1]) },
             Person { me: true, ..person(&g, host(&h1), &[&h1, &h2]) },
             person(&k, host(&h2), &[&h1, &h2]),
         ];
         let reported = BTreeMap::from([
-            report(&g, 30, &[31, 32], &[], &[(&h1, Some(vec![])), (&h2, Some(vec![])), (&k, Some(vec![named(&h2)]))], &roster),
-            report(&h1, 100, &[], &[], &[(&g, Some(vec![])), (&h2, Some(vec![])), (&k, Some(vec![named(&h2)]))], &roster),
-            report(&h2, 200, &[], &[], &[(&g, Some(vec![named(&h1)])), (&h1, Some(vec![])), (&k, Some(vec![]))], &roster),
-            report(&k, 40, &[41, 42], &[], &[(&g, Some(vec![named(&h1)])), (&h1, Some(vec![])), (&h2, Some(vec![]))], &roster),
+            report(&g, &[(&h1, on_host(&h1)), (&h2, on_host(&h2)), (&k, on_host(&h2))], &roster),
+            report(&h1, &[(&g, ON_GUEST), (&h2, ON_GUEST), (&k, ON_GUEST)], &roster),
+            report(&h2, &[(&g, on_host(&h1)), (&h1, on_host(&h1)), (&k, ON_GUEST)], &roster),
+            report(&k, &[(&g, on_host(&h1)), (&h1, on_host(&h1)), (&h2, on_host(&h2))], &roster),
         ]);
         let web = build_reported(&people, &[], None, &reported);
-        // G–H1: G's half white (it sends there), H1's white (H1's own).
+        // G–H1 both ways: G sends there, and hears H1 straight.
         assert!(carries(&web, &g, &h1) && carries(&web, &h1, &g));
-        // G–H2: H2's half white, G's grey: H2 hears G through H1.
+        // G–H2: H2's media straight to G; G's goes to H2 through H1.
         assert!(carries(&web, &h2, &g) && !carries(&web, &g, &h2));
+        assert_eq!(path(&web, &g, &h2), ids(&[&g, &h1, &h2]));
         let edge = web.edges.iter().find(|edge| edge.from == h2 && edge.to == g).unwrap();
         assert_eq!(edge.state, State::Flowing);
-        // H1 carries G's media on to H2 and K.
+        // H1 carries G's media on to H2 and K; K's reaches H1 through H2,
+        // whose session to H1 is the guest session K's media came in on.
         assert!(carries(&web, &h1, &h2) && carries(&web, &h1, &k));
-        assert!(disagreements(&web, &g).is_empty());
+        assert_eq!(path(&web, &k, &h1), ids(&[&k, &h2, &h1]));
+        assert!(disagreements(&web, &g).is_empty() && disagreements(&web, &k).is_empty());
     }
 
+    /// A host with guests and a member on the relay: from the relay's side
+    /// the guests' media comes through the host, by their word and the
+    /// host's session to the relay; from a guest's, the member's comes
+    /// through the host, which saw it come in on the relay.
+    #[test]
+    fn a_host_with_guests_from_the_relay_side_and_from_a_guest() {
+        let (h, g1, g2, m) = (id('d'), id('a'), id('b'), id('c'));
+        let roster = [h.as_str(), g1.as_str(), g2.as_str(), m.as_str()];
+        let people = vec![
+            Person { can_host: true, ..person(&h, Some(Sending::Relay), &[HELD_RELAY]) },
+            person(&g1, host(&h), &[&h]),
+            person(&g2, host(&h), &[&h]),
+            Person { me: true, ..person(&m, Some(Sending::Relay), &[HELD_RELAY]) },
+        ];
+        let reported = BTreeMap::from([
+            report(&h, &[(&g1, ON_GUEST), (&g2, ON_GUEST), (&m, ON_RELAY)], &roster),
+            report(&g1, &[(&h, on_host(&h)), (&g2, on_host(&h)), (&m, on_host(&h))], &roster),
+            report(&g2, &[(&h, on_host(&h)), (&g1, on_host(&h)), (&m, on_host(&h))], &roster),
+            report(&m, &[(&h, ON_RELAY), (&g1, ON_RELAY), (&g2, ON_RELAY)], &roster),
+        ]);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        assert_eq!(path(&web, &g1, &m), ids(&[&g1, &h, RELAY_ID, &m]), "from the relay's side");
+        assert_eq!(path(&web, &m, &g1), ids(&[&m, RELAY_ID, &h, &g1]), "from a guest's");
+        assert_eq!(path(&web, &g2, &g1), ids(&[&g2, &h, &g1]));
+        assert_eq!(path(&web, &h, &m), ids(&[&h, RELAY_ID, &m]));
+        assert!([&g1, &g2, &m].iter().all(|id| disagreements(&web, id).is_empty()));
+        // The host's own media reaches its guests straight, beside what it
+        // sends to the relay: drawn, as it always was, as its word and what
+        // its guests see parting.
+        let at_h = web.index_of(&h).unwrap();
+        let relay = web.index_of(RELAY_ID).unwrap();
+        assert_eq!(
+            disagreements(&web, &h),
+            vec![Disagreement { says: relay, seen: web.index_of(&g1).unwrap(), count: 1 }, Disagreement { says: relay, seen: web.index_of(&g2).unwrap(), count: 1 }]
+        );
+        assert!(web.flows.iter().filter(|flow| flow.sender() == at_h).count() == 3);
+        // The same with the host's report missing: its guests' media still
+        // reaches the relay by their word and its session.
+        let mut without = reported.clone();
+        without.remove(&h);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &without);
+        assert_eq!(path(&web, &g1, &m), ids(&[&g1, &h, RELAY_ID, &m]));
+        assert_eq!(path(&web, &m, &g1), ids(&[&m, RELAY_ID, &h, &g1]), "the host's leg by the member's word");
+    }
+
+    /// A member on a host bridged to another host: the hosts' own reports
+    /// give every leg. A host past that, two hops from the relay, is lost
+    /// from the relay's side, and drawn as where the member's word and what
+    /// is seen part.
+    #[test]
+    fn a_member_bridged_through_a_host() {
+        let (h1, h2, s, r, m) = (id('1'), id('2'), id('a'), id('b'), id('c'));
+        let roster = [h1.as_str(), h2.as_str(), s.as_str(), r.as_str(), m.as_str()];
+        let people = vec![
+            Person { can_host: true, ..person(&h1, Some(Sending::Relay), &[HELD_RELAY]) },
+            // H2 dialled H1, the host below it, and has no relay.
+            Person { can_host: true, ..person(&h2, host(&h1), &[&h1]) },
+            person(&s, host(&h2), &[&h2]),
+            person(&r, host(&h1), &[&h1]),
+            Person { me: true, ..person(&m, Some(Sending::Relay), &[HELD_RELAY]) },
+        ];
+        let reported = BTreeMap::from([
+            report(&h1, &[(&s, ON_GUEST), (&h2, ON_GUEST), (&r, ON_GUEST), (&m, ON_RELAY)], &roster),
+            report(&h2, &[(&s, ON_GUEST), (&h1, on_host(&h1)), (&r, on_host(&h1)), (&m, on_host(&h1))], &roster),
+            report(&r, &[(&s, on_host(&h1)), (&h1, on_host(&h1)), (&h2, on_host(&h1)), (&m, on_host(&h1))], &roster),
+            report(&m, &[(&s, ON_RELAY), (&h1, ON_RELAY), (&h2, ON_RELAY), (&r, ON_RELAY)], &roster),
+        ]);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        assert_eq!(path(&web, &s, &r), ids(&[&s, &h2, &h1, &r]), "every leg observed by a host");
+        assert_eq!(path(&web, &m, &s), None, "s reports nothing");
+        assert_eq!(path(&web, &h2, &m), ids(&[&h2, &h1, RELAY_ID, &m]));
+        // From the relay's side s is three hops away: what lies between is
+        // nobody's observation, and its word (H2) has no session to the
+        // relay. Drawn straight to the relay, and flagged.
+        assert_eq!(path(&web, &s, &m), ids(&[&s, RELAY_ID, &m]));
+        let (relay, at_h2) = (web.index_of(RELAY_ID).unwrap(), web.index_of(&h2).unwrap());
+        assert_eq!(disagreements(&web, &s), vec![Disagreement { says: at_h2, seen: relay, count: 1 }]);
+    }
+
+    /// Their word and what is seen part: a says the relay, but its media
+    /// reached the host over its own session to it (the host says so), and
+    /// b and c read it there.
     #[test]
     fn a_sender_seen_arriving_elsewhere_than_it_says_is_a_disagreement() {
         let (a, b, c, h) = (id('a'), id('b'), id('c'), id('d'));
         let roster = [a.as_str(), b.as_str(), c.as_str(), h.as_str()];
         let people = vec![
-            Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY]) },
-            person(&b, Some(Sending::Relay), &[HELD_RELAY]),
-            person(&c, Some(Sending::Relay), &[HELD_RELAY]),
-            Person { can_host: true, hop: Some(50), ..person(&h, Some(Sending::Relay), &[HELD_RELAY]) },
+            Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY, &h]) },
+            person(&b, Some(Sending::Relay), &[HELD_RELAY, &h]),
+            person(&c, Some(Sending::Relay), &[HELD_RELAY, &h]),
+            Person { can_host: true, ..person(&h, Some(Sending::Relay), &[HELD_RELAY]) },
         ];
-        let through_h = || Some(vec![named(&h), Hop::Venue]);
         let reported = BTreeMap::from([
-            report(&b, 20, &[], &[99], &[(&a, through_h()), (&c, Some(vec![Hop::Venue])), (&h, Some(vec![Hop::Venue]))], &roster),
-            report(&c, 30, &[], &[99], &[(&a, through_h()), (&b, Some(vec![Hop::Venue])), (&h, Some(vec![Hop::Venue]))], &roster),
-            report(&h, 50, &[], &[99], &[(&a, Some(vec![])), (&b, Some(vec![Hop::Venue])), (&c, Some(vec![Hop::Venue]))], &roster),
+            report(&b, &[(&a, on_host(&h)), (&c, ON_RELAY), (&h, ON_RELAY)], &roster),
+            report(&c, &[(&a, on_host(&h)), (&b, ON_RELAY), (&h, ON_RELAY)], &roster),
+            report(&h, &[(&a, ON_GUEST), (&b, ON_RELAY), (&c, ON_RELAY)], &roster),
         ]);
         let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+        assert_eq!(path(&web, &a, &b), ids(&[&a, &h, &b]));
         let (relay, at_h) = (web.index_of(RELAY_ID).unwrap(), web.index_of(&h).unwrap());
         assert_eq!(disagreements(&web, &a), vec![Disagreement { says: relay, seen: at_h, count: 3 }]);
         assert!(disagreements(&web, &b).is_empty());
+        // Had the host seen it on the relay, the word holds and b and c
+        // read it through the relay, then the host.
+        let mut agreeing = reported.clone();
+        agreeing.insert(h.clone(), report(&h, &[(&a, ON_RELAY), (&b, ON_RELAY), (&c, ON_RELAY)], &roster).1);
+        let web = build_reported(&people, &server(), Some(RELAY_ID), &agreeing);
+        assert_eq!(path(&web, &a, &b), ids(&[&a, RELAY_ID, &h, &b]));
+        assert!(disagreements(&web, &a).is_empty());
+    }
+
+    /// A guest's session names nobody: it is the host the sender says it
+    /// sends to when that host holds a session to the receiver, and the
+    /// sender's own otherwise.
+    #[test]
+    fn a_guest_session_is_the_hosts_the_sender_names_when_it_holds_one_to_us() {
+        let (h, k, s) = (id('1'), id('2'), id('a'));
+        let roster = [h.as_str(), k.as_str(), s.as_str()];
+        let people = |k_holds_h: bool| {
+            let k_holds: Vec<&str> = if k_holds_h { vec![&h] } else { Vec::new() };
+            vec![
+                Person { can_host: true, me: true, ..person(&h, Some(Sending::Guests), &[]) },
+                Person { can_host: true, ..person(&k, Some(Sending::Guests), &k_holds) },
+                person(&s, host(&k), &[&h, &k]),
+            ]
+        };
+        let reported = BTreeMap::from([report(&h, &[(&s, ON_GUEST)], &roster)]);
+        let web = build_reported(&people(true), &[], None, &reported);
+        assert_eq!(path(&web, &s, &h), ids(&[&s, &k, &h]));
+        let web = build_reported(&people(false), &[], None, &reported);
+        assert_eq!(path(&web, &s, &h), ids(&[&s, &h]), "nothing joins k to us: their own");
     }
 
     #[test]
-    fn claims_name_hops_and_what_nobody_claims_is_a_relay_capped() {
-        let (a, b, h, k) = (id('a'), id('b'), id('d'), id('e'));
-        let roster = [a.as_str(), b.as_str(), h.as_str(), k.as_str()];
+    fn a_room_hosted_with_host_meets_at_its_creator() {
+        let (c, g1, g2) = (id('c'), id('a'), id('b'));
+        let roster = [c.as_str(), g1.as_str(), g2.as_str()];
         let people = vec![
-            Person { me: true, ..person(&a, Some(Sending::Relay), &[]) },
-            person(&b, Some(Sending::Relay), &[]),
-            // A host named by its presence hop only.
-            Person { can_host: true, hop: Some(500), ..person(&h, Some(Sending::Relay), &[]) },
-            person(&k, Some(Sending::Relay), &[]),
+            Person { can_host: true, ..person(&c, Some(Sending::Guests), &[]) },
+            Person { me: true, ..person(&g1, Some(Sending::Relay), &[HELD_RELAY]) },
+            person(&g2, Some(Sending::Relay), &[HELD_RELAY]),
         ];
-        // A hears B through 600 (K's gate, by K's claim), then 500 (H by
-        // presence), then 777, which nobody claims.
         let reported = BTreeMap::from([
-            report(&a, 10, &[], &[], &[(&b, Some(vec![Hop::Unnamed(600), Hop::Unnamed(500), Hop::Unnamed(777)]))], &roster),
-            report(&k, 40, &[600], &[], &[], &roster),
+            report(&c, &[(&g1, ON_GUEST), (&g2, ON_GUEST)], &roster),
+            report(&g1, &[(&c, ON_RELAY), (&g2, ON_RELAY)], &roster),
+        ]);
+        let at = meeting(Some(&MeetsAt::Endpoint(c.clone())), &g1, &people);
+        let web = build_reported(&people, &[], Some(&at.venue), &reported);
+        assert_eq!(path(&web, &c, &g1), ids(&[&c, &g1]));
+        assert_eq!(path(&web, &g2, &g1), ids(&[&g2, &c, &g1]));
+        assert_eq!(path(&web, &g1, &c), ids(&[&g1, &c]));
+        assert!(people.iter().all(|person| disagreements(&web, &person.id).is_empty()));
+    }
+
+    /// Two reports that each say they read someone through the other end in
+    /// a path, never a loop.
+    #[test]
+    fn reports_that_point_at_each_other_end_in_a_path() {
+        let (h, k, s) = (id('1'), id('2'), id('a'));
+        let roster = [h.as_str(), k.as_str(), s.as_str()];
+        let people = vec![
+            Person { can_host: true, ..person(&h, Some(Sending::Relay), &[HELD_RELAY, &k]) },
+            Person { can_host: true, ..person(&k, Some(Sending::Relay), &[HELD_RELAY]) },
+            person(&s, Some(Sending::Relay), &[HELD_RELAY]),
+        ];
+        let reported = BTreeMap::from([
+            report(&h, &[(&s, on_host(&k))], &roster),
+            report(&k, &[(&s, on_host(&h))], &roster),
         ]);
         let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
-        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
-        let names: Vec<&str> = flow.path.iter().map(|&at| web.nodes[at].id.as_str()).collect();
-        assert_eq!(names, [b.as_str(), k.as_str(), h.as_str(), &unnamed_id(777), a.as_str()]);
-        assert_eq!(web.nodes.iter().find(|node| node.id == unnamed_id(777)).map(|node| node.kind), Some(Kind::Relay));
-        // A hop claimed by two names neither, and is no relay either.
-        let mut contested = reported.clone();
-        contested.insert(b.clone(), report(&b, 600, &[], &[], &[], &roster).1);
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &contested);
-        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
-        assert_eq!(flow.path.len(), 4, "{:?}", flow.path);
-        // Sixty unclaimed hops make fifty relays.
-        let many: Vec<Hop> = (1000..1060).map(Hop::Unnamed).collect();
-        let mut wide = BTreeMap::new();
-        for (n, chunk) in many.chunks(PATH_MAX).enumerate() {
-            let sender = &roster[n % 2 + 1];
-            let author = id(char::from(b'5' + n as u8));
-            wide.insert(author.clone(), Reported { except: BTreeMap::from([(sender[..8].to_string(), Some(chunk.to_vec()))]), ..Reported::default() });
-        }
-        let mut crowd = people.clone();
-        for author in wide.keys() {
-            crowd.push(person(author, None, &[]));
-        }
-        let web = build_reported(&crowd, &server(), Some(RELAY_ID), &wide);
-        assert_eq!(web.nodes.iter().filter(|node| is_unnamed(&node.id)).count(), UNNAMED_MAX);
+        assert_eq!(path(&web, &s, &h), ids(&[&s, RELAY_ID, &k, &h]));
+        assert_eq!(path(&web, &s, &k), ids(&[&s, RELAY_ID, &h, &k]));
     }
 
     #[test]
-    fn a_hop_right_after_a_sender_who_reports_nothing_is_their_gate() {
-        let (a, o) = (id('a'), id('b'));
-        let roster = [a.as_str(), o.as_str()];
-        let people = vec![Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY]) }, person(&o, Some(Sending::Relay), &[HELD_RELAY])];
-        let reported = BTreeMap::from([report(&a, 10, &[], &[99], &[(&o, Some(vec![Hop::Unnamed(4242), Hop::Unnamed(99)]))], &roster)]);
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
-        assert_eq!(web.nodes.len(), 3, "no relay made of their gate");
+    fn a_way_in_that_names_nobody_draws_nothing() {
+        let (a, b) = (id('a'), id('b'));
+        let roster = [a.as_str(), b.as_str()];
+        let people = vec![Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY]) }, person(&b, Some(Sending::Relay), &[HELD_RELAY])];
+        for way in [on_host(&id('f')), on_backup(TAG)] {
+            let reported = BTreeMap::from([report(&a, &[(&b, way.clone())], &roster)]);
+            let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
+            assert!(web.flows.is_empty(), "{way:?}");
+            assert_eq!(web.nodes.len(), 3, "and makes no node");
+        }
     }
 
     #[test]
-    fn a_peer_on_an_older_build_is_drawn_from_presence() {
-        // Nobody reports: every `via` carries both ways, as before reports.
+    fn someone_who_reports_nothing_is_drawn_from_presence() {
+        // Nobody reports: every `via` carries both ways.
         let people = vec![
             Person { me: true, ..says(&id('a'), Some(Sending::Relay), &[HELD_RELAY]) },
             says(&id('b'), Some(Sending::Relay), &[HELD_RELAY]),
@@ -1779,12 +1841,12 @@ mod tests {
         assert!(carries(&web, &id('b'), RELAY_ID) && carries(&web, RELAY_ID, &id('b')));
         assert_eq!(web.lines()[2], edge(&id('c'), RELAY_ID, State::Assumed));
         assert!(web.flows.is_empty());
-        // We report; they do not, and never ask. Their own line is still
-        // both ways (assumed back: they receive where they send), ours is as
-        // we report it.
+        // We report; they do not (their map closed, and nobody asked them).
+        // Their own line is still both ways (assumed back: they receive
+        // where they send), ours is as we report it.
         let roster = [id('a'), id('b'), id('c')];
         let roster: Vec<&str> = roster.iter().map(String::as_str).collect();
-        let reported = BTreeMap::from([report(&id('a'), 10, &[], &[99], &[(&id('b'), Some(vec![Hop::Venue])), (&id('c'), None)], &roster)]);
+        let reported = BTreeMap::from([report(&id('a'), &[(&id('b'), ON_RELAY), (&id('c'), None)], &roster)]);
         let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
         assert!(carries(&web, &id('b'), RELAY_ID) && carries(&web, RELAY_ID, &id('b')));
         assert!(carries(&web, RELAY_ID, &id('a')), "we hear b through it");
@@ -1863,31 +1925,23 @@ mod tests {
         assert!(!web.lines().iter().any(|line| line.0 == b && line.1 == RELAY_ID), "not assumed on the relay");
     }
 
-    /// A relay room of three, each over several sessions, with one backup
-    /// whose hop is 88 and the main relay's 99. `failover`: nobody holds
-    /// the main relay and everyone is on the backup.
+    /// A relay room of three with one backup. `failover`: nobody holds the
+    /// main relay and everyone is on the backup.
     fn backup_room(failover: bool) -> (Vec<Person>, BTreeMap<String, Reported>) {
         let (a, b, c) = (id('a'), id('b'), id('c'));
         let roster = [a.as_str(), b.as_str(), c.as_str()];
-        let (via, held, hop, venue): (Option<Sending>, &[&str], u64, &[u64]) =
-            if failover { (backup(TAG), &[TAG], 88, &[88]) } else { (Some(Sending::Relay), &[HELD_RELAY, TAG], 99, &[99, 88]) };
+        let (via, held, way): (Option<Sending>, &[&str], Option<LastHop>) =
+            if failover { (backup(TAG), &[TAG], on_backup(TAG)) } else { (Some(Sending::Relay), &[HELD_RELAY, TAG], ON_RELAY) };
         let people = vec![
             Person { me: true, ..person(&a, via.clone(), held) },
             person(&b, via.clone(), held),
             person(&c, via.clone(), held),
         ];
-        let gate = |who: &str| match who.as_bytes()[0] { b'a' => 11, b'b' => 21, _ => 31 };
         let reported = roster
             .iter()
-            .enumerate()
-            .map(|(n, &author)| {
-                let paths: Vec<(&str, Option<Vec<Hop>>)> = roster
-                    .iter()
-                    .filter(|&&other| other != author)
-                    // c says the meeting place by the word, the others by its hop.
-                    .map(|&other| (other, Some(if n == 2 { vec![Hop::Unnamed(gate(other)), Hop::Venue] } else { vec![Hop::Unnamed(gate(other)), Hop::Unnamed(hop)] })))
-                    .collect();
-                report(author, 10 * (n as u64 + 1), &[gate(author)], venue, &paths, &roster)
+            .map(|&author| {
+                let ways: Vec<(&str, Option<LastHop>)> = roster.iter().filter(|&&other| other != author).map(|&other| (other, way.clone())).collect();
+                report(author, &ways, &roster)
             })
             .collect();
         (people, reported)
@@ -1919,10 +1973,10 @@ mod tests {
         assert!(to_backup.iter().all(|edge| edge.state == State::Held && edge.forth + edge.back == 0));
     }
 
+    /// When the room splits, someone holding both relays who reads a sender
+    /// on the backup alone says so, and is drawn reading them there.
     #[test]
-    fn a_sure_claim_on_a_hop_beats_an_unsure_one() {
-        // a holds both relays and cannot say which hop 88 is; b holds the
-        // backup alone, so its 88 is the backup. c's chain names 88.
+    fn someone_holding_both_who_reads_a_sender_on_the_backup_is_drawn_reading_it_there() {
         let (a, b, c) = (id('a'), id('b'), id('c'));
         let roster = [a.as_str(), b.as_str(), c.as_str()];
         let people = vec![
@@ -1930,46 +1984,17 @@ mod tests {
             person(&b, backup(TAG), &[TAG]),
             person(&c, Some(Sending::Relay), &[HELD_RELAY]),
         ];
-        let claims = |a_sure_too: bool| {
-            let b_venue: &[u64] = if a_sure_too { &[] } else { &[88] };
-            BTreeMap::from([
-                report(&a, 10, &[], &[99, 88], &[], &roster),
-                report(&b, 20, &[], b_venue, &[], &roster),
-                report(&c, 30, &[], &[99], &[(&b, Some(vec![Hop::Unnamed(88)]))], &roster),
-            ])
-        };
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &claims(false));
-        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
-        assert_eq!(flow.between(), [web.index_of(TAG).unwrap()]);
-        // With only a's unsure word, 88 is the main relay.
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &claims(true));
-        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
-        assert_eq!(flow.between(), [web.index_of(RELAY_ID).unwrap()]);
-        // Two sure authors who differ name nobody.
-        let mut both = claims(false);
-        both.insert(c.clone(), report(&c, 30, &[], &[99, 88], &[(&b, Some(vec![Hop::Unnamed(88)]))], &roster).1);
-        let web = build_reported(&people, &server(), Some(RELAY_ID), &both);
-        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
-        assert!(flow.between().is_empty(), "contested, so no hop: {:?}", flow.path);
-    }
-
-    /// The inference's known limit: when the room splits, someone holding
-    /// both relays who reads a sender that is on the backup alone is drawn
-    /// reading them through the main relay, wherever they really did.
-    #[test]
-    fn someone_holding_both_reads_the_meeting_place_even_when_the_sender_is_on_the_backup() {
-        let (a, b) = (id('a'), id('b'));
-        let roster = [a.as_str(), b.as_str()];
-        let people = vec![
-            Person { me: true, ..person(&a, Some(Sending::Relay), &[HELD_RELAY, TAG]) },
-            person(&b, backup(TAG), &[TAG]),
-        ];
-        let reported = BTreeMap::from([report(&a, 10, &[], &[], &[(&b, Some(vec![Hop::Venue]))], &roster)]);
+        let reported = BTreeMap::from([
+            report(&a, &[(&b, on_backup(TAG)), (&c, ON_RELAY)], &roster),
+            // c, on the main relay alone, reads b there: someone bridged it,
+            // and nothing anyone holds says who.
+            report(&c, &[(&b, ON_RELAY), (&a, ON_RELAY)], &roster),
+        ]);
         let web = build_reported(&people, &server(), Some(RELAY_ID), &reported);
-        let flow = web.flows.iter().find(|flow| web.nodes[flow.sender()].id == b).unwrap();
-        assert_eq!(flow.between(), [web.index_of(RELAY_ID).unwrap()], "drawn through the main relay");
-        // So b's own word and what a sees part, and the map says so.
-        assert_eq!(disagreements(&web, &b).len(), 1);
+        assert_eq!(path(&web, &b, &a), ids(&[&b, TAG, &a]));
+        assert_eq!(path(&web, &b, &c), ids(&[&b, RELAY_ID, &c]));
+        let (relay, tag) = (web.index_of(RELAY_ID).unwrap(), web.index_of(TAG).unwrap());
+        assert_eq!(disagreements(&web, &b), vec![Disagreement { says: tag, seen: relay, count: 1 }]);
     }
 
     #[test]

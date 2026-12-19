@@ -578,7 +578,6 @@ fn label(node: &web::Node) -> String {
         Kind::Relay => match &node.name {
             Some(name) => name.clone(),
             None if node.id == web::RELAY_ID => "Relay".to_string(),
-            None if web::is_unnamed(&node.id) => "Unnamed relay".to_string(),
             None => format!("Relay {}", crate::name::short(&node.id)),
         },
         // By its tag alone: the node never holds a link.
@@ -1681,7 +1680,7 @@ mod tests {
             }
         }
         let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(digest, "329445f074094a52fe69fd40e3aba86d6c6d11bb402c7b56acffdeaab4aa89ee");
+        assert_eq!(digest, "3080609bb8ea393deb22075d3e94fcb070886702fb6830b2b7391574e23ef4c6");
     }
 
     #[test]
