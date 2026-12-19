@@ -1519,7 +1519,6 @@ async fn run(
         // What reading each person's route needs beside the route itself.
         let routing = Routing {
             ways: Arc::default(),
-            ours: outbound.node().get(),
             far: match &peering {
                 Peering::Join(url) if url.scheme() == "iroh" => url.host_str().map(str::to_string),
                 _ => None,
@@ -2340,10 +2339,6 @@ struct Routing {
     /// The sessions of ours a route can name, and which way into the room
     /// each is.
     ways: Arc<arrival::Ways>,
-    /// Our own origin's hop. Read by nothing now that `routes.json` names
-    /// no hops; kept while the joins still set it.
-    #[allow(dead_code)]
-    ours: u64,
     /// The endpoint id we joined at, over iroh: a person, when the room is
     /// hosted with `--host`, or else a relay that is never in the room.
     far: Option<String>,
@@ -2943,10 +2938,13 @@ fn note_routes(
     let mut ways: std::collections::BTreeMap<String, Option<super::web::LastHop>> = std::collections::BTreeMap::new();
     for (id, stats) in people.iter().filter(|(id, stats)| stats.heard() && id.as_str() != me) {
         let node = came_in.get(&(id.clone(), Strand::Camera)).or_else(|| came_in.get(&(id.clone(), Strand::Presence)));
-        let Some(&node) = node else { continue };
-        let arrival = match in_room {
-            true => {
-                let Some(entry) = arrival::Entry::of(node, &routing.ways) else { continue };
+        // No route to them at all, or one through a session we no longer
+        // hold: nothing arrives, and what was said before is taken back
+        // rather than left standing (a reading of the relay outlived the
+        // relay's session that way, seen).
+        let arrival = match (node, in_room) {
+            (None, _) => None,
+            (Some(&node), true) => arrival::Entry::of(node, &routing.ways).map(|entry| {
                 if wanted {
                     // What we observed, and nothing of their word: a viewer
                     // has that from their presence.
@@ -2954,14 +2952,21 @@ fn note_routes(
                 }
                 let sending = stats.sending();
                 arrival::read(&entry, &arrival::Known { who: id, said: sending.as_ref(), far })
-            }
+            }),
             // A call dialled to one peer has no map of a room to draw.
-            false => arrival::Arrival::Direct,
+            (Some(_), false) => Some(arrival::Arrival::Direct),
         };
-        if said.get(id) != Some(&arrival) {
-            tracing::info!("{id} now arrives {}", arrival::arrival_log(&arrival));
-            stats.set_arrival(Some(arrival.clone()));
-            said.insert(id.clone(), arrival);
+        match arrival {
+            Some(arrival) if said.get(id) != Some(&arrival) => {
+                tracing::info!("{id} now arrives {}", arrival::arrival_log(&arrival));
+                stats.set_arrival(Some(arrival.clone()));
+                said.insert(id.clone(), arrival);
+            }
+            None if said.remove(id).is_some() => {
+                tracing::info!("{id} now arrives through no way in we hold");
+                stats.set_arrival(None);
+            }
+            _ => {}
         }
     }
     if !wanted {
@@ -6343,7 +6348,7 @@ mod said_tests {
             ((b.clone(), super::super::grace::Strand::Camera), Some(node.get())),
             ((c.clone(), super::super::grace::Strand::Presence), Some(node.get())),
         ]);
-        let routing = Routing { ways: ways.clone(), ours: 10, far: None };
+        let routing = Routing { ways: ways.clone(), far: None };
         let local = PeerStats::default();
         let me = "a".repeat(64);
         let mut said = std::collections::HashMap::new();
@@ -6367,6 +6372,10 @@ mod said_tests {
             ((c.clone(), super::super::grace::Strand::Presence), Some(moq_net::NodeId::random().get())),
         ]);
         note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
+        // c's reading is taken back rather than left saying the relay.
+        assert_eq!(said.get(&b), Some(&arrival::Arrival::Backup { tag: tag.to_string(), from: None }), "{said:?}");
+        assert_eq!(said.get(&c), None);
+        assert_eq!(people[&c].arrival(), None);
         let reported = super::super::web::read_routes(&local.routes_out().unwrap(), &me).unwrap();
         let ways_in: Vec<Option<super::super::web::LastHop>> = [&b, &c]
             .iter()
@@ -6416,7 +6425,6 @@ mod grace_tests {
             news: None,
             routing: Routing {
                 ways: Arc::default(),
-                ours: origin.node().get(),
                 far: None,
             },
         };

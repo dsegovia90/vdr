@@ -726,9 +726,6 @@ pub struct PeerStats {
     /// saw. Our own entry only; while neither this nor `map_open` is set,
     /// no route of ours is worked out beyond what a tile needs.
     routes_wanted: AtomicBool,
-    /// Our gates' hops, one per session of a join over several. Our own
-    /// entry only; set by `sessions` as it makes them.
-    gates: std::sync::Mutex<Vec<u64>>,
     /// Our `routes.json` as last worked out, `None` while nobody wants it.
     /// Our own entry only: the writer sends it, our map reads it.
     routes_out: std::sync::Mutex<Option<Arc<[u8]>>>,
@@ -977,7 +974,6 @@ impl Default for PeerStats {
             meets_at: std::sync::Mutex::new(None),
             map_open: AtomicBool::new(false),
             routes_wanted: AtomicBool::new(false),
-            gates: std::sync::Mutex::new(Vec::new()),
             routes_out: std::sync::Mutex::new(None),
             reported: std::sync::Mutex::new(None),
             offer: std::sync::Mutex::new(None),
@@ -1443,19 +1439,6 @@ impl PeerStats {
 
     pub(super) fn set_routes_wanted(&self, wanted: bool) {
         self.routes_wanted.store(wanted, Ordering::Relaxed);
-    }
-
-    /// Read by nothing now that `routes.json` names no hops; kept while
-    /// the joins still set it.
-    #[allow(dead_code)]
-    pub(super) fn gates(&self) -> Vec<u64> {
-        self.gates.lock().map(|gates| gates.clone()).unwrap_or_default()
-    }
-
-    pub(super) fn set_gates(&self, gates: Vec<u64>) {
-        if let Ok(mut slot) = self.gates.lock() {
-            *slot = gates;
-        }
     }
 
     /// Our `routes.json` as last worked out.

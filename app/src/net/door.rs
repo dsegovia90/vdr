@@ -168,11 +168,12 @@ pub(crate) fn is_door(text: &str) -> bool {
 }
 
 /// What a member hosting the room says about it in their presence: the door
-/// to present, and the hop their origin stamps on what it forwards.
+/// to present, and a hop.
 ///
-/// **The hop is per attempt** (a fresh random one each time the call starts),
-/// so it is said, never saved: it is how a viewer can later tell a broadcast
-/// arriving through this host from one arriving through the relay. The door
+/// **The hop names nothing now**: on moq-lite-07 a route no longer carries
+/// the hops it crossed, so it cannot be matched against anything a viewer
+/// sees. It is a fresh random number per attempt, said and never saved, and
+/// read only as "this person hosts" (a hop of nothing is no offer). The door
 /// is saved by everyone who hears it, with the room.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Offer {

@@ -1586,9 +1586,6 @@ pub(super) fn join(args: Join) -> Peer {
     } else {
         tracing::info!("dialling the relay and {hosts} saved hosts");
     }
-    // Said in our `routes.json`, so whoever reads it can tell our gates from
-    // a relay in the chains of our media: to anyone else they look alike.
-    local.set_gates(gates(&members));
     // Where the call is said to be as we join, so its host is dialled at its
     // price from the start rather than dialled twice.
     let mut chosen = chosen_member(&members, &local);
@@ -1674,7 +1671,10 @@ pub(super) fn join(args: Join) -> Peer {
                                 }
                             }
                             Event::Down => {
-                                tracing::warn!("the session dropped; redialling {}", name(member));
+                                // Once per drop, not once per failed redial.
+                                if member.state != State::Redialling {
+                                    tracing::warn!("the session dropped; redialling {}", name(member));
+                                }
                                 member.state = State::Redialling;
                             }
                             Event::Ended(error) => {
@@ -1743,13 +1743,9 @@ pub(super) fn join(args: Join) -> Peer {
                 // to each one wanted and to no other.
                 let call_host = local.call_host();
                 let new = |target| Member::new(target, hosting, &outbound);
-                if reconcile(&mut members, &mut hosts_wanted, Instant::now(), &new, &mut quiet, call_host.as_deref(), &mut dial) {
-                    local.set_gates(gates(&members));
-                }
+                reconcile(&mut members, &mut hosts_wanted, Instant::now(), &new, &mut quiet, call_host.as_deref(), &mut dial);
                 // The backup relays added or removed since, the same way.
-                if reconcile_backups(&mut members, &mut backups_wanted, Instant::now(), &new, &mut quiet, &mut dial) {
-                    local.set_gates(gates(&members));
-                }
+                reconcile_backups(&mut members, &mut backups_wanted, Instant::now(), &new, &mut quiet, &mut dial);
                 local.set_backup_reach(
                     members
                         .iter()
@@ -1780,9 +1776,13 @@ pub(super) fn join(args: Join) -> Peer {
                     }
                 }
 
-                // A session that gave up is dialled again while the call goes
-                // on somewhere, so a relay that comes back is found.
-                let going = serving || states.iter().any(|state| state.up());
+                // A session that gave up is dialled again once its rest is
+                // over, for as long as the join goes on, so a relay that
+                // comes back is found. Still trying counts as going on: a
+                // backup left while the main relay carried, which then
+                // drained, would otherwise rest until the main relay was
+                // back, with nothing carrying the call meanwhile (seen).
+                let going = serving || states.iter().any(|state| state.up() || state.trying());
                 for index in 0..members.len() {
                     if let State::Resting(until) = members[index].state {
                         if going && now >= until {
@@ -2152,17 +2152,6 @@ fn redial(members: &mut [Member], index: usize, chosen: bool, dial: &mut dyn FnM
     member.free = chosen;
     member.kind = Some(kind);
     member.session = Some(dial(index, member));
-}
-
-/// Our gates' hops, said in our `routes.json`, so whoever reads it can tell
-/// them from a relay in the chains of our media.
-fn gates(members: &[Member]) -> Vec<u64> {
-    members
-        .iter()
-        .filter(|member| member.state != State::Retired)
-        .filter_map(|member| member.gate.as_ref())
-        .map(|gate| gate.origin.node().get())
-        .collect()
 }
 
 /// Follows one session: its estimate into the call's, its figures into the
@@ -3213,6 +3202,38 @@ mod socket_tests {
         assert_eq!(tried, 2, "dialled {tried} times in {:?}", started.elapsed());
     }
 
+    /// A backup that gave up and rests, and then the main relay drops too,
+    /// still being redialled: the backup is dialled again when its rest is
+    /// over, though nothing is up, and the call goes on there. It used to
+    /// rest until something came up, which with the main relay gone was
+    /// never.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resting_backup_is_dialled_again_while_nothing_else_is_up() {
+        let relay = Meeting::start().await;
+        let reserved = Reserved::new();
+        let backup: url::Url = at(reserved.port());
+        crypto();
+        let mut config = moq_tokio::client::Config::default();
+        config.connect.bind = Some(LOOPBACK);
+        config.connect.tls.insecure = Some(true);
+        config.connect.backoff.initial = Some(Duration::from_millis(200).into());
+        config.connect.backoff.max = Some(Duration::from_millis(500).into());
+        config.connect.backoff.timeout = Some(Duration::from_secs(60).into());
+        config.connect.timeout = Some(Duration::from_secs(2).into());
+        config.quic.ping_interval = Some(quiet::KEEP_ALIVE.into());
+        let local = Arc::new(PeerStats::default());
+        let m = member_as("m", vec![relay_at(relay.url()), backup_at(backup.clone())], config.init().unwrap(), local.clone());
+        becomes(&relay.origin, &camera_path("m"), true).await;
+        let tag = backup::tag(&backup::identity(&backup));
+        until("the backup never rested", || local.backup_reach().get(&tag) == Some(&backup::Reach::Retrying)).await;
+        let far = Meeting::on(reserved.release(), crate::net::testing::relaying()).await;
+        relay.stop().await;
+        // Its rest, and a moment for the dial.
+        let found = heard_within(&far.origin, &camera_path("m"), REST + Duration::from_secs(5)).await;
+        assert!(found, "the resting backup was never dialled again");
+        drop(m);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_is_down_at_join_does_not_hold_up_a_host() {
         let host = Meeting::start().await;
@@ -3627,7 +3648,6 @@ mod socket_tests {
             news,
             routing: Routing {
                 ways: ways.clone(),
-                ours: inbound.node().get(),
                 far: None,
             },
         };
@@ -3970,7 +3990,6 @@ mod socket_tests {
             news: None,
             routing: Routing {
                 ways: member.ways.clone(),
-                ours: member.inbound.node().get(),
                 far: None,
             },
         };
@@ -4142,7 +4161,6 @@ mod socket_tests {
             news: None,
             routing: Routing {
                 ways: ways.clone(),
-                ours: inbound.node().get(),
                 far: None,
             },
         };
@@ -5812,9 +5830,7 @@ mod socket_tests {
     /// Every join now goes through the set, the relay alone when no hosts
     /// are known. What the relay is offered by such a join, beside a join
     /// wired as one was before: the same broadcasts, nothing else, at the
-    /// same price. That each names its publisher first and is one hop longer,
-    /// the gate's, is not checked: moq-net 0.22 keeps a route's hop chain to
-    /// itself (`RouteInfo::hops` is crate-private).
+    /// same price.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_of_the_relay_alone_offers_it_the_same_broadcasts_at_the_same_price_as_a_plain_join() {
         let relay = Meeting::older().await;
