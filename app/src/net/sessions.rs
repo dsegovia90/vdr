@@ -3967,6 +3967,29 @@ mod socket_tests {
         drop(relay);
     }
 
+    /// The same with a backup relay: when the main relay's session ends, m's
+    /// route moves in place to the backup and the call's own reading says so
+    /// within a couple of seconds, rather than going on saying the relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_reads_m_through_the_backup_soon_after_the_main_relay_ends() {
+        use super::super::super::arrival::Arrival;
+        let relay = Meeting::start().await;
+        let backup = Meeting::start().await;
+        let targets = || vec![relay_at(relay.url()), backup_at(backup.url())];
+        let _m = talker_with("m", targets(), patient_client(), Arc::new(PeerStats::default()));
+        let v = member_with("v", targets(), patient_client());
+        let (_attending, tiles) = attending_tiles("v", &v);
+        let reads = |wanted: &Arrival| tiles.lock().unwrap().get("m").and_then(|(stats, _)| stats.arrival()).as_ref() == Some(wanted);
+        until("m never showed through the relay", || reads(&Arrival::Relay { from: None })).await;
+        let stopped = Instant::now();
+        relay.stop().await;
+        let tag = backup::tag(&backup::identity(&backup.url()));
+        until("m never showed through the backup", || reads(&Arrival::Backup { tag: tag.clone(), from: None })).await;
+        let took = stopped.elapsed();
+        eprintln!("m read through the backup {took:?} after the main relay ended");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
     /// Each camera tile the call's attendance loop on `member` makes: its
     /// entry, and how many times it was made.
     type Tiles = Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<PeerStats>, usize)>>>;
