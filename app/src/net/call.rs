@@ -693,8 +693,8 @@ const CONTROL: &str = "control";
 /// The document inside it.
 const PRESENCE: &str = "presence.json";
 
-/// Beside it: how every other person's media reaches this one, for the
-/// room map (`web` says what the document holds).
+/// Beside it: which of this one's sessions every other person's media
+/// comes in on, for the room map (`web` says what the document holds).
 ///
 /// **A track of its own, asked for on demand**, rather than more presence.
 /// A hundred people each describing ninety-nine paths is kilobytes a
@@ -702,8 +702,7 @@ const PRESENCE: &str = "presence.json";
 /// is what makes a publisher serve a track, so a track nobody has asked for
 /// costs nothing on the wire; and its writer works out and writes nothing
 /// while it is unused (`publish_routes`), so it costs no work either.
-/// Readers ask only while their map is open (`attend`). An older build
-/// neither publishes nor asks for it.
+/// Readers ask only while their map is open (`attend`).
 const ROUTES: &str = "routes.json";
 
 /// What a routes read asks of the publisher: below audio and video, since
@@ -2332,7 +2331,7 @@ struct Reports {
     rooms: audio::Rooms,
     /// Where hosts heard in this room are reported, on a join.
     news: Option<RoomNews>,
-    /// What reading each person's route needs beside its chain.
+    /// What reading each person's route needs beside the route.
     routing: Routing,
 }
 
@@ -2341,7 +2340,9 @@ struct Routing {
     /// The sessions of ours a route can name, and which way into the room
     /// each is.
     ways: Arc<arrival::Ways>,
-    /// Our own origin's hop.
+    /// Our own origin's hop. Read by nothing now that `routes.json` names
+    /// no hops; kept while the joins still set it.
+    #[allow(dead_code)]
     ours: u64,
     /// The endpoint id we joined at, over iroh: a person, when the room is
     /// hosted with `--host`, or else a relay that is never in the room.
@@ -2939,21 +2940,24 @@ fn note_routes(
     use super::grace::Strand;
     let far = routing.far.as_deref().filter(|far| people.contains_key(*far));
     let wanted = local.routes_wanted() || local.map_open();
-    let mut paths: std::collections::BTreeMap<String, Option<Vec<super::web::Hop>>> = std::collections::BTreeMap::new();
+    let mut ways: std::collections::BTreeMap<String, Option<super::web::LastHop>> = std::collections::BTreeMap::new();
     for (id, stats) in people.iter().filter(|(id, stats)| stats.heard() && id.as_str() != me) {
         let node = came_in.get(&(id.clone(), Strand::Camera)).or_else(|| came_in.get(&(id.clone(), Strand::Presence)));
         let Some(&node) = node else { continue };
         let arrival = match in_room {
             true => {
                 let Some(entry) = arrival::Entry::of(node, &routing.ways) else { continue };
+                if wanted {
+                    // What we observed, and nothing of their word: a viewer
+                    // has that from their presence.
+                    ways.insert(id.clone(), Some(arrival::last_hop(&entry)));
+                }
                 let sending = stats.sending();
                 arrival::read(&entry, &arrival::Known { who: id, said: sending.as_ref(), far })
             }
+            // A call dialled to one peer has no map of a room to draw.
             false => arrival::Arrival::Direct,
         };
-        if wanted {
-            paths.insert(id.clone(), Some(arrival::path_of(&arrival)));
-        }
         if said.get(id) != Some(&arrival) {
             tracing::info!("{id} now arrives {}", arrival::arrival_log(&arrival));
             stats.set_arrival(Some(arrival.clone()));
@@ -2967,19 +2971,14 @@ fn note_routes(
         return;
     }
     // Someone heard whose broadcast has no route to us: not received.
-    for (id, _) in people.iter().filter(|(id, stats)| stats.heard() && id.as_str() != me) {
-        paths.entry(id.clone()).or_insert(None);
+    if in_room {
+        for (id, _) in people.iter().filter(|(id, stats)| stats.heard() && id.as_str() != me) {
+            ways.entry(id.clone()).or_insert(None);
+        }
     }
     let mut roster: Vec<&str> = people.keys().map(String::as_str).chain(std::iter::once(me)).collect();
     roster.sort_unstable();
-    let routes = super::web::Routes {
-        origin: routing.ours,
-        gates: local.gates(),
-        // A route names no hop beyond our own session any more, so nothing
-        // further back is ever the meeting place's.
-        venue: Vec::new(),
-        paths,
-    };
+    let routes = super::web::Routes { ways };
     let document: Arc<[u8]> = super::web::say_routes(&routes, &roster).into();
     if local.routes_out().as_deref() != Some(&*document) {
         local.set_routes_out(Some(document));
@@ -3242,11 +3241,14 @@ async fn publish_routes(mut track: moq_net::track::Producer, local: Arc<PeerStat
 /// `attend` keeps one per person while our map is open and drops it when it
 /// closes or they leave, which takes what they said off their entry.
 ///
-/// Asked for again as presence is when a read ends; one that hears nothing
-/// within [`follow::PATIENCE`] of starting, or for a heartbeat and that
-/// again after a document, is given up and asked again, since a reader
-/// carried to a new route may wait for good. A peer without the track (an
-/// older build) is asked again only after [`ROUTES_AGAIN`].
+/// **Followed as presence is** (`follow::Streams`): another stream of their
+/// control broadcast (their app restarted, or published it again) is read
+/// at once, and the old one let go, since the path stays listed and nothing
+/// else would move the read. A read that ends is asked for again: one that
+/// hears nothing within [`follow::PATIENCE`] of starting, or for a heartbeat
+/// and that again after a document, is given up and asked again, since a
+/// reader carried to a new route may wait for good. A peer whose broadcast
+/// has no such track is asked again only after [`ROUTES_AGAIN`].
 async fn follow_routes(inbound: moq_net::origin::Consumer, id: String, stats: Arc<PeerStats>) {
     struct Forget(Arc<PeerStats>);
     impl Drop for Forget {
@@ -3255,10 +3257,31 @@ async fn follow_routes(inbound: moq_net::origin::Consumer, id: String, stats: Ar
         }
     }
     let _forget = Forget(stats.clone());
+    let asking = follow::Asking {
+        inbound,
+        path: control_path(&id),
+    };
+    let first = loop {
+        match asking.inbound.request(asking.path.as_str(), None).await {
+            Ok(broadcast) => break broadcast,
+            Err(_) => tokio::time::sleep(ROUTES_AGAIN).await,
+        }
+    };
+    let mut streams = follow::Streams::new(Some(&asking), &first);
+    let mut broadcast = first;
     // Reads in a row that heard nothing: the first is asked again at once.
     let mut quiet = 0u32;
     loop {
-        let wait = match read_routes(&inbound, &id, &stats).await {
+        let read = tokio::select! {
+            read = read_routes(&broadcast, &id, &stats) => read,
+            fresh = streams.next() => {
+                tracing::debug!("{id}'s routes are on a new stream; reading it");
+                quiet = 0;
+                broadcast = fresh;
+                continue;
+            }
+        };
+        let wait = match read {
             RoutesRead::Missing => ROUTES_AGAIN,
             RoutesRead::Quiet => {
                 quiet += 1;
@@ -3269,7 +3292,15 @@ async fn follow_routes(inbound: moq_net::origin::Consumer, id: String, stats: Ar
                 follow::AGAIN
             }
         };
-        tokio::time::sleep(wait).await;
+        // A new stream at once; otherwise, after the wait, the same one if
+        // it is still open, or whatever serves the path next.
+        broadcast = tokio::select! {
+            fresh = streams.next() => fresh,
+            _ = tokio::time::sleep(wait) => match broadcast.is_closed() {
+                false => broadcast,
+                true => streams.next().await,
+            },
+        };
     }
 }
 
@@ -3283,10 +3314,7 @@ enum RoutesRead {
     Ended,
 }
 
-async fn read_routes(inbound: &moq_net::origin::Consumer, id: &str, stats: &PeerStats) -> RoutesRead {
-    let Ok(broadcast) = inbound.request(control_path(id).as_str(), None).await else {
-        return RoutesRead::Missing;
-    };
+async fn read_routes(broadcast: &moq_net::broadcast::Consumer, id: &str, stats: &PeerStats) -> RoutesRead {
     let Ok(track) = broadcast.track(ROUTES) else { return RoutesRead::Missing };
     let subscription = moq_net::track::Subscription::default()
         .with_ranges([moq_net::track::Range::default().with_priority(ROUTES_PRIORITY)]);
@@ -6315,7 +6343,7 @@ mod said_tests {
             ((b.clone(), super::super::grace::Strand::Camera), Some(node.get())),
             ((c.clone(), super::super::grace::Strand::Presence), Some(node.get())),
         ]);
-        let routing = Routing { ways, ours: 10, far: None };
+        let routing = Routing { ways: ways.clone(), ours: 10, far: None };
         let local = PeerStats::default();
         let me = "a".repeat(64);
         let mut said = std::collections::HashMap::new();
@@ -6327,9 +6355,24 @@ mod said_tests {
         note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
         let document = local.routes_out().expect("worked out while the map is open");
         let reported = super::super::web::read_routes(&document, &me).unwrap();
-        assert_eq!(reported.default, Some(vec![super::super::web::Hop::Venue]));
+        assert_eq!(reported.default, Some(super::super::web::LastHop::Venue));
         assert!(reported.except.is_empty());
-        assert_eq!((reported.origin, reported.venue.as_slice(), reported.heard), (Some(10), &[][..], Some(2)));
+        // A backup by its tag, and someone whose session we no longer hold
+        // is not received, until their route moves.
+        let tag = "relay:0a1b2c3d";
+        let backup = moq_net::NodeId::random();
+        let _backup = ways.enter(backup, super::super::backup::Way::Backup(tag.to_string()));
+        let came_in = std::collections::HashMap::from([
+            ((b.clone(), super::super::grace::Strand::Camera), Some(backup.get())),
+            ((c.clone(), super::super::grace::Strand::Presence), Some(moq_net::NodeId::random().get())),
+        ]);
+        note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
+        let reported = super::super::web::read_routes(&local.routes_out().unwrap(), &me).unwrap();
+        let ways_in: Vec<Option<super::super::web::LastHop>> = [&b, &c]
+            .iter()
+            .map(|id| reported.except.get(&id[..8]).cloned().unwrap_or_else(|| reported.default.clone()))
+            .collect();
+        assert_eq!(ways_in, [Some(super::super::web::LastHop::Backup(tag.to_string())), None]);
         local.set_map_open(false);
         note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
         assert_eq!(local.routes_out(), None);
@@ -6705,22 +6748,23 @@ mod grace_tests {
         assert!(at - withdrawn >= GRACE - Duration::from_millis(50), "a goodbye was remembered past their leave");
     }
 
-    /// With the map open, a bounce of someone's presence reads their routes
-    /// again from the fresh broadcast: the old read, a track in flight, would
-    /// otherwise go on through whatever carried it before, an older relay
-    /// included.
+    /// With the map open, another stream of someone's control broadcast
+    /// (their app restarted before the old session was let go) has its
+    /// routes read at once, and the old stream's are let go; and once the
+    /// new stream goes, the one left serving the path is read again. The
+    /// path stays listed throughout, so only the reader's own following
+    /// can see it.
     #[tokio::test]
-    #[ignore = "reads routes.json, rebuilt with the paths: a new stream of their presence is not followed by the routes reader yet"]
-    async fn a_bounce_reads_their_routes_again() {
+    async fn another_stream_of_their_presence_has_its_routes_read() {
         let origin = moq_tokio::origin::spawn();
         let w = watching(&origin, true);
         w.local.set_map_open(true);
-        let routed = |origin: &moq_net::origin::Producer| {
-            let (control, said) = present(origin, "them");
+        let routed = |origin: &moq_net::origin::Producer, cost: u64| {
+            let (control, said) = present_at(origin, "them", cost);
             let routes = control.broadcast().create_track(ROUTES, None).unwrap();
             (control, said, routes)
         };
-        let first = routed(&origin);
+        let first = routed(&origin, 10);
         read(first.0.broadcast(), true, "their presence was never read").await;
         // The routes reader starts at the next once-a-second look.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -6728,10 +6772,17 @@ mod grace_tests {
             assert!(Instant::now() < deadline, "their routes were never read");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let again = routed(&origin);
+        // Cheaper, so it serves the path.
+        let again = routed(&origin, 0);
         let deadline = Instant::now() + Duration::from_secs(3);
         while first.2.demand().wanted() || !again.2.demand().wanted() {
-            assert!(Instant::now() < deadline, "their routes were still read from the old broadcast ({}) or never from the new ({})", first.2.demand().wanted(), again.2.demand().wanted());
+            assert!(Instant::now() < deadline, "their routes were still read from the old stream ({}) or never from the new ({})", first.2.demand().wanted(), again.2.demand().wanted());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(again);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !first.2.demand().wanted() {
+            assert!(Instant::now() < deadline, "the stream left serving the path never had its routes read again");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

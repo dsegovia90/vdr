@@ -693,7 +693,8 @@ pub struct PeerStats {
     /// they carry the call. Our own entry only; the Topology tab sets it.
     show_routes: AtomicBool,
     /// Their origin's hop while they say they host, as cleaned on arrival;
-    /// zero when they do not. Names them in a route's hop chain.
+    /// zero when they do not. Only whether there is one is read now
+    /// ([`Self::hosting`]): a route no longer carries hops for it to name.
     host_hop: AtomicU64,
     /// Whether any presence document of theirs has arrived, so a route is
     /// not read before we could know they host.
@@ -1444,6 +1445,9 @@ impl PeerStats {
         self.routes_wanted.store(wanted, Ordering::Relaxed);
     }
 
+    /// Read by nothing now that `routes.json` names no hops; kept while
+    /// the joins still set it.
+    #[allow(dead_code)]
     pub(super) fn gates(&self) -> Vec<u64> {
         self.gates.lock().map(|gates| gates.clone()).unwrap_or_default()
     }
