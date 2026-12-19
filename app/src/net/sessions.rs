@@ -12,10 +12,12 @@
 //! library: when the route a viewer reads by dies or another becomes best,
 //! the library carries the read across in place, with no new broadcast and
 //! no withdrawal of the path (`routes.rs` pins it). It carries on one
-//! session, the first live one in [`targets`]' order, at no price; one more
-//! holds a spare at a price that keeps it unused ([`SPARE_COST`]). Offered
-//! on every session at once, a stream would be pulled once per route a
-//! viewer happened to rank first: one upload per host instead of one.
+//! session, the first live one in [`targets`]' order, at its way's price;
+//! one more holds a spare at a price that keeps it unused. Every price, of a
+//! link and of an offer, is `price`'s, whose module doc has the whole table
+//! and why. Offered on every session at once, a stream would be pulled once
+//! per route a viewer happened to rank first: one upload per host instead of
+//! one.
 //!
 //! **The order is the relay, then the hosts by endpoint id**, which every app
 //! works out the same way from the same saved list without asking anyone. So
@@ -25,8 +27,8 @@
 //! **A room's backup relays come between the two** (`backup::Way`): the
 //! main relay, the backups by tag, then the hosts. A backup is a relay in
 //! every way that matters here: dialled with its own link and token and no
-//! door, unpriced as the main relay is (so a viewer prefers it over any
-//! host), and judged by the quiet detector, so one that freezes while it
+//! door, priced a step above the main relay and far below any host (so a
+//! viewer prefers it over any host), and judged by the quiet detector, so one that freezes while it
 //! carries is left as the main relay is. What stays the main relay's alone:
 //! the start's [`HOLD`] for it to answer first, the word "relay" in what we
 //! say, and the room's identity. A member whose link names no backup is on
@@ -51,17 +53,11 @@
 //! back up waits until the better session has held for [`HOLD`], so a relay
 //! that flaps does not drag everyone with it.
 //!
-//! **Host links are priced** ([`HOST_COST`]): a member dials a host as an
+//! **Host links are dear** (`price::link`): a member dials a host as an
 //! expensive link, so a viewer reaching someone both ways prefers the relay.
 //! Without it a host's own video, one hop away directly and two through a
 //! relay, would be pulled straight from the host by every member: N-1 uploads
-//! on the host's line while the relay sat idle. Cost is carried only on
-//! moq-lite-06 and later, which two of our apps negotiate with each other. A
-//! relay limited to moq-lite-05 (the production relay today) carries none, and
-//! its routes arrive free, so they win over a priced host link anyway
-//! (`routes.rs` pins both). When that relay is upgraded its routes start
-//! paying one per link, and the price here is what keeps them ahead: it must
-//! stay well above any relay route's length.
+//! on the host's line while the relay sat idle.
 //!
 //! **A host publishes everything on every session.** Its one shared origin is
 //! the bridge between its guests and the rest of the room, and a guest's
@@ -93,16 +89,15 @@
 //! The chosen host goes first in the order our media is offered in, so our
 //! offer moves there the way it moves anywhere, and falls back to the usual
 //! order when we cannot reach it, the host bridging us in from the relay. And
-//! our link to that host is dialled again, free instead of [`HOST_COST`],
-//! because moving offers alone would not move the media: the host bridges
-//! everything to the relay, and the relay's routes would still win at every
-//! viewer, so the media would go through the host and then the relay anyway.
-//! A free modern link beats a moq-lite-05 relay's (`routes.rs` pins it). A
-//! link's price is fixed for the life of its session, hence the redial; the
-//! old session is kept a moment, as an old offer is. **Known limit: links
-//! between hosts are not re-priced**, only links from the members who dial
-//! the chosen host, so a second host still reaches the room through the relay
-//! while it is up.
+//! our link to that host is dialled again as the cheapest link of all, below
+//! the relay's, because moving offers alone would not move the media: the
+//! host bridges everything to the relay, and the relay's routes would still
+//! win at every viewer, so the media would go through the host and then the
+//! relay anyway. A link's price is fixed for the life of its session, hence
+//! the redial; the old session is kept a moment, as an old offer is. **Known
+//! limit: links between hosts are not re-priced**, only links from the
+//! members who dial the chosen host, so a second host still reaches the room
+//! through the relay while it is up.
 //!
 //! **The estimate follows the session carrying our media**, as do the
 //! connection figures in the Network tab and in the report we send: that link
@@ -116,9 +111,10 @@
 //! a new read from our newest group (the attendance loop's grace keeps the
 //! tile). So the same identity is also offered on a second session, the
 //! first other live one in [`pick`]'s order ([`spare`]), at a price
-//! ([`SPARE_COST`]) that keeps it unused while the carrier works. Viewers
-//! then hold a route of the one stream that outlives the carrier, and the
-//! library carries every read across to it in place: about 30 ms on a
+//! (`price::SPARE` more than any carrier's) that keeps it unused while the
+//! carrier works. Viewers then hold a route of the one stream that outlives
+//! the carrier, and the library carries every read across to it in place:
+//! about 30 ms on a
 //! carrier that closes (`routes.rs`, and on two of our relays). When the
 //! carrier goes or the call moves, the spare is promoted by **re-pricing it
 //! in place**, not by withdrawing one offer and making another, and the
@@ -133,34 +129,12 @@
 //! hold it: a chosen backup (from our link, or kept as our own), else a
 //! host. With nothing allowed there is no spare, and a failover to an
 //! announced backup is the path going offline and coming back, as above.
-
-//! How a spare is priced, worked from the ranking (cost first, then length):
-//! a route's cost is what it was offered at plus each link it crosses,
-//! [`HOST_COST`] into and out of a host ([`CHOSEN_COST`] into the one the call
-//! was moved to), one per link through a relay that speaks moq-lite-06, and
-//! nothing at all through one that speaks moq-lite-05, whose routes arrive as
-//! `(0, unknown)` and win on the first figure against any priced route.
 //!
-//! - **Carrier the relay, spare a host.** At the host our spare costs
-//!   `SPARE_COST + 100`; its route through the relay costs 2, or nothing on
-//!   moq-lite-05, so the host reads us through the relay, and forwards only
-//!   that best route to its guests. It also passes the spare up to the relay,
-//!   where it is one hop longer and dearer than our carrier: never pulled.
-//! - **Carrier a host, spare another host** (the relay down). The second host
-//!   has us through the first at 200 and the spare at `SPARE_COST + 100`.
-//! - **Carrier a host the call was moved to, spare the relay.** Only on a
-//!   relay that carries a price: the relay then has us through the host for
-//!   about 2 and the spare at `SPARE_COST + 1`. A moq-lite-05 relay cannot
-//!   carry the price, so it holds no spare: everyone who follows the move
-//!   would still prefer the free host link, but anyone who does not, or who
-//!   reaches only the relay, would pull the spare straight from us, a second
-//!   upload of our media where the host would otherwise have bridged it. The
-//!   spare goes to the next host instead, if there is one.
-//!
-//! So [`SPARE_COST`] has to exceed the dearest real route to us at any node
-//! holding a spare, a few hundred through two hosts. The socket tests below
-//! measure the spare session's upload with everything healthy, on both kinds
-//! of relay.
+//! Every route to our carrier is cheaper than our spare, wherever it is
+//! read: through the relay, through a host bridging two relays, through two
+//! hosts while the relay is down (`price`'s tests work each one out, and the
+//! socket tests below measure the spare session's upload with everything
+//! healthy).
 //!
 //! **A relay that stops answering** without closing still holds the best
 //! route to us at every viewer until something marks it: the library ranks
@@ -190,7 +164,9 @@
 //! still serves, and the library itself already ranks every route through
 //! a draining session last, so reads move to the spare in place before the
 //! relay's deadline. How the session is dialled again meanwhile is
-//! `Restart::Handoff`'s (see `join`).
+//! `Restart::Handoff`'s (see `join`): once, and then held until the relay
+//! closes it. A session our own client moves off the WebSocket fallback is
+//! not draining, though moq-tokio reports both as a migration.
 //!
 //! **A host needs no spare.** It offers its one origin on every session, so
 //! viewers already hold its own media through the relay and directly, under
@@ -220,13 +196,11 @@ use super::super::adapt;
 use super::super::backup::{self, Way};
 use super::super::door;
 use super::super::health;
+use super::super::price::{self, Kind, Role};
 use super::super::quiet::{self, Quiet};
 use super::super::status::{RemoteStatus, Via};
 use super::super::{Metrics, PeerStats};
 use super::{Abort, Keyframes, Peer, TURNED_AWAY, ending, is_refusal, redacted};
-
-/// What pulling through a host costs, against one per link through a relay.
-pub(super) const HOST_COST: u64 = 100;
 
 /// How long a better session must stay up before our media moves back to it.
 pub(super) const HOLD: Duration = Duration::from_secs(2);
@@ -239,24 +213,6 @@ pub(super) const REST: Duration = Duration::from_secs(15);
 /// the new one to be announced, after which the viewer's subscription moves
 /// across rather than ending.
 const MOVE_OVERLAP: Duration = Duration::from_secs(1);
-
-/// What pulling through the host the call has been moved to costs: the
-/// least a link can, so its routes beat the relay's.
-///
-/// One, not nothing: moq-lite-07 refuses a free link, failing the dial
-/// (pinned in `routes.rs`), so at nothing no host the call moved to could be
-/// dialled at all. The order is kept as far as worked out by hand, not
-/// measured: through the chosen host about 2 (a priced link each way in)
-/// against 3 through the relay, which has us only through that host or at
-/// the spare's price. This is only what lets the dial happen; how links
-/// should be ranked is a design of its own, not done here.
-const CHOSEN_COST: u64 = 1;
-
-/// What a spare offer is offered at, on top of the links it crosses: far
-/// above any real route to us, a few hundred at most through two hosts, so
-/// nobody pulls through it while anything else reaches us, and far below the
-/// library's ceiling, which marks a route that is going away.
-pub(super) const SPARE_COST: u64 = 10_000;
 
 /// How often the set looks at its timers and at whether we still host.
 const TICK: Duration = Duration::from_millis(250);
@@ -927,6 +883,11 @@ impl Offer {
     fn reprice(&self, price: u64) {
         self.pricing.send_replace(price);
     }
+
+    /// What everything is offered at now.
+    fn price(&self) -> u64 {
+        *self.pricing.borrow()
+    }
 }
 
 /// How long a session that has never been up waits before it is dialled
@@ -951,29 +912,12 @@ pub(super) fn first_dial_again(joined: bool, attempts: u32, since: Duration, bud
     (since + wait <= budget).then_some(wait)
 }
 
-/// What one offer of ours is for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Role {
-    /// It carries our media.
-    Carrier,
-    /// It waits, priced out of use, for the carrier to go.
-    Spare,
-}
-
-impl Role {
-    fn price(self) -> u64 {
-        match self {
-            Role::Carrier => 0,
-            Role::Spare => SPARE_COST,
-        }
-    }
-}
-
 /// What one session reports to the set.
 #[derive(Debug)]
 enum Event {
-    /// Up, and whether it carries a route's price ([`carries_price`]).
-    Live { priced: bool },
+    /// Up, and whether it carries a route's price ([`carries_price`]), over
+    /// `transport`.
+    Live { priced: bool, transport: moq_tokio::Transport },
     /// Its far side said it is going away, and it serves on until then.
     Draining,
     Down,
@@ -1091,8 +1035,15 @@ struct Member {
     /// Whether the log has said its host has a new door, while its session
     /// keeps the old one.
     door_noted: bool,
-    /// Whether its session was dialled free, to the host the call is on.
+    /// Whether its session was dialled as the host the call is on.
     free: bool,
+    /// The way in its session was dialled as, which its link and our offer
+    /// on it are priced by (`price`). `None` until first dialled.
+    kind: Option<Kind>,
+    /// What its session's transport is, once up: a WebSocket session is not
+    /// judged quiet, since nothing on it is guaranteed to arrive every
+    /// second and its received count was seen not to move at all.
+    transport: Option<moq_tokio::Transport>,
     /// Its session's last few seconds, for judging its node. Measured only.
     health: health::Window,
     /// When it was first dialled, from which a first dial's retries are
@@ -1122,6 +1073,8 @@ impl Member {
             retired: None,
             door_noted: false,
             free: false,
+            kind: None,
+            transport: None,
             health: health::Window::default(),
             born: Instant::now(),
             first_dials: 0,
@@ -1184,7 +1137,7 @@ fn reconcile(
     new: &dyn Fn(Target) -> Member,
     quiet: &mut Quiet,
     call_host: Option<&str>,
-    dial: &mut dyn FnMut(usize, &Member, bool) -> Session,
+    dial: &mut dyn FnMut(usize, &Member) -> Session,
 ) -> bool {
     hosts.settle(now);
     for id in members
@@ -1208,7 +1161,8 @@ fn reconcile(
     let kept = kept(&ids, &working);
     let want: Vec<Target> = wanted.iter().filter(|target| target.host().is_some_and(|id| kept.iter().any(|kept| kept == id))).cloned().collect();
     let mut changed = false;
-    for (index, member) in members.iter_mut().enumerate() {
+    for index in 0..members.len() {
+        let member = &mut members[index];
         if member.state == State::Retired {
             continue;
         }
@@ -1246,8 +1200,7 @@ fn reconcile(
                 member.error = None;
                 member.redialled = false;
                 member.door_noted = false;
-                member.free = call_host == Some(id.as_str());
-                member.session = Some(dial(index, member, member.free));
+                redial(members, index, call_host == Some(id.as_str()), dial);
             }
         }
     }
@@ -1260,8 +1213,8 @@ fn reconcile(
         }
         let mut member = new(target);
         // At its price from the start when the call is already on it, rather
-        // than dialled at the usual price and again, free, a pass later.
-        member.free = call_host.is_some() && member.target.host() == call_host;
+        // than dialled at the usual price and again, as chosen, a pass later.
+        let chosen = call_host.is_some() && member.target.host() == call_host;
         let index = match members.iter().position(|slot| slot.free(now)) {
             Some(at) => {
                 member.generation = members[at].generation + 1;
@@ -1270,15 +1223,15 @@ fn reconcile(
             None => members.len(),
         };
         tracing::info!("dialling {}, heard of during the call", spoken(&member));
-        member.session = Some(dial(index, &member, member.free));
-        // A slot new to this host: its history, or our guests' when it is
-        // one past the end, is not this session's.
-        quiet.forget(index);
         if index == members.len() {
             members.push(member);
         } else {
             members[index] = member;
         }
+        redial(members, index, chosen, dial);
+        // A slot new to this host: its history, or our guests' when it is
+        // one past the end, is not this session's.
+        quiet.forget(index);
         changed = true;
     }
     changed
@@ -1297,12 +1250,13 @@ fn reconcile_backups(
     now: Instant,
     new: &dyn Fn(Target) -> Member,
     quiet: &mut Quiet,
-    dial: &mut dyn FnMut(usize, &Member, bool) -> Session,
+    dial: &mut dyn FnMut(usize, &Member) -> Session,
 ) -> bool {
     backups.settle(now);
     let want: Vec<Target> = backups.want().into_iter().cloned().collect();
     let mut changed = false;
-    for (index, member) in members.iter_mut().enumerate() {
+    for index in 0..members.len() {
+        let member = &mut members[index];
         if member.state == State::Retired || !matches!(member.target.way, Way::Backup(_)) {
             continue;
         }
@@ -1329,7 +1283,7 @@ fn reconcile_backups(
                 member.error = None;
                 member.redialled = false;
                 member.door_noted = false;
-                member.session = Some(dial(index, member, false));
+                redial(members, index, false, dial);
             }
         }
     }
@@ -1351,15 +1305,15 @@ fn reconcile_backups(
         // Neutral on purpose: the set arrives whole from the interface, which
         // alone knows whether a backup was added on the tab or announced.
         tracing::info!("dialling {}", spoken(&member));
-        member.session = Some(dial(index, &member, false));
-        // A slot new to this relay: what it heard before is not this
-        // session's.
-        quiet.forget(index);
         if index == members.len() {
             members.push(member);
         } else {
             members[index] = member;
         }
+        redial(members, index, false, dial);
+        // A slot new to this relay: what it heard before is not this
+        // session's.
+        quiet.forget(index);
         changed = true;
     }
     changed
@@ -1434,6 +1388,9 @@ struct Session {
     /// clone of its `Connecting`, which shares the one dial.
     connection: moq_tokio::Connecting,
     bandwidth: moq_net::bandwidth::Consumer,
+    /// Its receive estimate, for its node's health. Holding it is also what
+    /// makes the session sample its transport for it.
+    down: moq_net::bandwidth::Consumer,
     monitor: moq_tokio::connection::Monitor,
     /// This session as a way into the room, for as long as it is dialled.
     _entered: super::super::arrival::Entered,
@@ -1485,7 +1442,7 @@ pub(super) fn join(args: Join) -> Peer {
         let inbound = inbound.clone();
         let outbound = outbound.clone();
         let ways = ways.clone();
-        move |index: usize, member: &Member, chosen: bool| -> Session {
+        move |index: usize, member: &Member| -> Session {
             // **Wait out a restart rather than redial into it.** A relay that
             // says it is going away without naming anywhere else is the one
             // process at that address shutting down: dialling it again at
@@ -1493,15 +1450,17 @@ pub(super) fn join(args: Join) -> Peer {
             // to another session meanwhile (see `Event::Draining`), and the
             // relay is dialled again as after any drop once it has closed.
             // moq-tokio no longer has a way to wait the restart out. Its
-            // nearest is `Handoff`: one redial, serving on the drained
-            // session meanwhile, then reconnecting as after any drop. How
-            // that meets a relay shutting down has not been tried.
-            let mut client = client.clone().with_restart(moq_tokio::Restart::Handoff);
-            // A backup is a relay: its links are priced as the main
-            // relay's are, by the library, one per link.
-            if member.target.host().is_some() {
-                client = client.with_cost(if chosen { CHOSEN_COST } else { HOST_COST });
-            }
+            // nearest is `Handoff`: one redial, which a draining relay admits
+            // and sends a GOAWAY at once, after which the client serves on
+            // that session until the relay closes it at its deadline, then
+            // reconnects as after any drop. Against our relay: one session
+            // more per drain, where the default (`Redial`) dialled it again
+            // on every GOAWAY, about once a second to the deadline
+            // (`routes.rs` pins both).
+            let client = client
+                .clone()
+                .with_restart(moq_tokio::Restart::Handoff)
+                .with_cost(price::link(member.kind.unwrap_or(Kind::Main)));
             let client = match &member.gate {
                 Some(gate) => client.with_publisher(&gate.origin),
                 None => client.with_publisher(&outbound),
@@ -1517,6 +1476,7 @@ pub(super) fn join(args: Join) -> Peer {
             let entered = ways.enter(connection.peer_node(), member.target.way.clone());
             let handle = connection.clone();
             let bandwidth = connection.send_bandwidth();
+            let down = connection.recv_bandwidth();
             let monitor = connection.monitor();
             let events = events.clone();
             let generation = member.generation;
@@ -1562,20 +1522,36 @@ pub(super) fn join(args: Join) -> Peer {
                         revision = observed.revision;
                         (observed.connects, observed.phase)
                     }) {
-                        Ok((connects, moq_tokio::connection::Phase::Connected { version, .. })) => {
-                            tracing::info!("session to {label} up, speaking {version}");
+                        Ok((connects, moq_tokio::connection::Phase::Connected { version, transport, .. })) => {
+                            // Once per session: a reconnect may land on
+                            // another transport.
+                            tracing::info!("session to {label} up over {transport}, speaking {version}");
                             let priced = carries_price(version);
                             // Established by now, so this resolves at once.
                             going = connection.clone().await.ok().and_then(|live| live.draining());
                             if returns.connected(connects) {
                                 say(Event::Down);
                             }
-                            say(Event::Live { priced });
+                            say(Event::Live { priced, transport });
                         }
-                        Ok((_, moq_tokio::connection::Phase::Migrating { .. })) => {
-                            going = None;
+                        // A migration is either the far side going away
+                        // (its GOAWAY, which the watcher above may not have
+                        // seen yet) or our own client moving a session off
+                        // the WebSocket fallback once QUIC gets through,
+                        // make before break, to the same place. Only the
+                        // first is the relay draining; the second, said as
+                        // draining, moved our media off and back for a
+                        // change of transport (seen).
+                        Ok((_, moq_tokio::connection::Phase::Migrating { transport, .. })) => {
+                            let told = going
+                                .take()
+                                .is_some_and(|going| matches!(going.poll(&kio::Waiter::noop()), std::task::Poll::Ready(Ok(_))));
                             returns.left();
-                            say(Event::Draining);
+                            if told {
+                                say(Event::Draining);
+                            } else {
+                                tracing::info!("moving the session to {label} off {transport}");
+                            }
                         }
                         Ok((_, moq_tokio::connection::Phase::Disconnected { .. })) => {
                             going = None;
@@ -1595,6 +1571,7 @@ pub(super) fn join(args: Join) -> Peer {
                 _running: running,
                 connection: handle,
                 bandwidth,
+                down,
                 monitor,
                 _entered: entered,
             }
@@ -1615,9 +1592,10 @@ pub(super) fn join(args: Join) -> Peer {
     // Where the call is said to be as we join, so its host is dialled at its
     // price from the start rather than dialled twice.
     let mut chosen = chosen_member(&members, &local);
-    for (index, member) in members.iter_mut().enumerate() {
-        member.free = chosen == Some(index);
-        member.session = Some(dial(index, member, member.free));
+    // A dialling pass: `dial` is shared, and `redial` wants it mutable.
+    let mut dial = dial;
+    for index in 0..members.len() {
+        redial(&mut members, index, chosen == Some(index), &mut dial);
     }
     if let Some(every) = bounce {
         tracing::info!("bouncing every {}s between the relay and {hosts} hosts", every.as_secs());
@@ -1656,12 +1634,14 @@ pub(super) fn join(args: Join) -> Peer {
                         let member = &mut members[index];
                         let name = |member: &Member| named(member, &relay_label);
                         match event {
-                            Event::Live { priced } if std::mem::take(&mut member.redialled) && member.state.live() => {
+                            Event::Live { priced, transport } if std::mem::take(&mut member.redialled) && member.state.live() => {
                                 member.priced = priced;
+                                member.transport = Some(transport);
                                 tracing::info!("{} answered at its new price", name(member));
                             }
-                            Event::Live { priced } => {
+                            Event::Live { priced, transport } => {
                                 member.priced = priced;
+                                member.transport = Some(transport);
                                 quiet.forget(index);
                                 member.health.clear();
                                 if !priced && member.gate.is_some() && !hosting {
@@ -1763,15 +1743,11 @@ pub(super) fn join(args: Join) -> Peer {
                 // to each one wanted and to no other.
                 let call_host = local.call_host();
                 let new = |target| Member::new(target, hosting, &outbound);
-                if reconcile(&mut members, &mut hosts_wanted, Instant::now(), &new, &mut quiet, call_host.as_deref(), &mut |index, member, chosen| {
-                    dial(index, member, chosen)
-                }) {
+                if reconcile(&mut members, &mut hosts_wanted, Instant::now(), &new, &mut quiet, call_host.as_deref(), &mut dial) {
                     local.set_gates(gates(&members));
                 }
                 // The backup relays added or removed since, the same way.
-                if reconcile_backups(&mut members, &mut backups_wanted, Instant::now(), &new, &mut quiet, &mut |index, member, chosen| {
-                    dial(index, member, chosen)
-                }) {
+                if reconcile_backups(&mut members, &mut backups_wanted, Instant::now(), &new, &mut quiet, &mut dial) {
                     local.set_gates(gates(&members));
                 }
                 local.set_backup_reach(
@@ -1795,24 +1771,23 @@ pub(super) fn join(args: Join) -> Peer {
 
                 // A first dial that failed with nothing else up, when its wait
                 // is over (`first_dial_again`).
-                for (index, member) in members.iter_mut().enumerate() {
+                for index in 0..members.len() {
+                    let member = &mut members[index];
                     if member.state == State::Redialling && member.retry_at.is_some_and(|at| now >= at) {
                         member.retry_at = None;
                         member.state = State::Dialing;
-                        member.free = chosen == Some(index);
-                        member.session = Some(dial(index, member, member.free));
+                        redial(&mut members, index, chosen == Some(index), &mut dial);
                     }
                 }
 
                 // A session that gave up is dialled again while the call goes
                 // on somewhere, so a relay that comes back is found.
                 let going = serving || states.iter().any(|state| state.up());
-                for (index, member) in members.iter_mut().enumerate() {
-                    if let State::Resting(until) = member.state {
+                for index in 0..members.len() {
+                    if let State::Resting(until) = members[index].state {
                         if going && now >= until {
-                            member.state = State::Dialing;
-                            member.free = chosen == Some(index);
-                            member.session = Some(dial(index, member, member.free));
+                            members[index].state = State::Dialing;
+                            redial(&mut members, index, chosen == Some(index), &mut dial);
                         }
                     }
                 }
@@ -1830,10 +1805,12 @@ pub(super) fn join(args: Join) -> Peer {
                             let stats = session.monitor.stats();
                             let bytes = stats.as_ref().and_then(|stats| stats.bytes_received);
                             // Only a relay (main or backup) is judged; a host
-                            // is evidence.
-                            quiet.observe(index, bytes, member.limit, member.target.relay_like(), now);
+                            // is evidence. And only over QUIC, whose pings
+                            // every second the limits are set against.
+                            let judged = member.target.relay_like() && quiet::judged(member.transport);
+                            quiet.observe(index, bytes, member.limit, judged, now);
                             if let Some(stats) = stats.filter(|_| member.health.due(now)) {
-                                member.health.push(now, health::Sample::of(&stats));
+                                member.health.push(now, health::Sample::of(&stats, session.down.peek()));
                             }
                         }
                         _ => {
@@ -1911,27 +1888,28 @@ pub(super) fn join(args: Join) -> Peer {
                 }
 
                 // The call moved: the host it left is dialled again at the
-                // usual price and the one it went to free. A session that is
-                // not up keeps none to replace; its next dial reads the price.
+                // usual price and the one it went to as the chosen host. A
+                // session that is not up keeps none to replace; its next dial
+                // reads the price.
                 let now_chosen = chosen_member(&members, &local);
                 if now_chosen != chosen {
                     for index in [chosen, now_chosen].into_iter().flatten() {
                         let free = now_chosen == Some(index);
-                        let member = &mut members[index];
                         // Not up to redial, or dialled at this price already.
-                        if member.session.is_none() || member.free == free {
+                        if members[index].session.is_none() || members[index].free == free {
                             continue;
                         }
-                        let id = member.target.host().unwrap_or_default().to_string();
+                        let id = members[index].target.host().unwrap_or_default().to_string();
                         if free {
-                            tracing::info!("the call is on host {id}; dialling it again, free");
+                            tracing::info!("the call is on host {id}; dialling it again at the price of the host the call is on");
                         } else {
                             tracing::info!("the call left host {id}; dialling it again at the usual price");
                         }
-                        member.free = free;
-                        let fresh = dial(index, member, free);
+                        let old = members[index].session.take();
+                        redial(&mut members, index, free, &mut dial);
+                        let member = &mut members[index];
                         member.redialled = member.state.live();
-                        if let Some(old) = member.session.replace(fresh) {
+                        if let Some(old) = old {
                             // Kept a moment, as an old offer is, so what is
                             // pulled through it moves to the new session.
                             tokio::spawn(async move {
@@ -2049,8 +2027,8 @@ pub(super) fn join(args: Join) -> Peer {
     }
 }
 
-/// Puts each session's offer where it should be: the carrier's at no price,
-/// the spare's at [`SPARE_COST`], the rest withdrawn. Whether any offer
+/// Puts each session's offer where it should be, at its way's price as the
+/// carrier or the spare (`price::offer`), the rest withdrawn. Whether any offer
 /// changed.
 ///
 /// **Make before break, and re-price rather than withdraw.** A session that
@@ -2077,14 +2055,24 @@ fn arrange(
             None
         };
         let had = member.offer.as_ref().map(|(_, role)| *role);
+        let kind = member.kind.unwrap_or(Kind::Main);
         if want == had {
+            // The same role at another price: the session was dialled again
+            // as another kind of way (the call moved to or off its host).
+            if let (Some((offer, role)), Some(_)) = (&member.offer, want) {
+                let price = price::offer(kind, *role);
+                if offer.price() != price {
+                    offer.reprice(price);
+                    changed = true;
+                }
+            }
             continue;
         }
         let name = named(member, relay);
         match (had, want) {
             (None, Some(role)) => {
                 let Some(gate) = &member.gate else { continue };
-                member.offer = Some((gate.offer(outbound, me, role.price()), role));
+                member.offer = Some((gate.offer(outbound, me, price::offer(kind, role)), role));
                 changed = true;
                 if role == Role::Spare {
                     tracing::info!("a spare offer on {name}");
@@ -2092,7 +2080,7 @@ fn arrange(
             }
             (Some(_), Some(role)) => {
                 if let Some((offer, held)) = member.offer.as_mut() {
-                    offer.reprice(role.price());
+                    offer.reprice(price::offer(kind, role));
                     *held = role;
                 }
                 changed = true;
@@ -2126,6 +2114,44 @@ fn chosen_member(members: &[Member], local: &PeerStats) -> Option<usize> {
     members
         .iter()
         .position(|member| member.state != State::Retired && member.target.host() == Some(host.as_str()))
+}
+
+/// The way in `members[index]` is for its next dial, `chosen` when it is
+/// the host the call has been moved to: its place among the ways of its kind
+/// still held, past any step another of them was dialled at, so no two are
+/// ever priced alike (`price`).
+fn kind_of(members: &[Member], index: usize, chosen: bool) -> Kind {
+    let way = &members[index].target.way;
+    let alike = |other: &Way| matches!((way, other), (Way::Backup(_), Way::Backup(_)) | (Way::Host(_), Way::Host(_)));
+    let others = || {
+        members
+            .iter()
+            .enumerate()
+            .filter(move |(at, member)| *at != index && member.state != State::Retired && alike(&member.target.way))
+            .map(|(_, member)| member)
+    };
+    let place = others().filter(|member| member.target.way < *way).count();
+    let taken: Vec<u64> = others()
+        .filter_map(|member| match member.kind {
+            Some(Kind::Backup(step) | Kind::Host(step)) => Some(step),
+            _ => None,
+        })
+        .collect();
+    match way {
+        Way::Main => Kind::Main,
+        Way::Host(_) if chosen => Kind::Chosen,
+        Way::Backup(_) => Kind::Backup(price::step(place, &taken)),
+        Way::Host(_) => Kind::Host(price::step(place, &taken)),
+    }
+}
+
+/// Dials `members[index]` afresh as the way in it now is.
+fn redial(members: &mut [Member], index: usize, chosen: bool, dial: &mut dyn FnMut(usize, &Member) -> Session) {
+    let kind = kind_of(members, index, chosen);
+    let member = &mut members[index];
+    member.free = chosen;
+    member.kind = Some(kind);
+    member.session = Some(dial(index, member));
 }
 
 /// Our gates' hops, said in our `routes.json`, so whoever reads it can tell
@@ -2222,6 +2248,32 @@ mod tests {
 
     fn hosts_of(targets: &[Target]) -> Vec<Option<String>> {
         targets.iter().map(|target| target.host().map(|id| id[..1].to_string())).collect()
+    }
+
+    /// Every way a join holds is priced apart, in the order everyone shares,
+    /// and a host heard of later never takes a step another live host holds.
+    #[tokio::test]
+    async fn every_way_is_priced_apart_and_in_order() {
+        let outbound = crate::net::testing::relaying();
+        let backup = |n: u16| Target::backup(format!("https://b{n}.example:443/team").parse().unwrap());
+        let host = |c: char| target(&relay(), &known(c)).expect("a door");
+        let mut members: Vec<Member> = targets(&relay(), &[backup(2).url, backup(1).url], &[known('c'), known('a')], &id('m'), false)
+            .into_iter()
+            .map(|target| Member::new(target, false, &outbound))
+            .collect();
+        for index in 0..members.len() {
+            let kind = kind_of(&members, index, false);
+            members[index].kind = Some(kind);
+        }
+        let kinds: Vec<Kind> = members.iter().map(|member| member.kind.unwrap()).collect();
+        assert_eq!(kinds, [Kind::Main, Kind::Backup(0), Kind::Backup(1), Kind::Host(0), Kind::Host(1)]);
+        let links: Vec<u64> = kinds.iter().map(|&kind| price::link(kind)).collect();
+        assert!(links.windows(2).all(|pair| pair[0] < pair[1]), "{links:?}");
+        // The call moved to host c: it is the chosen way, cheapest of all.
+        assert_eq!(kind_of(&members, 4, true), Kind::Chosen);
+        // Host b, heard of now, sorts between a and c, whose steps are taken.
+        members.push(Member::new(host('b'), false, &outbound));
+        assert_eq!(kind_of(&members, 5, false), Kind::Host(2));
     }
 
     #[test]
@@ -3110,6 +3162,57 @@ mod socket_tests {
         assert!(m.ended.try_recv().is_err(), "the join ended with a first dial");
     }
 
+    /// A backup at an address that answers nothing at all (no refusal
+    /// either, as a machine that is off or a firewall that drops): the join
+    /// goes on through the main relay from the start, says the relay and no
+    /// backup, shows the backup as dialling and then retrying, never ends
+    /// because of it, and tries it again after each rest, not in a loop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_that_answers_nothing_neither_holds_up_nor_ends_the_join_and_is_tried_on_its_rest() {
+        let relay = Meeting::start().await;
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        // Each attempt is a QUIC connection of its own: count the distinct
+        // connection ids its Initial packets carry. Retransmits repeat one.
+        let attempts = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<Vec<u8>>::new()));
+        let counted = attempts.clone();
+        let _listening = Abort(tokio::spawn(async move {
+            let mut packet = [0u8; 2048];
+            while let Ok((len, _)) = silent.recv_from(&mut packet).await {
+                let long_initial = len > 6 && packet[0] & 0xb0 == 0x80;
+                let id_len = usize::from(packet[5]);
+                if long_initial && 6 + id_len <= len {
+                    counted.lock().unwrap().insert(packet[6..6 + id_len].to_vec());
+                }
+            }
+        }));
+        let backup: url::Url = format!("moqt://127.0.0.1:{port}/team").parse().unwrap();
+        let mut config = moq_tokio::client::Config::default();
+        crypto();
+        config.connect.bind = Some(LOOPBACK);
+        config.connect.tls.insecure = Some(true);
+        config.connect.backoff.timeout = Some(GIVE_UP.into());
+        config.connect.timeout = Some(Duration::from_secs(2).into());
+        config.quic.ping_interval = Some(quiet::KEEP_ALIVE.into());
+        let local = Arc::new(PeerStats::default());
+        let started = Instant::now();
+        let mut m = member_as("m", vec![relay_at(relay.url()), backup_at(backup.clone())], config.init().unwrap(), local.clone());
+        becomes(&relay.origin, &camera_path("m"), true).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "the dead backup held the join up: {:?}", started.elapsed());
+        assert_eq!(next_via(&mut m).await, Via { relay: true, backups: 0, hosts: 0, hosting: false });
+        let tag = backup::tag(&backup::identity(&backup));
+        assert_eq!(local.backup_reach().get(&tag), Some(&backup::Reach::Dialling));
+        // Past its first dial's deadline: resting until it is tried again.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(local.backup_reach().get(&tag), Some(&backup::Reach::Retrying));
+        // Past one rest and the next dial.
+        tokio::time::sleep(REST + Duration::from_secs(1)).await;
+        assert!(m.ended.try_recv().is_err(), "the join ended");
+        assert!(heard_within(&relay.origin, &camera_path("m"), Duration::from_millis(200)).await);
+        let tried = attempts.lock().unwrap().len();
+        assert_eq!(tried, 2, "dialled {tried} times in {:?}", started.elapsed());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_is_down_at_join_does_not_hold_up_a_host() {
         let host = Meeting::start().await;
@@ -3164,8 +3267,8 @@ mod socket_tests {
         becomes(&host.origin, &camera_path("m"), true).await;
         let carried = route_within(&relay.origin, &camera_path("m")).await.expect("m on the relay");
         let spare = route_within(&host.origin, &camera_path("m")).await.expect("m on the host");
-        assert!(carried.cost().value() < HOST_COST, "{carried:?}");
-        assert!(spare.cost().value() >= SPARE_COST + HOST_COST, "{spare:?}");
+        assert!(carried.cost().value() < price::HOST_LINK, "{carried:?}");
+        assert!(spare.cost().value() >= price::SPARE + price::HOST_LINK, "{spare:?}");
     }
 
     /// A refused session is dropped rather than redialled for the whole
@@ -3195,8 +3298,8 @@ mod socket_tests {
 
     /// A host the call was moved to, reached over our peer-to-peer endpoint
     /// (on loopback, no rendezvous), carries our media: its link is priced
-    /// at `CHOSEN_COST`, which moq-lite-07 accepts where it refused nothing,
-    /// and our camera reaches it straight, below any host's price.
+    /// as the chosen host's (`price`), the cheapest moq-lite-07 accepts, and
+    /// our camera reaches it straight, below any host's price.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_host_the_call_moved_to_is_dialled_peer_to_peer_and_carries_us() {
         use super::super::super::p2p::{P2p, Setup};
@@ -3249,7 +3352,7 @@ mod socket_tests {
         let mut seen = None;
         while started.elapsed() < HOLD + WITHIN {
             seen = route_within(&shared, &camera_path("m")).await;
-            if seen.as_ref().is_some_and(|route| route.cost().value() < HOST_COST) {
+            if seen.as_ref().is_some_and(|route| route.cost().value() < price::HOST_LINK) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3283,6 +3386,38 @@ mod socket_tests {
         tokio::time::sleep(Duration::from_millis(800)).await;
         routed(&m.inbound, &camera_path("h"), Through::Relay, "m reaches the host's camera straight from it").await;
         drop(camera);
+    }
+
+    /// Deliberate: a member carried on the main relay, with its spare on a
+    /// backup, reaches a viewer who holds only the backup through a host
+    /// bridging the two, not through its own spare. The route the viewer
+    /// reads costs a few links, nowhere near a spare's price, so the spare
+    /// stays a spare while the carrier lives (`price`'s module doc says why).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_bridging_two_relays_carries_a_member_to_the_far_one_and_its_spare_stays_unused() {
+        let main = Meeting::start().await;
+        let far = Meeting::start().await;
+        let _m = member("m", vec![relay_at(main.url()), backup_at(far.url())]);
+        becomes(&main.origin, &camera_path("m"), true).await;
+        // The spare is on the far relay before anything bridges.
+        let spare = route_within(&far.origin, &camera_path("m")).await;
+        assert!(spare.as_ref().is_some_and(|route| route.cost().value() >= price::SPARE), "{spare:?}");
+        let _bridge = bridge(&[main.port, far.port]);
+        let v = member("v", vec![relay_at(far.url())]);
+        let deadline = Instant::now() + WITHIN;
+        let mut seen = None;
+        while Instant::now() < deadline {
+            seen = route_within(&v.inbound, &camera_path("m")).await.or(seen);
+            if seen.as_ref().is_some_and(|route| route.available() && route.cost().value() < price::HOST_LINK) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(seen.as_ref().is_some_and(|route| route.cost().value() < price::HOST_LINK), "never through the bridge: {seen:?}");
+        // And it stays there.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let later = route_within(&v.inbound, &camera_path("m")).await;
+        assert!(later.as_ref().is_some_and(|route| route.cost().value() < price::HOST_LINK), "{later:?}");
     }
 
     /// The direction that went wrong: a host serving a member while the relay
@@ -3330,7 +3465,7 @@ mod socket_tests {
     /// Which way a route comes, told by its price alone: a route no longer
     /// names its hops. Through relays every link costs one, so a route
     /// through the relay is the carrier's few; through a host the member's
-    /// link into it alone is [`HOST_COST`]; a spare costs [`SPARE_COST`]
+    /// link into it alone is [`price::HOST_LINK`]; a spare costs [`price::SPARE`]
     /// more. A link to the host the call was moved to is priced like a
     /// relay's, so this cannot tell that host from the relay.
     #[derive(Clone, Copy, Debug)]
@@ -3344,8 +3479,8 @@ mod socket_tests {
             let cost = route.cost().value();
             route.available()
                 && match self {
-                    Through::Relay => cost < HOST_COST,
-                    Through::Host => (HOST_COST..SPARE_COST).contains(&cost),
+                    Through::Relay => cost < price::HOST_LINK,
+                    Through::Host => (price::HOST_LINK..price::SPARE).contains(&cost),
                 }
         }
     }
@@ -3387,16 +3522,14 @@ mod socket_tests {
         Abort(tokio::spawn(async move { while announced.next().await.is_some() {} }))
     }
 
-    /// A host bridging to a relay that speaks moq-lite-05, as the production
-    /// one does, with a member and a viewer dialling both. Moving the call to
-    /// the host moves the media too: the viewer gets the member, and the
-    /// host's own camera, through the host rather than through the relay,
-    /// which every route the host bridges would otherwise still prefer. And
-    /// back again.
+    /// A host bridging to the relay, with a member and a viewer dialling
+    /// both. Moving the call to the host moves the media too: the viewer
+    /// gets the member, and the host's own camera, through the host rather
+    /// than through the relay, which every route the host bridges would
+    /// otherwise still prefer. And back again.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "rests on the chosen host's price, which is being redone"]
     async fn a_call_moved_to_a_host_goes_through_it_and_back() {
-        let relay = Meeting::older().await;
+        let relay = Meeting::start().await;
         let shared = crate::net::testing::relaying();
         let camera_route = shared.route(camera_path("h"), moq_net::origin::RouteOptions::hidden()).unwrap();
         let camera = camera_route.broadcast().clone();
@@ -4238,6 +4371,7 @@ mod socket_tests {
                 w.to(host, &format!("the call never moved, round {round}")).await;
                 w.arrivals.more(30, &format!("video stopped after a move, round {round}")).await;
                 let gap = w.arrivals.longest_gap(moved);
+                eprintln!("moved to the {}, round {round}: longest gap {gap:?}", if host { "host" } else { "relay" });
                 assert!(gap < SWITCH, "video was gone {gap:?} moving to the {}, round {round}", if host { "host" } else { "relay" });
             }
         }
@@ -4349,7 +4483,7 @@ mod socket_tests {
             .with_subscriber(inbound.clone())
             .connect(room.relay.url());
         let _to_host = client()
-            .with_cost(HOST_COST)
+            .with_cost(price::HOST_LINK)
             .with_publisher(nothing.consume())
             .with_subscriber(inbound.clone())
             .connect(room.host.url());
@@ -4402,7 +4536,7 @@ mod socket_tests {
         let _m = joined("m", vec![relay_at(relay.url()), host_at('a', host.url())], client(), local, outbound.clone());
         routed(&relay.origin, &camera_path("m"), Through::Relay, "m never carried on the relay").await;
         let spare = route_within(&host.origin, &camera_path("m")).await.expect("no spare on the host");
-        assert!(spare.cost().value() >= SPARE_COST, "{spare:?}");
+        assert!(spare.cost().value() >= price::SPARE, "{spare:?}");
         for (path, route) in [(camera_path("m"), &camera), (super::super::control_path("m"), &control)] {
             let (carried, spared) = (identity_at(&relay.origin, &path).await, identity_at(&host.origin, &path).await);
             assert_eq!(carried, spared, "{path}: the carrier and the spare are two streams");
@@ -5718,6 +5852,7 @@ mod socket_tests {
         Session {
             _running: Abort(tokio::spawn(std::future::pending())),
             bandwidth: connection.send_bandwidth(),
+            down: connection.recv_bandwidth(),
             monitor: connection.monitor(),
             _entered: Arc::new(super::super::super::arrival::Ways::default()).enter(connection.peer_node(), Way::Main),
             connection,
@@ -5737,7 +5872,7 @@ mod socket_tests {
         let mut hosts = Hosts::default();
         let mut quiet = Quiet::default();
         let dials = std::cell::Cell::new(0usize);
-        let mut dial = |_: usize, _: &super::Member, _: bool| {
+        let mut dial = |_: usize, _: &super::Member| {
             dials.set(dials.get() + 1);
             nowhere(&down)
         };
@@ -5819,7 +5954,7 @@ mod socket_tests {
         let mut backups = Backups::new(members.iter().map(|member| member.target.clone()));
         let mut quiet = Quiet::default();
         let dials = std::cell::Cell::new(0usize);
-        let mut dial = |_: usize, _: &super::Member, _: bool| {
+        let mut dial = |_: usize, _: &super::Member| {
             dials.set(dials.get() + 1);
             nowhere(&down)
         };
@@ -5930,8 +6065,8 @@ mod socket_tests {
         assert_eq!(on_m.sending(), Some(Sending::Host(id('e'))));
     }
 
-    /// A host heard of after the call was moved to it: dialled once, free,
-    /// not at the usual price and then again.
+    /// A host heard of after the call was moved to it: dialled once, as the
+    /// chosen host, not at the usual price and then again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_host_heard_of_after_the_call_moved_to_it_is_dialled_once() {
         let room = bridged().await;
@@ -6101,6 +6236,15 @@ mod socket_tests {
         fn signal(&self, signal: &str) {
             let _ = std::process::Command::new("kill").args([signal, &self.child.id().to_string()]).status();
         }
+    }
+
+    /// How many sessions our relay on `port` admitted after it began to
+    /// drain, read from its log.
+    fn admitted_while_draining(port: u16) -> usize {
+        let log = std::env::temp_dir().join(format!("vdr-test-relay-{port}")).join("relay.log");
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let Some(drain) = text.rfind("shutdown signal received") else { return 0 };
+        text[drain..].matches("session accepted").count()
     }
 
     impl Drop for Process {
@@ -6622,7 +6766,7 @@ mod socket_tests {
     /// A member at the library's level: its own numbered camera, and a
     /// session per relay into one inbound origin. A relay given a price is
     /// offered our camera through a gate of its own at that price, as the
-    /// join offers its carrier (0) and its spare ([`SPARE_COST`]); one with
+    /// join offers its carrier (0) and its spare ([`price::SPARE`]); one with
     /// `None` is only listened on.
     struct Node {
         inbound: moq_net::origin::Producer,
@@ -6854,7 +6998,7 @@ mod socket_tests {
             eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
             return;
         };
-        let m = node("m", &[(pa, Some(0)), (pb, Some(SPARE_COST))]);
+        let m = node("m", &[(pa, Some(0)), (pb, Some(price::SPARE))]);
         let v = node("v", &[(pa, None), (pb, None)]);
         let (_watching, heard) = announcements(&v.inbound, &camera_path("m"));
         let (_reading, tally) = tally(&v.inbound, "m");
@@ -6946,7 +7090,7 @@ mod socket_tests {
     }
 
     /// The call's own join with the second relay given to it as a host would
-    /// be (`HOST_COST`, ranked after the relay, never judged quiet): a
+    /// be (`price::HOST_LINK`, ranked after the relay, never judged quiet): a
     /// member with a camera and a viewer, both on both, and the first relay
     /// stopped or frozen, then back.
     #[tokio::test(flavor = "multi_thread")]
@@ -6988,6 +7132,66 @@ mod socket_tests {
     #[ignore]
     async fn on_two_real_relays_a_join_with_an_announced_backup_goes_on_when_the_main_relay_freezes() {
         on_two_real_relays_a_join(true, Second::Announced).await;
+    }
+
+    /// Links written as `localhost` to our relays bound to 127.0.0.1 alone,
+    /// dialled as the app dials them (bound to every address, so QUIC tries
+    /// `::1` first and gets nowhere): with the app's head start every session
+    /// comes up on QUIC, and m's media stays on the main relay throughout.
+    /// Needs `VDR_TEST_RELAY_BIN`; run with `--ignored`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_localhost_links_come_up_on_quic_and_stay() {
+        on_two_real_relays_localhost_links(super::super::client_config()).await;
+    }
+
+    /// The same with the stock head start, which lets the WebSocket win at
+    /// once: every session starts on it, and a WebSocket session, whose
+    /// received count does not move, is not left as quiet while QUIC ones
+    /// are heard, so m's media still stays on the main relay. Before, it was
+    /// left within seconds of the backup moving to QUIC. Needs
+    /// `VDR_TEST_RELAY_BIN`; run with `--ignored`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn on_two_real_relays_a_websocket_session_is_not_left_as_quiet() {
+        let mut config = super::super::client_config();
+        config.connect.websocket.delay = None;
+        on_two_real_relays_localhost_links(config).await;
+    }
+
+    async fn on_two_real_relays_localhost_links(config: moq_tokio::client::Config) {
+        use super::super::super::arrival::Sending;
+        // What the join says, with `RUST_LOG` set.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
+        let Some(((_a, pa), (_b, pb))) = two_relays().await else {
+            eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
+            return;
+        };
+        crypto();
+        let http = |port: u16| -> url::Url { format!("http://localhost:{port}/team").parse().unwrap() };
+        let targets = || vec![relay_at(http(pa)), backup_at(http(pb))];
+        let config = super::super::several_ways(config);
+        let local = Arc::new(PeerStats::default());
+        let outbound = crate::net::testing::relaying();
+        let mut camera = camera("m", &outbound);
+        let _m = joined_asking("m", targets(), config.clone().init().unwrap(), local.clone(), outbound, camera.keyframe.clone());
+        let v = member_with("v", targets(), config.init().unwrap());
+        camera.turn_on();
+        let (_reading, _tiles, arrivals) = viewing_of("v", &v.inbound, Some("m"));
+        arrivals.more(60, "the viewer never saw m").await;
+        let from = Instant::now();
+        let mut left = false;
+        // Past the fallback's first probe of QUIC (5 to 10 s), and the quiet
+        // limit after it.
+        while from.elapsed() < Duration::from_secs(15) {
+            left |= local.sending() != Some(Sending::Relay);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!("m left the main relay: {left}; longest gap {:?}", arrivals.longest_gap(from));
+        assert!(!left, "m's media left the main relay");
     }
 
     /// What the second relay is to the join.
@@ -7056,6 +7260,12 @@ mod socket_tests {
                 a
             }
             None => {
+                // Each member's session to A is dialled again once, as
+                // `Restart::Handoff` does, and then held until A's deadline:
+                // two sessions admitted while A drained, not one a second.
+                let admitted = admitted_while_draining(pa);
+                eprintln!("A stopped: {admitted} sessions admitted while it drained");
+                assert!(admitted <= 2, "A was dialled {admitted} times while it drained");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 Process::start(pa).expect("A again")
             }
@@ -7188,7 +7398,7 @@ mod socket_tests {
             eprintln!("VDR_TEST_RELAY_BIN is not set; nothing to run");
             return;
         };
-        let x = node("x", &[(pa, Some(0)), (pb, Some(SPARE_COST))]);
+        let x = node("x", &[(pa, Some(0)), (pb, Some(price::SPARE))]);
         let y = node("y", &[(pb, Some(0))]);
         let z = node("z", &[(pa, Some(0))]);
         let members = [("x", &x), ("y", &y), ("z", &z)];

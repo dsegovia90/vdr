@@ -204,17 +204,16 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
-    pub(crate) fn of(stats: &moq_net::session::Stats) -> Self {
+    /// `down` is the session's receive estimate (`recv_bandwidth`), which
+    /// moq-net keeps apart from its stats.
+    pub(crate) fn of(stats: &moq_net::session::Stats, down: Option<moq_net::bandwidth::Rate>) -> Self {
         Sample {
             rtt_ms: stats.rtt.map(|rtt| rtt.as_millis().min(u128::from(u32::MAX)) as u32),
             bytes_sent: stats.bytes_sent,
             bytes_received: stats.bytes_received,
             packets_sent: stats.packets_sent,
             packets_lost: stats.packets_lost,
-            // A session's stats no longer carry a receive estimate: moq-net
-            // gives it as a watch of its own (`Session::recv_bandwidth`),
-            // not yet wired here, so the downlink estimate is unknown.
-            down_est_kbps: None,
+            down_est_kbps: down.map(|rate| (rate.as_bps() / 1000).min(u64::from(u32::MAX)) as u32),
         }
     }
 
