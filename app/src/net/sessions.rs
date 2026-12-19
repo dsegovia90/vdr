@@ -198,13 +198,17 @@
 //! and through the member's spare: when the relay goes, its own readers and
 //! its guests' are carried across like anyone's.
 //!
-//! **A host learns the relay's routes because it reads the whole room.** A
-//! client session on an origin of the default (local) link asks its peer to
-//! announce only what that origin's readers want (read in moq-net's
-//! `discovery.rs`), and the host's sessions to the relay are such sessions.
-//! Its own attendance loop watches the whole room, so it asks for
-//! everything, and bridges it to its guests. A bridge nobody reads asks for
-//! nothing and carries nothing (pinned in `routes.rs`).
+//! **A host learns the relay's routes because its sessions ask for the
+//! whole room.** Every session a join dials is handed a peer handle of the
+//! inbound origin (`Link::Peer`), so that each route names the session it
+//! came in on (`arrival`), and a client session on a peer handle asks its
+//! peer for everything its scope reaches (read in moq-net's
+//! `discovery.rs`). On a local handle it would ask only for what the
+//! origin's readers want, which on a join is the same, since its attendance
+//! loop reads the whole room; a bridge on local handles that nobody reads
+//! asks for nothing and carries nothing (pinned in `routes.rs`). The
+//! sessions a host accepts keep the local handle: a route naming no session
+//! is a guest's.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1021,6 +1025,9 @@ pub(super) struct Join {
     pub(super) outbound: moq_net::origin::Producer,
     /// Where everything arrives; the outbound itself when we host.
     pub(super) inbound: moq_net::origin::Producer,
+    /// Where each session is kept as the way into the room it is, so a
+    /// route can name it (`arrival`).
+    pub(super) ways: Arc<super::super::arrival::Ways>,
     /// Whether this join started with hosting on: one shared origin, offered
     /// whole on every session. Whether we still serve is read off `local`.
     pub(super) hosting: bool,
@@ -1428,6 +1435,8 @@ struct Session {
     connection: moq_tokio::Connecting,
     bandwidth: moq_net::bandwidth::Consumer,
     monitor: moq_tokio::connection::Monitor,
+    /// This session as a way into the room, for as long as it is dialled.
+    _entered: super::super::arrival::Entered,
 }
 
 /// Feeds the call's estimate and connection figures from one source.
@@ -1445,6 +1454,7 @@ pub(super) fn join(args: Join) -> Peer {
         targets,
         outbound,
         inbound,
+        ways,
         hosting,
         estimate,
         guests,
@@ -1474,6 +1484,7 @@ pub(super) fn join(args: Join) -> Peer {
     let dial = {
         let inbound = inbound.clone();
         let outbound = outbound.clone();
+        let ways = ways.clone();
         move |index: usize, member: &Member, chosen: bool| -> Session {
             // **Wait out a restart rather than redial into it.** A relay that
             // says it is going away without naming anywhere else is the one
@@ -1498,7 +1509,12 @@ pub(super) fn join(args: Join) -> Peer {
             // Dropping every clone of a `Connecting` cancels the dial. Its
             // first dial is never retried: only an established session
             // reconnects, so a member down at join stays down.
-            let connection = client.with_subscriber(inbound.clone()).connect(member.target.url.clone());
+            // A peer handle, so every route names the session it came in
+            // on, which `entered` keeps as this way in (see `arrival`).
+            let connection = client
+                .with_subscriber(inbound.clone().with_link(moq_net::origin::Link::Peer))
+                .connect(member.target.url.clone());
+            let entered = ways.enter(connection.peer_node(), member.target.way.clone());
             let handle = connection.clone();
             let bandwidth = connection.send_bandwidth();
             let monitor = connection.monitor();
@@ -1580,6 +1596,7 @@ pub(super) fn join(args: Join) -> Peer {
                 connection: handle,
                 bandwidth,
                 monitor,
+                _entered: entered,
             }
         }
     };
@@ -2824,6 +2841,8 @@ mod socket_tests {
     /// with a frame every 20 ms.
     struct Member {
         inbound: moq_net::origin::Producer,
+        /// Its sessions as ways into the room, for reading its routes.
+        ways: Arc<super::super::super::arrival::Ways>,
         statuses: futures_channel::mpsc::UnboundedReceiver<RemoteStatus>,
         ended: tokio::sync::oneshot::Receiver<String>,
         _camera: Option<moq_net::origin::Route>,
@@ -2927,6 +2946,7 @@ mod socket_tests {
         keyframe: Arc<Keyframes>,
     ) -> Member {
         let inbound = crate::net::testing::relaying();
+        let ways: Arc<super::super::super::arrival::Ways> = Arc::default();
         let (status, statuses) = futures_channel::mpsc::unbounded();
         let (learn, learned) = futures_channel::mpsc::unbounded();
         let (backups, watched) = tokio::sync::watch::channel(backup::Handed::default());
@@ -2938,6 +2958,7 @@ mod socket_tests {
             targets,
             outbound,
             inbound: inbound.clone(),
+            ways: ways.clone(),
             hosting: false,
             estimate: moq_net::bandwidth::Producer::new(),
             guests: None,
@@ -2959,6 +2980,7 @@ mod socket_tests {
         }));
         Member {
             inbound,
+            ways,
             statuses,
             ended,
             _camera: None,
@@ -3025,19 +3047,28 @@ mod socket_tests {
         .flatten()
     }
 
-    /// Stands in for the last hop of the chain a route used to carry, so the
-    /// tests that read it still compile. It is not the same thing: the
-    /// library names which of our sessions a route arrived on, by an id the
-    /// session gave its peer, never the hop the route came through. Every
-    /// test that reads it is ignored until routing is rebuilt on what 0.22
-    /// does say.
-    fn last_hop(route: &moq_net::origin::RouteInfo) -> Option<u64> {
-        route.peer_node().map(|node| node.get())
+    /// Which of `member`'s sessions its best route to `path` came in on, as
+    /// the attendance loop reads it: the id the session gave its peer, kept
+    /// as a way into the room, or none at all (`Entry::Here`).
+    async fn came_in(member: &Member, path: &str) -> Option<super::super::super::arrival::Entry> {
+        let route = route_within(&member.inbound, path).await?;
+        super::super::super::arrival::Entry::of(route.peer_node().map(|node| node.get()), &member.ways)
     }
 
-    /// An origin's own id, to compare with [`last_hop`].
-    fn hop_of(origin: &moq_net::origin::Producer) -> u64 {
-        origin.node().get()
+    /// Waits until `member` reads `who`'s camera as `wanted`, `who` saying
+    /// `said` about where its media goes.
+    async fn arrives(member: &Member, who: &str, said: Option<&super::super::super::arrival::Sending>, wanted: super::super::super::arrival::Arrival) {
+        use super::super::super::arrival::{Known, read};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = None;
+        loop {
+            last = came_in(member, &camera_path(who)).await.map(|entry| read(&entry, &Known { who, said, far: None })).or(last);
+            if last.as_ref() == Some(&wanted) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{who} never arrived {wanted:?}; last {last:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The next status that names the ways in.
@@ -3152,7 +3183,7 @@ mod socket_tests {
         let port = server.local_addr().unwrap().port();
         let hosting = door::Hosting::open("team".to_string()).unwrap();
         let estimates = adapt::Estimates::new(moq_net::bandwidth::Producer::new());
-        let (_accepting, _) = accept(server, Some(hosting), Some(estimates), Arc::new(Metrics::default()), None, None, None);
+        let (_accepting, _) = accept(server, Some(hosting), Some(estimates), Arc::new(Metrics::default()), None, None);
         // No door: what a member holding an old one presents, as far as the
         // host can tell.
         let started = Instant::now();
@@ -3190,7 +3221,6 @@ mod socket_tests {
             estimates: None,
             metrics: Arc::new(Metrics::default()),
             forwarded: None,
-            guests: None,
             heard: None,
         })
         .await
@@ -3334,16 +3364,14 @@ mod socket_tests {
         }
     }
 
-    /// Waits until `origin`'s best route to `path` names `through` as its
-    /// last hop. Only the tests that wait for 0.22's paths use it: a route
-    /// no longer names its hops, so it never does.
-    async fn routed_through(origin: &moq_net::origin::Producer, path: &str, through: u64, what: &str) {
+    /// Waits until `member`'s best route to `path` came in on its session
+    /// that is `way`.
+    async fn routed_through(member: &Member, path: &str, way: Way, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let wanted = Some(super::super::super::arrival::Entry::Session(way));
         loop {
-            if let Some(route) = route_within(origin, path).await {
-                if last_hop(&route) == Some(through) {
-                    return;
-                }
+            if came_in(member, path).await == wanted {
+                return;
             }
             assert!(Instant::now() < deadline, "{what}");
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3366,7 +3394,7 @@ mod socket_tests {
     /// which every route the host bridges would otherwise still prefer. And
     /// back again.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "tells the host from the relay by a route's hops, which 0.22 does not show, and rests on the chosen host's price, which is being redone"]
+    #[ignore = "rests on the chosen host's price, which is being redone"]
     async fn a_call_moved_to_a_host_goes_through_it_and_back() {
         let relay = Meeting::older().await;
         let shared = crate::net::testing::relaying();
@@ -3378,24 +3406,23 @@ mod socket_tests {
             .with_subscriber(shared.clone())
             .connect(relay.url());
         let host = Meeting::sharing(shared).await;
-        let host_hop = hop_of(&host.origin);
-        let relay_hop = hop_of(&relay.origin);
+        let (through_relay, through_host) = (Way::Main, Way::Host(id('h')));
 
         let (on_m, on_v) = (following(), following());
         let _m = member_as("m", vec![relay_at(relay.url()), host_at('h', host.url())], client(), on_m.clone());
         let v = member_as("v", vec![relay_at(relay.url()), host_at('h', host.url())], client(), on_v.clone());
-        routed_through(&v.inbound, &camera_path("m"), relay_hop, "m never arrived through the relay").await;
-        routed_through(&v.inbound, &camera_path("h"), relay_hop, "h never arrived through the relay").await;
+        routed_through(&v, &camera_path("m"), through_relay.clone(), "m never arrived through the relay").await;
+        routed_through(&v, &camera_path("h"), through_relay.clone(), "h never arrived through the relay").await;
 
         on_m.move_call(Some(id('h')), "m");
         on_v.move_call(Some(id('h')), "v");
-        routed_through(&v.inbound, &camera_path("m"), host_hop, "m never came through the host").await;
-        routed_through(&v.inbound, &camera_path("h"), host_hop, "h's own camera never came straight from it").await;
+        routed_through(&v, &camera_path("m"), through_host.clone(), "m never came through the host").await;
+        routed_through(&v, &camera_path("h"), through_host, "h's own camera never came straight from it").await;
 
         on_m.move_call(None, "m");
         on_v.move_call(None, "v");
-        routed_through(&v.inbound, &camera_path("m"), relay_hop, "m never went back to the relay").await;
-        routed_through(&v.inbound, &camera_path("h"), relay_hop, "h never went back to the relay").await;
+        routed_through(&v, &camera_path("m"), through_relay.clone(), "m never went back to the relay").await;
+        routed_through(&v, &camera_path("h"), through_relay, "h never went back to the relay").await;
         drop(camera);
     }
 
@@ -3411,10 +3438,14 @@ mod socket_tests {
     }
 
     fn talker(me: &str, targets: Vec<Target>, local: Arc<PeerStats>) -> Talker {
+        talker_with(me, targets, client(), local)
+    }
+
+    fn talker_with(me: &str, targets: Vec<Target>, client: moq_tokio::Client, local: Arc<PeerStats>) -> Talker {
         let outbound = crate::net::testing::relaying();
         let (control, announcing) = saying(me, &outbound, &local);
-        let member = member_from(me, targets, client(), local.clone(), outbound);
-        let attending = attending(me, &member.inbound, &local);
+        let member = member_from(me, targets, client, local.clone(), outbound);
+        let attending = attending_with(me, &member.inbound, &member.ways, &local, None);
         Talker {
             member,
             local,
@@ -3438,11 +3469,17 @@ mod socket_tests {
 
     /// The call's own reader of everyone announced at `inbound`.
     fn attending(me: &str, inbound: &moq_net::origin::Producer, local: &Arc<PeerStats>) -> Abort {
-        attending_with(me, inbound, local, None)
+        attending_with(me, inbound, &Arc::default(), local, None)
     }
 
     /// The same, telling `news` of the hosts it hears.
-    fn attending_with(me: &str, inbound: &moq_net::origin::Producer, local: &Arc<PeerStats>, news: Option<super::super::RoomNews>) -> Abort {
+    fn attending_with(
+        me: &str,
+        inbound: &moq_net::origin::Producer,
+        ways: &Arc<super::super::super::arrival::Ways>,
+        local: &Arc<PeerStats>,
+        news: Option<super::super::RoomNews>,
+    ) -> Abort {
         use super::super::{Reports, Routing, attend};
         let reports = Reports {
             status: futures_channel::mpsc::unbounded().0,
@@ -3456,7 +3493,7 @@ mod socket_tests {
             },
             news,
             routing: Routing {
-                guests: Arc::default(),
+                ways: ways.clone(),
                 ours: inbound.node().get(),
                 far: None,
             },
@@ -3684,55 +3721,140 @@ mod socket_tests {
         assert!(route_within(&v.inbound, &camera_path("m")).await.is_some(), "v lost m");
     }
 
-    /// The route mark, read the way the call reads it, follows the relay: a
-    /// viewer on the relay and a host has m through the relay, through the
-    /// host once the relay dies, and through the relay again once it is back.
+    /// Arrival is read off the session a route came in on: m and v both on
+    /// the relay and a host, m's media carried by the relay, reads "via
+    /// relay"; m on the host alone reads "via that host"; the host's own
+    /// camera, read on our session to it, "directly".
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "reads arrival from a route's hops, which 0.22 does not show: rebuilt with the paths"]
+    async fn arrival_names_the_relay_or_the_host_a_route_came_in_on() {
+        use super::super::super::arrival::{Arrival, Sending};
+        let relay = Meeting::start().await;
+        let shared = crate::net::testing::relaying();
+        let _own = shared.route(camera_path(&id('a')), moq_net::origin::RouteOptions::default()).unwrap();
+        let host = Meeting::sharing(shared).await;
+        let both = || vec![relay_at(relay.url()), host_at('a', host.url())];
+        let _m = member("m", both());
+        let _k = member("k", vec![host_at('a', host.url())]);
+        let v = member("v", both());
+        arrives(&v, "m", Some(&Sending::Relay), Arrival::Relay { from: None }).await;
+        arrives(&v, "k", Some(&Sending::Host(id('a'))), Arrival::Host { id: id('a'), from: None }).await;
+        arrives(&v, &id('a'), Some(&Sending::Guests), Arrival::Direct).await;
+        assert_eq!(v.ways.len(), 2, "one way in per session");
+    }
+
+    /// With the main relay down at join, the call forms on the backup, and
+    /// a viewer reads m through the backup by its tag.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn arrival_names_the_backup_a_route_came_in_on() {
+        use super::super::super::arrival::Arrival;
+        let down = Reserved::new();
+        let b = Meeting::start().await;
+        let targets = || vec![relay_at(down.url()), backup_at(b.url())];
+        let _m = member("m", targets());
+        let v = member("v", targets());
+        let tag = backup::tag(&backup::identity(&b.url()));
+        arrives(&v, "m", Some(&backup_sending(&b.url())), Arrival::Backup { tag, from: None }).await;
+    }
+
+    /// The route mark, read by the call's own attendance loop, follows m's
+    /// media from one of our sessions to another in place: a viewer on the
+    /// relay and a host has m through the relay, through the host once the
+    /// relay dies, and through the relay again once it is back. The move is
+    /// one route updated, never a new one, and m's tile is never made again.
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_viewer_reads_m_through_the_host_while_the_relay_is_down_and_the_relay_after() {
-        use super::super::super::arrival::{self, Arrival};
+        use super::super::super::arrival::Arrival;
+        use moq_net::origin::RouteKind;
         let relay = Meeting::start().await;
         let port = relay.port;
         let host = Meeting::start().await;
-        let hosts = std::collections::BTreeMap::from([(host.origin.node().get(), id('a'))]);
         let targets = || vec![relay_at(at(port)), host_at('a', host.url())];
-        let _m = member_with("m", targets(), patient_client());
+        let _m = talker_with("m", targets(), patient_client(), Arc::new(PeerStats::default()));
         let v = member_with("v", targets(), patient_client());
-
-        let arrives = |wanted: Arrival| {
-            let inbound = v.inbound.clone();
-            let hosts = hosts.clone();
-            async move {
-                let guests = std::collections::HashSet::new();
-                let deadline = Instant::now() + Duration::from_secs(10);
+        let (_attending, tiles) = attending_tiles("v", &v);
+        // Each change of session at m's camera, and how it was delivered,
+        // drained as it comes, so nothing is coalesced away.
+        let changes: Arc<std::sync::Mutex<Vec<RouteKind>>> = Arc::default();
+        let _changes = {
+            let mut routes = v.inbound.consume().routes();
+            let changes = changes.clone();
+            Abort(tokio::spawn(async move {
                 let mut last = None;
-                loop {
-                    if let Some(route) = route_within(&inbound, &camera_path("m")).await {
-                        let hops: Vec<u64> = last_hop(&route).into_iter().collect();
-                        let known = arrival::Known { theirs: None, hosts: &hosts, guests: &guests, ours: 0, far: None, who: "m", venue: &guests };
-                        last = arrival::read(&hops, &known);
-                        if last.as_ref() == Some(&wanted) {
-                            return;
-                        }
+                while let Some(event) = routes.next().await {
+                    if event.announce.prefix.as_str() != camera_path("m") {
+                        continue;
                     }
-                    assert!(Instant::now() < deadline, "m never arrived {wanted:?}; last {last:?}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let node = event.announce.route.peer_node();
+                    if last.is_some_and(|last| last != node) {
+                        changes.lock().unwrap().push(event.kind);
+                    }
+                    last = Some(node);
+                }
+            }))
+        };
+
+        let shows = |wanted: Arrival, what: &'static str| {
+            let tiles = tiles.clone();
+            async move {
+                until(what, || tiles.lock().unwrap().get("m").and_then(|(stats, _)| stats.arrival()) == Some(wanted.clone())).await;
+            }
+        };
+        shows(Arrival::Relay { from: None }, "m never showed through the relay").await;
+        relay.stop().await;
+        shows(Arrival::Host { id: id('a'), from: None }, "m never showed through the host").await;
+        let relay = relay_again(port).await;
+        shows(Arrival::Relay { from: None }, "m never showed through the relay again").await;
+        assert_eq!(tiles.lock().unwrap().get("m").map(|(_, joined)| *joined), Some(1), "m's tile was made again");
+
+        // Every change of session at m's camera was in place.
+        let kinds = changes.lock().unwrap().clone();
+        eprintln!("m's camera changed session {} times: {kinds:?}", kinds.len());
+        assert!(kinds.len() >= 2, "the session changed {} times", kinds.len());
+        assert!(kinds.iter().all(|kind| *kind == RouteKind::Update), "{kinds:?}");
+        drop(relay);
+    }
+
+    /// Each camera tile the call's attendance loop on `member` makes: its
+    /// entry, and how many times it was made.
+    type Tiles = Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<PeerStats>, usize)>>>;
+
+    /// The call's own reader of everyone announced on `member`, its routes
+    /// read by `member`'s ways in, and the tiles it makes.
+    fn attending_tiles(me: &str, member: &Member) -> (Abort, Tiles) {
+        use super::super::super::{Feed, ParticipantEvent};
+        use super::super::{Reports, Routing, attend};
+        let (participants, mut events) = futures_channel::mpsc::unbounded();
+        let reports = Reports {
+            status: futures_channel::mpsc::unbounded().0,
+            participants,
+            hangup: futures_channel::mpsc::unbounded().0,
+            metrics: Arc::new(Metrics::default()),
+            in_room: true,
+            rooms: super::super::super::audio::Rooms {
+                local: Arc::new(PeerStats::default()),
+                controls: Arc::default(),
+            },
+            news: None,
+            routing: Routing {
+                ways: member.ways.clone(),
+                ours: member.inbound.node().get(),
+                far: None,
+            },
+        };
+        let tiles: Tiles = Arc::default();
+        let made = tiles.clone();
+        let collecting = Abort(tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if let ParticipantEvent::Joined { id, stats, feed: Feed::Camera, .. } = event {
+                    made.lock().unwrap().entry(id).or_insert((stats, 0)).1 += 1;
                 }
             }
-        };
-
-        arrives(Arrival::Relay { from: None }).await;
-        relay.stop().await;
-        arrives(Arrival::Host { id: id('a'), from: None }).await;
-        let deadline = Instant::now() + WITHIN;
-        let _relay = loop {
-            if let Some(relay) = Meeting::try_on(port, crate::net::testing::relaying()).await {
-                break relay;
-            }
-            assert!(Instant::now() < deadline, "the relay's port never came free");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        arrives(Arrival::Relay { from: None }).await;
+        }));
+        let reading = Abort(tokio::spawn(attend(member.inbound.consume(), me.to_string(), reports, None)));
+        (Abort(tokio::spawn(async move {
+            let _held = (collecting, reading);
+            std::future::pending::<()>().await
+        })), tiles)
     }
 
     /// A camera as the call publishes one: a catalog from the start, and the
@@ -3872,6 +3994,7 @@ mod socket_tests {
         use super::super::super::{Feed, ParticipantEvent};
         use super::super::{Reports, Routing, attend};
         let local = Arc::new(PeerStats::default());
+        let ways: Arc<super::super::super::arrival::Ways> = Arc::default();
         let (participants, mut events) = futures_channel::mpsc::unbounded();
         let reports = Reports {
             status: futures_channel::mpsc::unbounded().0,
@@ -3885,7 +4008,7 @@ mod socket_tests {
             },
             news: None,
             routing: Routing {
-                guests: Arc::default(),
+                ways: ways.clone(),
                 ours: inbound.node().get(),
                 far: None,
             },
@@ -4554,7 +4677,7 @@ mod socket_tests {
             Some(door) => door.offer(shared.node().get()),
             None => door::Hosting::open("team".to_string()).unwrap().offer(shared.node().get()),
         };
-        let (accepting, _) = accept(server, door, Some(estimates), Arc::new(Metrics::default()), None, None, Some(heard.clone()));
+        let (accepting, _) = accept(server, door, Some(estimates), Arc::new(Metrics::default()), None, Some(heard.clone()));
         let local = Arc::new(PeerStats::default());
         local.set_offer(Some(offer));
         let (learn, learned) = futures_channel::mpsc::unbounded();
@@ -4564,6 +4687,7 @@ mod socket_tests {
             targets,
             outbound: shared.clone(),
             inbound: shared.clone(),
+            ways: Arc::default(),
             hosting: true,
             estimate: moq_net::bandwidth::Producer::new(),
             guests: None,
@@ -5078,9 +5202,10 @@ mod socket_tests {
     /// Hosting switched off and on again in the same call opens the room's
     /// door again: a guest holding it gets in, one without it is turned away,
     /// at most one accept loop is ever open, and a guest turned away by the
-    /// switch is no longer counted as one.
+    /// switch is gone from the host. A guest's broadcast came in on no
+    /// session of the host's that names itself, which is how the host reads
+    /// it as direct (`arrival`).
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "counts guests by their hop, which a route no longer shows: rebuilt with the paths"]
     async fn hosting_switched_off_and_on_again_lets_guests_in_again() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use super::super::{Served, keep_hosting};
@@ -5099,15 +5224,14 @@ mod socket_tests {
         local.set_host_rooms(true);
         let hosting = door::Hosting::open("team".to_string()).unwrap();
         let offer = hosting.offer(shared.node().get());
-        let guests = Arc::new(super::super::arrival::Guests::default());
         let open_now = Arc::new(AtomicUsize::new(0));
         let opened = Arc::new(AtomicUsize::new(0));
         let port = Arc::new(std::sync::Mutex::new(0u16));
         let open = {
-            let (shared, guests, open_now, opened, port) = (shared.clone(), guests.clone(), open_now.clone(), opened.clone(), port.clone());
+            let (shared, open_now, opened, port) = (shared.clone(), open_now.clone(), opened.clone(), port.clone());
             move || {
-                let (shared, hosting, guests, open_now, opened, port) =
-                    (shared.clone(), hosting.clone(), guests.clone(), open_now.clone(), opened.clone(), port.clone());
+                let (shared, hosting, open_now, opened, port) =
+                    (shared.clone(), hosting.clone(), open_now.clone(), opened.clone(), port.clone());
                 async move {
                     let mut config = moq_tokio::server::Config::default();
                     config.listen.bind = Some(moq_tokio::listen::Bind::Addr(([127, 0, 0, 1], 0).into()));
@@ -5117,7 +5241,7 @@ mod socket_tests {
                     let server = config.init().ok()?.bind().await.ok()?;
                     *port.lock().unwrap() = server.local_addr()?.port();
                     let offer = hosting.offer(shared.node().get());
-                    let (accepting, events) = accept(server, Some(hosting), None, Arc::new(Metrics::default()), None, Some(guests), None);
+                    let (accepting, events) = accept(server, Some(hosting), None, Arc::new(Metrics::default()), None, None);
                     opened.fetch_add(1, Ordering::SeqCst);
                     open_now.fetch_add(1, Ordering::SeqCst);
                     let counted = Open(open_now);
@@ -5175,7 +5299,8 @@ mod socket_tests {
         assert_eq!(ended, TURNED_AWAY, "{ended}");
         let _g = member("g", vec![relay_at(at_door(Some(&offer.door)))]);
         becomes(&shared, &camera_path("g"), true).await;
-        assert_eq!(guests.hops().len(), 1, "the guest's hop is kept while it is in");
+        let route = route_within(&shared, &camera_path("g")).await.expect("the guest's camera has a route");
+        assert_eq!(route.peer_node(), None, "a guest's route names no session of ours");
 
         local.set_host_rooms(false);
         settles(false, 3).await;
@@ -5185,7 +5310,6 @@ mod socket_tests {
         while heard_within(&shared, &camera_path("g"), Duration::from_millis(200)).await {
             assert!(gone.elapsed() < WITHIN, "the guest was never turned away");
         }
-        assert!(guests.hops().is_empty(), "a guest turned away is still counted as one");
     }
 
     /// A camera of `me`'s on `origin`, a small frame every 20 ms.
@@ -5436,7 +5560,7 @@ mod socket_tests {
                 locate: Arc::new(locate),
             }),
         };
-        let attending = attending_with(me, &member.inbound, &local, Some(news));
+        let attending = attending_with(me, &member.inbound, &member.ways, &local, Some(news));
         Guest {
             member,
             local,
@@ -5595,6 +5719,7 @@ mod socket_tests {
             _running: Abort(tokio::spawn(std::future::pending())),
             bandwidth: connection.send_bandwidth(),
             monitor: connection.monitor(),
+            _entered: Arc::new(super::super::super::arrival::Ways::default()).enter(connection.peer_node(), Way::Main),
             connection,
         }
     }
@@ -6313,7 +6438,7 @@ mod socket_tests {
             passed: Arc::default(),
             dial: None,
         };
-        let attending = attending_with(me, &member.inbound, &local, Some(news));
+        let attending = attending_with(me, &member.inbound, &member.ways, &local, Some(news));
         let reads = others.iter().map(|who| tally(&member.inbound, who)).collect();
         Hearing {
             on: OnBoth { member, local, reads },

@@ -368,6 +368,16 @@ focus.
   attendance loop never sees it; each reader starts again on each new
   stream, player replaced. A read that ends on a stream still served asks
   again on a doubling wait (`follow::Again`), never four times a second.
+- **Every session a join dials gets a peer handle of the inbound origin**
+  (`Link::Peer`, in `sessions.rs` and `call.rs`'s `connect`), not the
+  default local one. On a local handle a route names no session
+  (`RouteInfo::peer_node` is `None`), and that is how arrival, host borders,
+  `--stats`' `node` and our own views in node health know the way in. The
+  only other difference that reaches a join is that the session asks its
+  peer for the whole room rather than for what our readers want, which the
+  attendance loop asks for anyway. Sessions we accept as a host keep the
+  local handle, so a route naming no session is a guest's; `--who` keeps it
+  too.
 - **A withdrawal is a leave only after its grace** (`net/grace.rs`, 2.5 s).
   A path is listed absent only when nothing that reaches us serves it (the
   only way to them went, or they rejoined at once); listed again within the
@@ -522,7 +532,8 @@ focus.
   track of its own in the control broadcast beside presence, **asked for only
   while someone has the map open** (the Topology tab, with the settings
   window open). Each receiver says the path every other
-  person's media takes to it (from the whole hop chain, `arrival::path_of`),
+  person's media takes to it (the last hop and the sender's first host,
+  `arrival::path_of`: a route names no hop beyond our own session),
   its own origin and gate hops, and the hops it knows to be the meeting
   place; a viewer names every hop from everyone's claims (`web::build_reported`).
   Costs nothing unseen, and keep it so: the map's mount sets
@@ -779,7 +790,7 @@ focus.
 | `net/follow.rs` | reading what a peer offers (video, voice, screen) for as long as they are here: follows the catalog, asks again for a broadcast whose read ended (at once once it has closed, backing off while it stays open), and replaces a video player that delivers nothing for `STALLED` while their camera is said to be on |
 | `net/grace.rs` | withdrawals waiting out their grace, per person and strand (presence, camera, screen): which are a change of route and which a leave (pure) |
 | `net/sessions.rs` | every join: the main relay, its backup relays and the room's hosts dialled together, those saved and those heard of during the call (`Hosts`, at most eight: those whose session works, then the lowest ids), and the backups as the interface's set changes (`Backups`, `reconcile_backups`), each backup's state for the Topology tab (`PeerStats::backup_reach`), the backups we announce (`said_backups`): which session carries our media, and moving it; a change of route reaches viewers as a bounce of the path, read again from the newest group |
-| `net/arrival.rs` | through whom each person's video arrives, read off its route's hop chain, and where ours goes, for the log and the host borders on tiles (`read` and `through` are pure) |
+| `net/arrival.rs` | through whom each person's video arrives: the session of ours its route came in on (observed, `RouteInfo::peer_node`, kept as a way in by `Ways`) and the host they say they send to first (their word), and where ours goes, for the log, `--stats`' `node`, node health and the host borders on tiles (`read`, `path_of` and `through` are pure) |
 | `net/moves.rs` | moving the call to a host, an experiment: the presence field, which choice wins, the bounce order (pure) |
 | `net/web.rs` | the room as a web of nodes for the Topology tab: the `via`/`held` presence fields and the `routes.json` document (wire form, lenient reading, cleaning, id prefixes), naming hops from everyone's claims, and the pure graph built from every entry (backup relays by tag, at most four, and which relay each receiver's "relay" means, inferred), with each link's streams counted per direction, where a sender's word and its receivers part, and which node each health verdict belongs to (`with_health`) |
 | `web_layout.rs` | where the Topology tab's map puts each node (one ring with the relays, backups among them, at six o'clock, a thin inner ring for people past about ninety; in a unit square, from counts and order only) and its name (radially outside it), which lines it draws, how a line bows round a node it does not end at, where its drifting dashes are and which lines have them, what a selection keeps lit, and the made-up room of `--fake-web` (reports, every health verdict and, if asked, backup relays and a fall-over to the first included) |

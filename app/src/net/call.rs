@@ -208,6 +208,9 @@ struct Connect<'a> {
     room: Option<String>,
     status: UnboundedSender<RemoteStatus>,
     keyframe: Arc<Keyframes>,
+    /// Where a room's session is kept as the way to its relay, so a route
+    /// can name it (`arrival`); `None` for a call to one peer.
+    ways: Option<Arc<arrival::Ways>>,
 }
 
 /// What a change of route asks of what we publish, read by the encode loops
@@ -266,8 +269,15 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
         room,
         status,
         keyframe,
+        ways,
     } = args;
     let client = p2p.client(config)?;
+    // In a room, a peer handle, so every route names the session it came in
+    // on; see `arrival`.
+    let inbound = match &ways {
+        Some(_) => inbound.with_link(moq_net::origin::Link::Peer),
+        None => inbound,
+    };
     // A `Connecting`: dropping it cancels the dial, so the future below owns
     // it. Its first dial is never retried (only an established session
     // reconnects), so a relay that is down at join fails the join at once,
@@ -282,6 +292,7 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
     // right thing to adapt to: everyone downstream is the relay's problem.
     let bandwidth = Some(session.send_bandwidth());
     let stats = Some(session.monitor());
+    let entered = ways.map(|ways| ways.enter(session.peer_node(), super::backup::Way::Main));
     Ok(Peer {
         // **The lifecycle, not `closed()`.** They end at the same place --
         // the error the retry loop gives up with -- but this one also says
@@ -295,6 +306,7 @@ fn connect(args: Connect<'_>) -> Result<Peer, String> {
         // told from the first connect.
         closed: Box::pin(async move {
             let session = session;
+            let _entered = entered;
             let monitor = session.monitor();
             let mut connected = false;
             let mut revision = 0;
@@ -388,9 +400,6 @@ struct Serve<'a> {
     metrics: Arc<Metrics>,
     /// Where a host counts what it sends each guest; `None` for a listener.
     forwarded: Option<Arc<Forwarded>>,
-    /// Where each guest's session hop is kept while it lasts, so a route
-    /// straight from a guest reads as direct; `None` where nothing reads it.
-    guests: Option<Arc<arrival::Guests>>,
     /// Where the last time any guest's session heard anything is kept, for a
     /// join beside this to tell its own link from its relay's; `None` where
     /// nothing reads it.
@@ -412,7 +421,6 @@ async fn serve(
         estimates,
         metrics,
         forwarded,
-        guests,
         heard,
     } = args;
     // The origins go on the server, so every accepted session gets them, as
@@ -424,7 +432,7 @@ async fn serve(
         .with_timeout(Some(super::p2p::IDLE_TIMEOUT))
         .with_publisher(publisher)
         .with_subscriber(subscriber);
-    Ok(accept(p2p.serve(server), door, estimates, metrics, forwarded, guests, heard))
+    Ok(accept(p2p.serve(server), door, estimates, metrics, forwarded, heard))
 }
 
 /// Where the accept loop takes its sessions from: our endpoint in the app, a
@@ -466,7 +474,6 @@ fn accept(
     estimates: Option<Arc<adapt::Estimates>>,
     metrics: Arc<Metrics>,
     forwarded: Option<Arc<Forwarded>>,
-    guests: Option<Arc<arrival::Guests>>,
     heard: Option<Arc<quiet::Heard>>,
 ) -> (Abort, futures_channel::mpsc::UnboundedReceiver<bool>) {
     let (events, receiver) = futures_channel::mpsc::unbounded::<bool>();
@@ -498,11 +505,6 @@ fn accept(
             let metrics = metrics.clone();
             let events = events.clone();
             let heard = heard.clone();
-            // The hop the guest declared, kept while its session lives.
-            let declared = guests
-                .clone()
-                .zip(request.declared_node().map(|node| node.get()))
-                .map(|(guests, hop)| Declared::new(guests, hop));
             sessions.spawn(async move {
                 let session = request.ok().await;
                 // Ends with this task, so it never outlives the session.
@@ -517,36 +519,11 @@ fn accept(
                     }
                     (Err(error), _) => tracing::warn!("a session failed to start: {error:#}"),
                 }
-                drop(declared);
                 let _ = events.unbounded_send(false);
             });
         }
     }));
     (task, receiver)
-}
-
-/// A guest's hop in [`arrival::Guests`] while its session lives.
-///
-/// **Taken back on drop**, because the accept loop is aborted when hosting is
-/// switched off, which drops each session's task mid-await: a removal written
-/// after the await never ran, and every guest turned away stayed a guest for
-/// the rest of the attempt.
-struct Declared {
-    guests: Arc<arrival::Guests>,
-    hop: u64,
-}
-
-impl Declared {
-    fn new(guests: Arc<arrival::Guests>, hop: u64) -> Self {
-        guests.add(hop);
-        Self { guests, hop }
-    }
-}
-
-impl Drop for Declared {
-    fn drop(&mut self) {
-        self.guests.remove(self.hop);
-    }
 }
 
 /// Notes in `heard` whenever a guest's session receives anything, on the
@@ -1490,9 +1467,9 @@ async fn run(
             Peering::Dial(_) | Peering::Listen | Peering::Host(_) => true,
             Peering::Loopback | Peering::Idle => false,
         };
-        // What reading each person's route needs beside the chain itself.
+        // What reading each person's route needs beside the route itself.
         let routing = Routing {
-            guests: Arc::new(arrival::Guests::default()),
+            ways: Arc::default(),
             ours: outbound.node().get(),
             far: match &peering {
                 Peering::Join(url) if url.scheme() == "iroh" => url.host_str().map(str::to_string),
@@ -1534,6 +1511,7 @@ async fn run(
                     room: None,
                     status: status.clone(),
                     keyframe: keyframe.clone(),
+                    ways: None,
                 })?
             }
             Peering::Join(ref url) if !several => {
@@ -1550,6 +1528,7 @@ async fn run(
                     room: Some(room),
                     status: status.clone(),
                     keyframe: keyframe.clone(),
+                    ways: Some(routing.ways.clone()),
                 })?
             }
             Peering::Join(ref url) => {
@@ -1570,7 +1549,6 @@ async fn run(
                         estimates: adapt::Estimates::new(guests),
                         local: local.clone(),
                         forwarded: forwarded.clone(),
-                        guests: routing.guests.clone(),
                         heard: heard.clone(),
                     })
                     .await;
@@ -1599,6 +1577,7 @@ async fn run(
                     targets: sessions::targets(url, &backups, &known, &me.to_string(), alongside.is_some()),
                     outbound: outbound.clone(),
                     inbound: inbound.clone(),
+                    ways: routing.ways.clone(),
                     hosting: shared,
                     estimate: estimate.clone(),
                     guests: alongside.is_some().then_some(guests_link),
@@ -1644,7 +1623,6 @@ async fn run(
                     estimates: Some(adapt::Estimates::new(estimate.clone())),
                     metrics: metrics.clone(),
                     forwarded: None,
-                    guests: None,
                     heard: None,
                 })
                 .await?;
@@ -1730,7 +1708,6 @@ async fn run(
                     estimates: Some(adapt::Estimates::new(estimate.clone())),
                     metrics: metrics.clone(),
                     forwarded: forwarded.clone(),
-                    guests: Some(routing.guests.clone()),
                     // Hosting alone, there is no relay to judge.
                     heard: None,
                 })
@@ -2315,10 +2292,11 @@ struct Reports {
     routing: Routing,
 }
 
-/// What reading a route needs beside its hop chain (see `arrival`).
+/// What reading a route needs beside the route (see `arrival`).
 struct Routing {
-    /// Our guests' session hops, while we host.
-    guests: Arc<arrival::Guests>,
+    /// The sessions of ours a route can name, and which way into the room
+    /// each is.
+    ways: Arc<arrival::Ways>,
     /// Our own origin's hop.
     ours: u64,
     /// The endpoint id we joined at, over iroh: a person, when the room is
@@ -2385,6 +2363,9 @@ async fn attend(
     let mut nodes = super::health::Nodes::default();
     let mut health_shown = false;
     let mut announced = inbound.announced();
+    // Which session each broadcast's route came in on, as it changes: a
+    // move between our sessions is delivered in place, with no listing.
+    let mut routes = inbound.routes();
     let mut here = Here::default();
     // **Cloned per participant, never taken.** Clones of an engine share its
     // device and its mix, so each peer becomes one more sink in the same output
@@ -2425,7 +2406,7 @@ async fn attend(
                     rooms.local.set_health(Vec::new());
                     health_shown = false;
                 }
-                note_routes(&here.chains, &here.people, &mut here.routes, &routing, in_room, &rooms.local, &me);
+                note_routes(&here.came_in, &here.people, &mut here.routes, &routing, in_room, &rooms.local, &me);
                 follow_all_routes(&rooms.local, &here.present, &here.people, &mut following, &inbound);
                 if let Some(file) = stats_file.as_mut() {
                     write_stats(file, &me, &rooms.local, &here.people, &metrics, &health);
@@ -2445,6 +2426,10 @@ async fn attend(
                     tracing::info!("{id}'s {} did not come back within {} ms", strand_name(strand), GRACE.as_millis());
                     here.left(&id, strand, &gone);
                 }
+                continue;
+            }
+            Some(event) = routes.next() => {
+                here.route_changed(&event, &me);
                 continue;
             }
             goodbye = said.next() => {
@@ -2497,13 +2482,6 @@ async fn attend(
             continue;
         }
         let id = id.to_string();
-        // A route no longer says the hops it came through, only which of
-        // our sessions it arrived on. Everything read from the chain
-        // (through whom a person arrives, host borders, `routes.json`) sees
-        // an empty one, and so says it does not know.
-        if strand == Strand::Presence && active {
-            here.chains.insert(id.clone(), Vec::new());
-        }
         if !active {
             if here.holds(&id, strand) {
                 tracing::debug!("{id}'s {} was withdrawn; waiting for it to come back", strand_name(strand));
@@ -2711,11 +2689,11 @@ struct Here {
     /// what they say about their camera reaches the tile showing it. Either
     /// broadcast may be announced first, hence get-or-insert at both.
     people: std::collections::HashMap<String, Arc<PeerStats>>,
-    /// Each person's route, as the hop chain of their control broadcast's
-    /// announcement: everything of theirs is offered the same way, and this
-    /// one is there whether or not a camera is. Read once a second rather
-    /// than as it changes, so a host's presence has had time to name its hop.
-    chains: std::collections::HashMap<String, Vec<u64>>,
+    /// Which of our sessions each person's camera and presence came in on,
+    /// by the id it gave its peer (`None` for none: a guest's), as their
+    /// routes last said. Read once a second rather than as it changes, so
+    /// their presence has had time to say where their media goes.
+    came_in: std::collections::HashMap<(String, super::grace::Strand), Option<u64>>,
     routes: std::collections::HashMap<String, arrival::Arrival>,
     /// Withdrawals waiting to see whether they are a change of route.
     departures: super::grace::Departures,
@@ -2755,6 +2733,33 @@ impl Here {
     /// Whether `id`'s presence, once heard, says they are not sharing.
     fn stopped_sharing(&self, id: &str) -> bool {
         self.people.get(id).is_some_and(|stats| stats.heard() && !stats.sharing())
+    }
+
+    /// Notes which session a camera's or a presence's route came in on now,
+    /// or that it has none.
+    fn route_changed(&mut self, event: &moq_net::origin::RouteEvent, me: &str) {
+        use super::grace::Strand;
+        use moq_net::origin::RouteKind;
+        let path = event.announce.prefix.as_str();
+        let Some((id, strand)) = controller_of(path)
+            .map(|id| (id, Strand::Presence))
+            .or_else(|| participant_of(path).map(|id| (id, Strand::Camera)))
+        else {
+            return;
+        };
+        if id == me {
+            return;
+        }
+        let key = (id.to_string(), strand);
+        match event.kind {
+            RouteKind::Start | RouteKind::Update | RouteKind::Restart => {
+                self.came_in.insert(key, event.announce.route.peer_node().map(|node| node.get()));
+            }
+            RouteKind::End | RouteKind::Offline => {
+                self.came_in.remove(&key);
+            }
+            _ => {}
+        }
     }
 
     fn left(&mut self, id: &str, strand: super::grace::Strand, gone: &Gone) {
@@ -2816,7 +2821,7 @@ impl Here {
                 super::grace::Strand::Presence => {}
             }
         }
-        self.chains.remove(id);
+        self.came_in.retain(|(who, _), _| who != id);
         if self.routes.remove(id).is_some() {
             if let Some(stats) = self.people.get(id) {
                 stats.set_arrival(None);
@@ -2866,10 +2871,12 @@ impl Here {
     }
 }
 
-/// Reads each person's route from the chain last announced to us, and on a
-/// change sets it on their entry (which their tile polls) and logs it, so a
-/// scripted run can be judged from the log. Nobody is read before their
-/// presence has arrived: until then, a host would read as the relay.
+/// Reads through whom each person arrives from the session their route
+/// came in on (their camera's, or their presence's while they have none),
+/// and on a change sets it on their entry (which their tile polls) and logs
+/// it, so a scripted run can be judged from the log. Nobody is read before
+/// their presence has arrived: what they say about where their media goes
+/// is part of the reading.
 ///
 /// **And works out our `routes.json`, only while it is wanted**: someone
 /// subscribed to it, or our own map open. Otherwise nothing beyond the
@@ -2877,7 +2884,7 @@ impl Here {
 ///
 /// Outside a room (a call dialled to one peer) there is nobody between.
 fn note_routes(
-    chains: &std::collections::HashMap<String, Vec<u64>>,
+    came_in: &std::collections::HashMap<(String, super::grace::Strand), Option<u64>>,
     people: &std::collections::HashMap<String, Arc<PeerStats>>,
     said: &mut std::collections::HashMap<String, arrival::Arrival>,
     routing: &Routing,
@@ -2885,42 +2892,24 @@ fn note_routes(
     local: &PeerStats,
     me: &str,
 ) {
-    let hosts: std::collections::BTreeMap<u64, String> = people
-        .iter()
-        .filter_map(|(id, stats)| stats.host_hop().map(|hop| (hop, id.clone())))
-        .collect();
-    let guests = routing.guests.hops();
+    use super::grace::Strand;
     let far = routing.far.as_deref().filter(|far| people.contains_key(*far));
     let wanted = local.routes_wanted() || local.map_open();
-    let heard = |id: &String| people.get(id).filter(|stats| stats.heard());
-    // The far side of our session to the meeting place, from every chain
-    // that ends there: what names the relay further back in another's.
-    let mut venue = std::collections::HashSet::new();
-    if wanted && in_room {
-        let none = std::collections::HashSet::new();
-        for (id, hops) in chains {
-            let Some(stats) = heard(id) else { continue };
-            let reading = arrival::Known { theirs: stats.host_hop(), hosts: &hosts, guests: &guests, ours: routing.ours, far, who: id, venue: &none };
-            if arrival::ends_at_venue(hops, &reading) {
-                venue.extend(hops.last().copied());
-            }
-        }
-    }
-    let gates = if wanted { arrival::own_gates(chains.values().map(Vec::as_slice)) } else { Default::default() };
     let mut paths: std::collections::BTreeMap<String, Option<Vec<super::web::Hop>>> = std::collections::BTreeMap::new();
-    for (id, hops) in chains {
-        let Some(stats) = heard(id) else { continue };
-        let reading = arrival::Known { theirs: stats.host_hop(), hosts: &hosts, guests: &guests, ours: routing.ours, far, who: id, venue: &venue };
+    for (id, stats) in people.iter().filter(|(id, stats)| stats.heard() && id.as_str() != me) {
+        let node = came_in.get(&(id.clone(), Strand::Camera)).or_else(|| came_in.get(&(id.clone(), Strand::Presence)));
+        let Some(&node) = node else { continue };
+        let arrival = match in_room {
+            true => {
+                let Some(entry) = arrival::Entry::of(node, &routing.ways) else { continue };
+                let sending = stats.sending();
+                arrival::read(&entry, &arrival::Known { who: id, said: sending.as_ref(), far })
+            }
+            false => arrival::Arrival::Direct,
+        };
         if wanted {
-            let path = if in_room { arrival::path_of(hops, &reading) } else { Some(Vec::new()) };
-            let path = path.map(|mut path| {
-                path.retain(|hop| !matches!(hop, super::web::Hop::Unnamed(hop) if gates.contains(hop)));
-                path
-            });
-            paths.insert(id.clone(), path);
+            paths.insert(id.clone(), Some(arrival::path_of(&arrival)));
         }
-        let arrival = if in_room { arrival::read(hops, &reading) } else { Some(arrival::Arrival::Direct) };
-        let Some(arrival) = arrival else { continue };
         if said.get(id) != Some(&arrival) {
             tracing::info!("{id} now arrives {}", arrival::arrival_log(&arrival));
             stats.set_arrival(Some(arrival.clone()));
@@ -2942,11 +2931,9 @@ fn note_routes(
     let routes = super::web::Routes {
         origin: routing.ours,
         gates: local.gates(),
-        venue: {
-            let mut venue: Vec<u64> = venue.into_iter().collect();
-            venue.sort_unstable();
-            venue
-        },
+        // A route names no hop beyond our own session any more, so nothing
+        // further back is ever the meeting place's.
+        venue: Vec::new(),
         paths,
     };
     let document: Arc<[u8]> = super::web::say_routes(&routes, &roster).into();
@@ -3355,7 +3342,7 @@ fn judge_nodes(
                 id: id.as_str(),
                 via: stats.sending().as_ref().and_then(health::node_of_sending),
                 seen: stats.seen(),
-                arrival: stats.arrival().as_ref().and_then(|arrival| health::node_of_arrival(arrival, stats.sending().as_ref())),
+                arrival: stats.arrival().as_ref().and_then(health::node_of_arrival),
             }
         })
         .collect();
@@ -3391,7 +3378,6 @@ fn peer_line(
     let (p50, p95) = stats.delay_percentiles();
     let (gaps, dry) = stats.audio_trouble();
     let sync = stats.audio_sync();
-    let sending = stats.sending();
     serde_json::json!({
         "t": t, "me": me, "peer": peer,
         "camera": stats.camera_on(), "mic": stats.mic_on(),
@@ -3412,7 +3398,7 @@ fn peer_line(
         "audio_overflow_ms": sync.map(|s| s.overflow_ms),
         "audio_discarded_ms": sync.map(|s| s.discarded_ms),
         "q": ours.and_then(|ours| ours.get(peer)).map(|seen| seen.q),
-        "node": stats.arrival().as_ref().and_then(|arrival| super::health::node_of_arrival(arrival, sending.as_ref())),
+        "node": stats.arrival().as_ref().and_then(super::health::node_of_arrival),
     })
 }
 
@@ -3870,8 +3856,6 @@ struct Alongside {
     estimates: Arc<adapt::Estimates>,
     local: Arc<PeerStats>,
     forwarded: Option<Arc<Forwarded>>,
-    /// Where our guests' session hops are kept, for reading routes.
-    guests: Arc<arrival::Guests>,
     /// Where the last time a guest's session heard anything is kept.
     heard: Arc<quiet::Heard>,
 }
@@ -3913,7 +3897,6 @@ impl Alongside {
             // link carrying our media; see `host_alongside`.
             metrics: Arc::new(Metrics::default()),
             forwarded: self.forwarded.clone(),
-            guests: Some(self.guests.clone()),
             heard: Some(self.heard.clone()),
         })
         .await;
@@ -5567,7 +5550,7 @@ mod served_tests {
         let server = config.init().unwrap().bind().await.unwrap();
         let port = server.local_addr().unwrap().port();
         let estimates = adapt::Estimates::new(moq_net::bandwidth::Producer::new());
-        let (task, _) = accept(server, door, Some(estimates), Arc::new(Metrics::default()), None, None, None);
+        let (task, _) = accept(server, door, Some(estimates), Arc::new(Metrics::default()), None, None);
         (task, port)
     }
 
@@ -5694,7 +5677,7 @@ mod served_tests {
         let server = config.init().unwrap().bind().await.unwrap();
         let port = server.local_addr().unwrap().port();
         let estimates = adapt::Estimates::new(moq_net::bandwidth::Producer::new());
-        let (task, _) = accept(server, None, Some(estimates), Arc::new(Metrics::default()), None, None, None);
+        let (task, _) = accept(server, None, Some(estimates), Arc::new(Metrics::default()), None, None);
         (task, port)
     }
 
@@ -5899,7 +5882,6 @@ mod served_tests {
             Arc::new(Metrics::default()),
             Some(forwarded.clone()),
             None,
-            None,
         );
 
         let a = guest(port, &invited(&hosting), "a");
@@ -5976,7 +5958,6 @@ mod p2p_tests {
             estimates: Some(adapt::Estimates::new(moq_net::bandwidth::Producer::new())),
             metrics: Arc::new(Metrics::default()),
             forwarded: None,
-            guests: None,
             heard: None,
         })
         .await
@@ -6013,6 +5994,7 @@ mod p2p_tests {
             room: Some("room team".to_string()),
             status,
             keyframe: Arc::default(),
+            ways: Some(Arc::default()),
         })
         .expect("a client");
         let (end, ended) = tokio::sync::oneshot::channel();
@@ -6280,25 +6262,32 @@ mod said_tests {
         for stats in people.values() {
             stats.set_heard();
         }
-        let chains = std::collections::HashMap::from([(b.clone(), vec![20, 21, 99]), (c.clone(), vec![30, 31, 99])]);
-        let routing = Routing { guests: Arc::default(), ours: 10, far: None };
+        // Both came in on our session to the relay: b's camera, and c's
+        // presence, c having no camera.
+        let ways = Arc::new(arrival::Ways::default());
+        let node = moq_net::NodeId::random();
+        let _relay = ways.enter(node, super::super::backup::Way::Main);
+        let came_in = std::collections::HashMap::from([
+            ((b.clone(), super::super::grace::Strand::Camera), Some(node.get())),
+            ((c.clone(), super::super::grace::Strand::Presence), Some(node.get())),
+        ]);
+        let routing = Routing { ways, ours: 10, far: None };
         let local = PeerStats::default();
         let me = "a".repeat(64);
         let mut said = std::collections::HashMap::new();
-        note_routes(&chains, &people, &mut said, &routing, true, &local, &me);
+        note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
         assert_eq!(local.routes_out(), None);
         assert_eq!(said.len(), 2, "arrivals are read either way");
+        assert!(said.values().all(|arrival| *arrival == arrival::Arrival::Relay { from: None }), "{said:?}");
         local.set_map_open(true);
-        note_routes(&chains, &people, &mut said, &routing, true, &local, &me);
+        note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
         let document = local.routes_out().expect("worked out while the map is open");
         let reported = super::super::web::read_routes(&document, &me).unwrap();
-        // Each one's gate is in their chain alone, so theirs; the relay's hop
-        // ends both chains, so it is the meeting place.
         assert_eq!(reported.default, Some(vec![super::super::web::Hop::Venue]));
         assert!(reported.except.is_empty());
-        assert_eq!((reported.origin, reported.venue.as_slice(), reported.heard), (Some(10), &[99][..], Some(2)));
+        assert_eq!((reported.origin, reported.venue.as_slice(), reported.heard), (Some(10), &[][..], Some(2)));
         local.set_map_open(false);
-        note_routes(&chains, &people, &mut said, &routing, true, &local, &me);
+        note_routes(&came_in, &people, &mut said, &routing, true, &local, &me);
         assert_eq!(local.routes_out(), None);
     }
 }
@@ -6339,7 +6328,7 @@ mod grace_tests {
             },
             news: None,
             routing: Routing {
-                guests: Arc::default(),
+                ways: Arc::default(),
                 ours: origin.node().get(),
                 far: None,
             },
@@ -6731,11 +6720,15 @@ mod stats_line_tests {
         // The fields that were there before are still there.
         assert!(line.get("video_late_ms").is_some() && line.get("audio_discarded_ms").is_some(), "{line}");
 
-        // A sender on a backup is credited to the backup, by its tag.
+        // Read through a backup: credited to the backup, by its tag. What
+        // the sender says about where they send plays no part.
         let on_backup = PeerStats::default();
-        on_backup.set_arrival(Some(Arrival::Relay { from: None }));
-        on_backup.set_sending(Some(Sending::Backup("relay:0123abcd".into())));
+        on_backup.set_arrival(Some(Arrival::Backup { tag: "relay:0123abcd".into(), from: None }));
         assert_eq!(peer_line(1.0, "me", &b, &on_backup, Some(&ours))["node"], "relay:0123abcd");
+        let said_backup = PeerStats::default();
+        said_backup.set_arrival(Some(Arrival::Relay { from: None }));
+        said_backup.set_sending(Some(Sending::Backup("relay:0123abcd".into())));
+        assert_eq!(peer_line(1.0, "me", &b, &said_backup, Some(&ours))["node"], "relay");
 
         let through_host = PeerStats::default();
         through_host.set_arrival(Some(Arrival::Host { id: id('h'), from: None }));
