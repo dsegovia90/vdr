@@ -776,6 +776,11 @@ pub struct PeerStats {
     /// the latest reading in ms ([`UNKNOWN`] before the first).
     video_late: std::sync::Mutex<Lateness>,
     video_late_ms: AtomicU32,
+    /// Times a player of their video was replaced for delivering nothing
+    /// while they said their camera was on (`follow::STALLED`), ever: a
+    /// safety net that should not fire, counted so a run shows whether it
+    /// does.
+    stalls: AtomicU32,
     /// Their playout buffer and what catch-up did to it, as their audio task
     /// last said. `None` before their first audio.
     audio_sync: std::sync::Mutex<Option<SyncSnapshot>>,
@@ -989,6 +994,7 @@ impl Default for PeerStats {
             audio_dry: AtomicU32::new(0),
             video_late: std::sync::Mutex::new(Lateness::default()),
             video_late_ms: AtomicU32::new(UNKNOWN),
+            stalls: AtomicU32::new(0),
             audio_sync: std::sync::Mutex::new(None),
             sharing: AtomicBool::new(false),
             transcribing: AtomicBool::new(false),
@@ -1658,6 +1664,16 @@ impl PeerStats {
             UNKNOWN => None,
             ms => Some(ms),
         }
+    }
+
+    /// A player of their video was replaced as stalled: how many times now.
+    pub(super) fn stalled(&self) -> u32 {
+        self.stalls.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// How many times a player of their video was replaced as stalled.
+    pub(super) fn stalls(&self) -> u32 {
+        self.stalls.load(Ordering::Relaxed)
     }
 
     /// Their audio's latest sync numbers, for the stats file.

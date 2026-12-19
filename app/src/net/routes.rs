@@ -826,6 +826,37 @@ async fn a_host_passes_guests_on_only_as_a_proxy() {
     }
 }
 
+/// A client session on an origin of the default (local) link asks its
+/// peer to announce only what that origin's readers want, and nothing
+/// while nobody reads (moq-net's `discovery.rs`); one on a peer link asks
+/// for everything its scope reaches, at once. So a member bridging two
+/// relays with one proxying origin carries nothing between them unless
+/// something on it reads the room, as a host's attendance loop does, or
+/// its sessions are peer links.
+#[tokio::test]
+async fn a_bridge_asks_its_relays_only_for_what_it_reads() {
+    for (link, read) in [(Link::Local, false), (Link::Local, true), (Link::Peer, false)] {
+        let a = Relay::start().await;
+        let b = Relay::start().await;
+        let camera = camera();
+        let _publishing = established(client().with_publisher(&camera.outbound).connect(a.url())).await;
+        let bridge = relaying();
+        let _reading = read.then(|| {
+            let mut announced = bridge.consume().announced();
+            Task(tokio::spawn(async move { while announced.next().await.is_some() {} }))
+        });
+        let subscriber = bridge.clone().with_link(link);
+        let _to_a = established(client().with_publisher(bridge.consume()).with_subscriber(subscriber.clone()).connect(a.url())).await;
+        let _to_b = established(client().with_publisher(bridge.consume()).with_subscriber(subscriber).connect(b.url())).await;
+        let viewer = viewer(&[&b]).await;
+        let bridged = tokio::time::timeout(QUIET * 2, super::testing::served(&viewer.inbound.consume(), PATH)).await.ok().flatten().is_some();
+        assert_eq!(bridged, read || link == Link::Peer, "{link:?}, read: {read}");
+        if bridged {
+            Reader::follow(&viewer.inbound).frames(5).await;
+        }
+    }
+}
+
 /// A route names the session it came in on only where the session was
 /// given a peer or upstream handle of the origin, and then by the id the
 /// session assigned its peer. On a local handle, as the app's are now, it
@@ -1191,3 +1222,4 @@ async fn on_our_relay_a_sigterm_moves_one_identity_to_the_other_relay() {
     assert_eq!(carrier(after), Some(1), "the upload did not move to the other relay");
     drop(b);
 }
+

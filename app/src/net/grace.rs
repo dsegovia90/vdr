@@ -1,20 +1,27 @@
-//! Retractions held back a moment, so a change of route is never shown as a
-//! person leaving.
+//! Retractions held back a moment, so a path that is unserved for an
+//! instant is never shown as a person leaving.
 //!
-//! **The library ends a read whenever its route changes, and says so with a
-//! bounce**: the path is retracted and at once announced again, and whoever
-//! holds the old broadcast asks for a fresh one. It never carries a read
-//! across to another route, because two routes to one path can carry two
-//! different broadcasts. So every relay going, every move of the call and
-//! every spare taking over reaches the attendance loop as a retraction then
-//! an announcement of the same person. Acted on as it arrives, that is a
-//! tile leaving and coming back, a presence forgotten and heard again, and,
-//! in a call that is not a room, a hang-up.
+//! **A change of route no longer withdraws anything.** On moq-lite-07 every
+//! way someone's broadcast reaches us under one identity is one stream: the
+//! library carries reads across a relay going, the call moving or a spare
+//! taking over, and the path stays listed. Another identity taking the path
+//! (their app restarted) keeps it listed too, and each reader follows it
+//! there itself (`follow.rs`). So most of what this used to absorb (the old
+//! library's bounce on every change of route) is gone.
+//!
+//! **What still withdraws a path that comes back**: nothing that reaches us
+//! serves it for a moment. The only way to them went (the relay we share
+//! with them stopped, and neither of us holds another way they offer on):
+//! the library holds the route unavailable for under a second, then lists
+//! the path absent, and lists it again once a session to them is back. Or
+//! they left and rejoined at once with the same key. Acted on as it arrives,
+//! that is a tile leaving and coming back, a presence forgotten and heard
+//! again, and, in a call that is not a room, a hang-up.
 //!
 //! So a retraction starts a [`GRACE`] instead, and an announcement of the
-//! same thing within it is a change of route: the readers are started again
-//! on the new broadcast and nothing else changes. Only a grace that runs out
-//! is a leave. A goodbye said in presence ends every grace of theirs at once,
+//! same thing within it is no leave: the readers, which follow the path
+//! themselves, are already reading it again. Only a grace that runs out is a
+//! leave. A goodbye said in presence ends every grace of theirs at once,
 //! so a deliberate leave is as quick as it ever was; an abrupt one already
 //! waits out the session's linger, and now this as well.
 //!
@@ -23,22 +30,12 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// How long a retraction waits for its announcement to return. A bounce's
-/// two halves arrive together, a relay's forwarded one a round trip later,
-/// but a route that ranks worse than the one lost is held back by the
-/// library for two seconds after a retraction (its quarantine of a stale
-/// path): this outlasts that, so even then the route change is a freeze, not
-/// a leave.
-///
-/// **The holds of several hops overlap rather than add**, read in moq-net's
-/// source: each announce cursor starts its quarantine when it delivers the
-/// retraction, and retractions are never held, so every hop's starts within
-/// the path's delay of the first. The worse route a relay releases after its
-/// two seconds reaches us when our own quarantine, started as long after
-/// theirs as the retraction took to come, ends too. So the longest wait is
-/// two seconds plus the path's delay, and the half second over that covers
-/// paths up to about that long. Longer would cost every abrupt leave the
-/// same again, on top of the session's linger.
+/// How long a retraction waits for its announcement to return. Long enough
+/// for a quick rejoin or a session that comes straight back to list the path
+/// again (a redial's first wait is a second, moq-net's reconnect backoff);
+/// short, because every abrupt leave pays it on top of the session's linger.
+/// Kept at what the old library's bounce needed, which was measured in
+/// calls; on moq-lite-07 it is not known to need to be this long.
 pub(super) const GRACE: Duration = Duration::from_millis(2500);
 
 /// What of a person's a retraction was for.

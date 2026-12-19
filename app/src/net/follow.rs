@@ -1,24 +1,25 @@
 //! Reading what someone offers -- their video, their voice, their screen --
 //! for as long as they are here, whichever way it comes.
 //!
-//! **A read ends whenever its route changes.** A room reached through several
-//! sessions changes the route to a peer whenever the call moves or a session
-//! goes, and the library never carries a read across that: two routes to one
-//! path may carry two different broadcasts, so it ends the broadcast it
-//! served and bounces the path's announcement (retracted, then announced
-//! again). The attendance loop takes the bounce as a change of route and
-//! starts the readers again on the fresh broadcast at once (`grace.rs`).
-//! Readers here also ask again by themselves when a read ends, for the
-//! cases no bounce reaches us: an older relay that still carries reads
-//! across, or a single track ended while its broadcast stays.
+//! **One stream, followed across its identities.** Every way someone's
+//! broadcast reaches us under one identity is one stream to the library: a
+//! change of route within it (a relay going, the call moving, a spare
+//! taking over) carries the read across in place, with no new broadcast, so
+//! nothing here sees it (`routes.rs` pins it). Another identity taking the
+//! path is another stream: they restarted the app, or published the
+//! broadcast again (a share stopped and started). The library keeps the path
+//! listed throughout, so the attendance loop sees nothing; only its `follow`
+//! hands out the new broadcast. So each reader follows the path itself
+//! ([`Streams`]) and starts again on each new stream at once, its player
+//! replaced, since groups count afresh in a new stream.
 //!
-//! **Asking again backs off while the broadcast is still open.** A read that
-//! ends with its broadcast closed is a route that changed, and the next ask
-//! is answered by the new one, so it is asked at once. A read that ends with
-//! its broadcast open will most likely end the same way if asked straight
-//! away (the library ends a track whose peer copy died, and a returning
-//! reader of it gets nothing until the broadcast itself ends), so the wait
-//! doubles up to [`AGAIN_MAX`], and is cut short when the broadcast closes.
+//! **A read that ends on a stream that is still served is asked for again,
+//! backing off while the broadcast stays open.** A track can end while its
+//! broadcast stays (its publisher dropped it unfinished), and asked for again
+//! at once it would most likely end the same way, so the wait doubles up to
+//! [`AGAIN_MAX`]. A read whose broadcast closed waits for the stream that
+//! serves the path next: `follow` hands it out, even under the same identity
+//! after a gap.
 //!
 //! **The catalog and the media are read apart.** The catalog is followed for
 //! the whole call, not read once until something is offered, so a rendition
@@ -26,8 +27,8 @@
 //! acted on. The player of a rendition runs in a task of its own and is left
 //! alone while it is healthy: a catalog cut off under a player that is still
 //! delivering costs the player nothing, and a player is only replaced when
-//! the rendition it plays changes or its read ends. Its read is never
-//! cancelled from here, which the decoders do not survive.
+//! the rendition it plays changes, its read ends, or a new stream takes over.
+//! Its read is never cancelled from here, which the decoders do not survive.
 //!
 //! What a player does with what it reads is its own: video stays newest-wins
 //! and audio stays buffered (`audio.rs`), and a player that is replaced
@@ -37,22 +38,17 @@
 //!
 //! **A read that hears no catalog at all is asked for again too.** A
 //! catalog's newest group is there for any new reader, so a first one that
-//! has not come within [`PATIENCE`] is not coming on this read: the route
-//! it was given is waiting on a group that does not exist yet, as one
-//! carried across a change of route by an older relay does. Asking again
-//! may be answered by a better route; the publisher writing its catalog
-//! again ends the wait either way. Only the first catalog of a read is
-//! waited for like this: after it, a catalog that is quiet has simply not
-//! changed.
+//! has not come within [`PATIENCE`] is not coming on this read. Only the
+//! first catalog of a read is waited for like this: after it, a catalog that
+//! is quiet has simply not changed.
 //!
 //! **A player that delivers nothing while its sender says it sends is
-//! replaced** ([`STALLED`]): a read can be left on a copy whose source has
-//! gone quiet without ending, and no bounce reaches us to say so, as a relay
-//! that carries reads across a change of route leaves one. The picture then
-//! freezes for good, with nothing in the log. So a reader that can count
-//! what it delivered ([`Reader::delivered`]) is watched: no frame for that
-//! long, with the sender's camera on, and the player is dropped and the
-//! broadcast asked for again as if its read had ended.
+//! replaced** ([`STALLED`]), and each time is counted (the log, and
+//! `video_stalls` in `--stats`). A safety net: it was built for reads left on
+//! a copy whose source went quiet without ending, seen with an older relay,
+//! and nothing on moq-lite-07 is known to need it. A frozen picture with
+//! nothing in the log is the failure it stops; the count says whether it
+//! still fires.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -289,12 +285,77 @@ pub(in crate::net) trait Reader: Send {
     fn delivered(&self) -> Option<(u64, bool)> {
         None
     }
+
+    /// Its player was replaced for delivering nothing ([`STALLED`]): how
+    /// many times that has happened for this peer, when it keeps count.
+    fn stalled(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// Where to ask for a peer's broadcast again.
 pub(in crate::net) struct Asking {
     pub inbound: moq_net::origin::Consumer,
     pub path: String,
+}
+
+/// The streams that serve one path, as the library's `follow` hands them
+/// out, less the one already being read.
+pub(in crate::net) struct Streams {
+    following: Option<moq_net::origin::Following>,
+    /// The broadcast being read before `follow` handed out anything, to
+    /// tell its first answer, the stream already being read, from a new
+    /// one. Every later answer is new: the library hands a stream out once.
+    reading: Option<moq_net::broadcast::Consumer>,
+}
+
+impl Streams {
+    /// Follows `asking`'s path, reading `broadcast` now. Without `asking`
+    /// there is nothing to follow, and no new stream ever comes.
+    pub(in crate::net) fn new(asking: Option<&Asking>, broadcast: &moq_net::broadcast::Consumer) -> Self {
+        let following = asking.and_then(|asking| match asking.inbound.follow(asking.path.as_str(), None) {
+            Ok(following) => Some(following),
+            Err(error) => {
+                tracing::warn!("cannot follow {}: {error:#}", asking.path);
+                None
+            }
+        });
+        Self {
+            following,
+            reading: Some(broadcast.clone()),
+        }
+    }
+
+    /// The next stream to read: one under another identity, or the path's
+    /// stream again once the one being read has closed. The path going
+    /// offline is waited through, since whether that is a leave is the
+    /// attendance loop's to say. Never returns without a path to follow.
+    /// Safe to drop while waiting: the library keeps its progress.
+    pub(in crate::net) async fn next(&mut self) -> moq_net::broadcast::Consumer {
+        let Some(following) = self.following.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            match following.available().await {
+                Ok(Some(broadcast)) => {
+                    let same = self.reading.take().is_some_and(|reading| {
+                        !reading.is_closed() && reading.info().identity.is_some() && reading.info().identity == broadcast.info().identity
+                    });
+                    if same {
+                        continue;
+                    }
+                    return broadcast;
+                }
+                // Offline: the next one is whatever serves it next.
+                Ok(None) => self.reading = None,
+                Err(moq_net::Error::Closed) => return std::future::pending().await,
+                // A refusal: the library waits for the route to change
+                // before it asks again, so this does not spin.
+                Err(error) => tracing::debug!("following a path: {error:#}"),
+            }
+        }
+    }
+
 }
 
 /// Follows `broadcast`'s catalog and plays what `reader` picks from it,
@@ -307,6 +368,7 @@ pub(in crate::net) async fn follow<R: Reader>(
     mut reader: R,
 ) {
     let what = R::WHAT;
+    let mut streams = Streams::new(asking.as_ref(), &broadcast);
     let mut next = Some(broadcast);
     // Whether we are asking again, so an outage is said once and its end too.
     let mut lost = false;
@@ -325,24 +387,42 @@ pub(in crate::net) async fn follow<R: Reader>(
     // The broadcast whose read just ended, when one did: how long to wait
     // before asking again depends on whether it has closed.
     let mut ended: Option<moq_net::broadcast::Consumer> = None;
+    // The broadcast last read, however its read ended: what is read again
+    // after the wait while it is open.
+    let mut last: Option<moq_net::broadcast::Consumer> = None;
     let mut quiet = Quiet::default();
     loop {
         let broadcast = match next.take() {
             Some(broadcast) => broadcast,
             None => {
-                let Some(asking) = &asking else { return };
-                again.wait(ended.take().as_ref()).await;
+                if asking.is_none() {
+                    return;
+                }
+                // A new stream at once; otherwise, after the wait, the same
+                // broadcast if it is still open, or the next stream if not.
+                let ended = ended.take();
+                let fresh = tokio::select! {
+                    fresh = streams.next() => Some(fresh),
+                    _ = again.wait(ended.as_ref()) => None,
+                };
                 if held.is_some_and(|at| at <= tokio::time::Instant::now()) {
                     held = None;
                     if playing.is_none() {
                         reader.stopped();
                     }
                 }
-                match asking.inbound.request(asking.path.as_str(), None).await {
-                    Ok(broadcast) => broadcast,
-                    Err(error) => {
-                        tracing::debug!("{peer}'s {what} is not there to ask for yet: {error:#}");
-                        continue;
+                match (fresh, last.take().filter(|last| !last.is_closed())) {
+                    (Some(fresh), _) => fresh,
+                    (None, Some(last)) => last,
+                    (None, None) => {
+                        let fresh = streams.next().await;
+                        if held.is_some_and(|at| at <= tokio::time::Instant::now()) {
+                            held = None;
+                            if playing.is_none() {
+                                reader.stopped();
+                            }
+                        }
+                        fresh
                     }
                 }
             }
@@ -350,6 +430,7 @@ pub(in crate::net) async fn follow<R: Reader>(
         if asking.is_some() {
             overdue.began(tokio::time::Instant::now());
         }
+        last = Some(broadcast.clone());
         again.began();
         // The subscribe is waited on with the same patience as what it
         // brings: a route with nothing behind it can hold either.
@@ -397,6 +478,20 @@ pub(in crate::net) async fn follow<R: Reader>(
                 }
             };
             tokio::select! {
+                fresh = streams.next() => {
+                    // Another stream: its groups count afresh, so whatever
+                    // plays the old one is let go, the picture held until
+                    // the new one plays.
+                    tracing::info!("{peer}'s {what} is a new stream; reading it");
+                    if playing.take().is_some() {
+                        held.get_or_insert(tokio::time::Instant::now() + HOLD);
+                    }
+                    failed = None;
+                    quiet.reset();
+                    lost = false;
+                    next = Some(fresh);
+                    break;
+                }
                 snapshot = catalog.next() => match snapshot {
                     Ok(Some(moq_json::Timed { value: snapshot, .. })) => {
                         overdue.heard();
@@ -480,6 +575,10 @@ pub(in crate::net) async fn follow<R: Reader>(
                         playing = None;
                         quiet.reset();
                         held.get_or_insert(tokio::time::Instant::now() + HOLD);
+                        let times = reader.stalled().map(|times| format!(", stall {times} for them")).unwrap_or_default();
+                        // Said whether or not an outage is already said: the
+                        // count is what judges the safety net.
+                        tracing::info!("{peer}'s {what} delivered nothing for {}s while they say it is on; replacing the player{times}", STALLED.as_secs());
                         lose(&mut lost, &peer, what, &format!("nothing for {}s while they say it is on", STALLED.as_secs()));
                         ended = Some(broadcast.clone());
                         break;

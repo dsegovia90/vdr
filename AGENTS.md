@@ -354,26 +354,40 @@ focus.
   frame), and two futures in one `select!` are one task. The symptom is not
   scheduling-shaped: audio sets up perfectly and then nothing arrives. **And it
   looks fixed in a release build**, where the work fits between frames.
+- **Every way in offers our broadcasts as one stream** (`sessions::Gate`):
+  each gate claims each path under the identity its outbound route was
+  given, so a relay stopping, the call moving or the spare taking over is
+  carried across by the library in place, with no new broadcast and no
+  withdrawal (`routes.rs` pins it). Two identities at one path are two
+  streams: a switch between them restarts readers, and a read left on the
+  old one keeps its session uploading. A broadcast made again (a share
+  restarted, an app restarted) is a new identity, as it must be: its groups
+  count from zero.
+- **Readers follow the path themselves** (`follow::Streams`, the library's
+  `follow`): another identity taking a path keeps it listed, so the
+  attendance loop never sees it; each reader starts again on each new
+  stream, player replaced. A read that ends on a stream still served asks
+  again on a doubling wait (`follow::Again`), never four times a second.
 - **A withdrawal is a leave only after its grace** (`net/grace.rs`, 2.5 s).
-  The library bounces a path on every change of route, so a relay stopping
-  or the call moving reaches the attendance loop as a retraction then the
-  same announcement. Within the grace that is a change of route: the
-  person's readers start again on the fresh broadcast, into the tile they
-  have, with no `Left`, no presence forgotten, and no hang-up in a call that
-  is not a room. A goodbye said in presence makes every withdrawal of theirs
-  a leave at once, and a share whose presence says it stopped comes down at
-  the next once-a-second look; only an abrupt leave pays the grace, on top
-  of the session's linger. Readers that lose a read with the broadcast still
-  open ask again on a doubling wait (`follow::Again`), never four times a
-  second for ever.
+  A path is listed absent only when nothing that reaches us serves it (the
+  only way to them went, or they rejoined at once); listed again within the
+  grace it is no leave, and their readers are already reading it again:
+  no `Left`, no presence forgotten, no hang-up in a call that is not a room.
+  A goodbye said in presence makes every withdrawal of theirs a leave at
+  once, and a share whose presence says it stopped comes down at the next
+  once-a-second look; only an abrupt leave pays the grace, on top of the
+  session's linger.
+- **A host's sessions to the relay carry the room only because it reads
+  the room.** A client session on a local-link origin asks its peer only for
+  what that origin's readers want (moq-net's `discovery.rs`); the host's
+  attendance loop reads everything, so it asks for everything. A bridge
+  nobody reads carries nothing (`routes.rs` pins it).
 - **A video tile with no frame for five seconds, while that person's
   presence says the camera is on, asks for their broadcast again**
-  (`follow::STALLED`). A read can be left on a copy that went quiet without
-  ending and without a bounce: seen on a second host's reads of guests after
-  stock moq-relay 0.14 came back and the guests moved their media back to it
-  (frozen for good before; on master too). That was seen on 0.14 and has not
-  been tried on 0.17. Why that read strands is not established; `sessions.rs` has the test, ignored unless
-  `VDR_TEST_RELAY_BIN` names a moq-relay binary.
+  (`follow::STALLED`), and counts it (the log, `video_stalls` in `--stats`).
+  A safety net: a read left on a copy that went quiet without ending was
+  seen on stock moq-relay 0.14, and nothing on moq-lite-07 is known to need
+  it. Retire it once runs show it never fires.
 - **A person's volume above 100% is applied to the samples in our code**
   (`audio/boost.rs`, behind a limiter), not through the sink: moq-audio's
   sink volume stops at 1. The part up to 1 still goes through the sink.
