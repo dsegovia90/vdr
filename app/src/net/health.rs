@@ -45,12 +45,14 @@
 //! slow from here only. A call of two has no views that survive removing
 //! someone, so its verdicts rest on our own sessions.
 //!
-//! **A view is credited to the sender's first hop** (where their `via` says
-//! their media goes, or for our own views the route it reached us by). That
-//! is wrong when a host bridges a sender through the relay to a receiver, so
-//! `--stats` carries the counts behind each verdict (`views`, `views_poor`,
-//! `views_held`) for such cases to be found later. `routes.json` would say
-//! better, but it exists only while someone has the map open.
+//! **A view is credited to one node of its path.** Another receiver's, to
+//! the sender's first hop, on the sender's word (their `via`); our own, to
+//! the last hop, the session of ours the media came in on, which we observe
+//! (`arrival`). Both are wrong when a host bridges a sender through the
+//! relay to a receiver, so `--stats` carries the counts behind each verdict
+//! (`views`, `views_poor`, `views_held`) for such cases to be found later.
+//! Without our own views, three people make only four views of a node, and
+//! no verdict of reports survives taking one person out.
 //!
 //! **The numbers are guesses** except where they are `quality`'s, to be
 //! tuned against real slow calls.
@@ -323,23 +325,16 @@ pub(crate) fn node_of_sending(sending: &Sending) -> Option<String> {
     }
 }
 
-/// The node someone's media reached us through, given where they say it
-/// goes (`their_via`).
-///
-/// **A route's chain cannot tell the main relay from a backup**: both are a
-/// relay's hop we did not dial as a host, so both read as
-/// [`Arrival::Relay`]. A sender who says their media goes to a backup is
-/// read through it: they are on a backup only while the main relay is not
-/// live for them, and then they offer nothing there, not even a spare.
-/// Wrong when a host bridges their media from the backup onto the main
-/// relay and we read it there: the view is then credited to the backup.
-/// Inferred, not observed.
-pub(crate) fn node_of_arrival(arrival: &Arrival, their_via: Option<&Sending>) -> Option<String> {
-    match (arrival, their_via) {
-        (Arrival::Direct, _) => None,
-        (Arrival::Relay { .. }, Some(Sending::Backup(tag))) => Some(tag.clone()),
-        (Arrival::Relay { .. }, _) => Some(RELAY.to_string()),
-        (Arrival::Host { id, .. }, _) => Some(id.clone()),
+/// The node someone's media reached us through: the session of ours it
+/// came in on, the main relay, a backup by its tag, or a host (`arrival`).
+/// Observed, not anyone's word. A sender on a host whose media the relay
+/// carries to us is credited to the relay, the last node before us.
+pub(crate) fn node_of_arrival(arrival: &Arrival) -> Option<String> {
+    match arrival {
+        Arrival::Direct => None,
+        Arrival::Relay { .. } => Some(RELAY.to_string()),
+        Arrival::Backup { tag, .. } => Some(tag.clone()),
+        Arrival::Host { id, .. } => Some(id.clone()),
     }
 }
 
@@ -766,12 +761,14 @@ mod tests {
         assert_eq!(Node::Backup(tag.to_string()).key(), tag);
         assert_eq!(Node::Backup(tag.to_string()).spoken(), "backup 0123abcd");
         assert_eq!(node_of_sending(&Sending::Backup(tag.to_string())).as_deref(), Some(tag));
-        let through = Arrival::Relay { from: None };
-        assert_eq!(node_of_arrival(&through, Some(&Sending::Backup(tag.to_string()))).as_deref(), Some(tag), "they are on a backup");
-        assert_eq!(node_of_arrival(&through, Some(&Sending::Relay)).as_deref(), Some(RELAY));
-        assert_eq!(node_of_arrival(&through, None).as_deref(), Some(RELAY));
+        let backup = Arrival::Backup { tag: tag.to_string(), from: None };
+        assert_eq!(node_of_arrival(&backup).as_deref(), Some(tag));
+        // The session we read them on, whatever they say: on a host the
+        // relay carries to us, they are the relay's.
+        assert_eq!(node_of_arrival(&Arrival::Relay { from: Some("h".repeat(64)) }).as_deref(), Some(RELAY));
         let host = Arrival::Host { id: "h".repeat(64), from: None };
-        assert_eq!(node_of_arrival(&host, Some(&Sending::Backup(tag.to_string()))), Some("h".repeat(64)));
+        assert_eq!(node_of_arrival(&host), Some("h".repeat(64)));
+        assert_eq!(node_of_arrival(&Arrival::Direct), None);
     }
 
     fn id(c: char) -> String {
@@ -973,6 +970,51 @@ mod tests {
         ];
         let got = views(&me, &ours, Some(RELAY.to_string()), &peers);
         assert_eq!(got, vec![view('a', 'm', RELAY, Quality::Poor), view('m', 'a', RELAY, Quality::Held)]);
+    }
+
+    /// The views a call of three makes, as `judge_nodes` gathers them on
+    /// `m`: everyone on the relay saying so, each report and ours graded by
+    /// `q`, and our own views credited where the route came in when
+    /// `arrived`.
+    fn three(q: impl Fn(char, char) -> Quality, arrived: bool) -> Vec<View> {
+        let (me, a, b) = (id('m'), id('a'), id('b'));
+        let seen = |receiver: char, senders: [char; 2]| {
+            senders.iter().map(|&sender| (id(sender), Seen { q: q(sender, receiver), ..Seen::default() })).collect::<BTreeMap<_, _>>()
+        };
+        let arrival = arrived.then(|| node_of_arrival(&Arrival::Relay { from: None })).flatten();
+        let relay = node_of_sending(&Sending::Relay);
+        let peers = vec![
+            Peer { id: &a, via: relay.clone(), seen: seen('a', ['m', 'b']), arrival: arrival.clone() },
+            Peer { id: &b, via: relay.clone(), seen: seen('b', ['m', 'a']), arrival },
+        ];
+        views(&me, &seen('m', ['a', 'b']), relay, &peers)
+    }
+
+    #[test]
+    fn in_a_call_of_three_our_own_views_make_a_relay_bad_for_everyone_sluggish() {
+        let views = three(|_, _| Quality::Poor, true);
+        let tally = tally(&views, RELAY);
+        assert_eq!((tally.views, tally.poor, tally.q), (6, 6, Quality::Poor));
+        assert_eq!(verdict(None, &[], tally).why, Why::Reports);
+        // Without them there are four, and no verdict survives taking one
+        // person out.
+        let without = three(|_, _| Quality::Poor, false);
+        assert_eq!((tally_of(&without).views, tally_of(&without).q), (4, Quality::Unknown));
+    }
+
+    #[test]
+    fn in_a_call_of_three_one_persons_bad_network_is_not_the_relay() {
+        // Our own download, and then b's upload, alone.
+        for bad in [|_: char, r: char| r == 'm', |s: char, _: char| s == 'b'] {
+            let views = three(|s, r| if bad(s, r) { Quality::Poor } else { Quality::Good }, true);
+            assert_eq!(tally(&views, RELAY).views, 6);
+            assert_ne!(tally(&views, RELAY).q, Quality::Poor);
+            assert_ne!(verdict(None, &[], tally(&views, RELAY)).health, Health::Sluggish);
+        }
+    }
+
+    fn tally_of(views: &[View]) -> Tally {
+        tally(views, RELAY)
     }
 
     #[test]

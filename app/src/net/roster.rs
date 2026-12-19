@@ -358,7 +358,7 @@ mod tests {
         config.subscriber = Some(shared.clone());
         let server = config.init().unwrap().bind().await.unwrap();
         let port = server.local_addr().unwrap().port();
-        let (accepting, _) = accept(server, door, None, Arc::new(super::super::Metrics::default()), None, None, None);
+        let (accepting, _) = accept(server, door, None, Arc::new(super::super::Metrics::default()), None, None);
         (shared, port, accepting)
     }
 
@@ -407,7 +407,7 @@ mod tests {
             },
             news: None,
             routing: Routing {
-                guests: Arc::default(),
+                ways: Arc::default(),
                 ours: inbound.node().get(),
                 far: None,
             },

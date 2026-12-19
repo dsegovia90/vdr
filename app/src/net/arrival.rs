@@ -1,51 +1,50 @@
-//! Through whom someone's broadcasts reach us, read off the hop chain of the
-//! route announced to us, and where our own go.
+//! Through whom someone's broadcasts reach us, and where our own go.
 //!
-//! **A chain names origins, oldest first**, and each receiving side appends the
-//! hop of the session it heard the route on (the sender appends its own on
-//! wires before moq-lite-05; the chain comes out the same). So the last hop is
-//! the far side of the session it reached us through. As this app builds them:
+//! **What we observe is the last hop only: which of our own sessions a
+//! route came in on.** moq-net names it on the route itself
+//! (`RouteInfo::peer_node`, origin.rs:800-813 in moq-net 0.22.3): the id the
+//! session assigned its peer, for a route a session landed through a
+//! `Link::Peer` or `Link::Upstream` handle of the origin, and nothing for a
+//! route that entered here, published in-process or landed by a session on
+//! a `Link::Local` handle. A route no longer carries the chain of hops it
+//! came through, so nothing beyond our own session can be read off it.
 //!
-//! ```text
-//! a member through the relay            [member, gate, relay]
-//! a member on a host we are on          [member, gate, host]
-//! a member on a host bridged to relay   [member, gate, host, relay]
-//! a member on the relay, via a host     [member, gate, relay, host]
-//! a host's own, directly                [host]
-//! a host's own, through the relay       [host, relay]
-//! a member who is our guest, we host    [member, gate]
-//! ```
+//! So every session a join dials is handed a peer handle of the inbound
+//! origin, and its id is kept here with the way it is ([`Ways`]): the main
+//! relay, a backup by tag, or a host by endpoint id. The sessions we
+//! accept, a host's guests', keep the local handle, so a route naming no
+//! session is one that came in on a guest's session (our own broadcasts are
+//! never read back). Readers are only ever handed the selected route of a
+//! path (read in the same doc comment), so the session named is the one the
+//! library serves the broadcast from, and when the library moves the read to
+//! another of our sessions in place the route is delivered again with the
+//! new session's id (`RouteKind::Update`).
 //!
-//! A member on a single session (no hosts known) has no gate: `[member, relay]`.
+//! **Why a peer handle, and what it costs.** The only other difference a
+//! peer handle makes to a session of ours that matters here is discovery: a
+//! client session on a local handle asks its peer only for what the
+//! origin's readers want, one on a peer handle for everything its scope
+//! reaches (moq-net's `discovery.rs`, pinned in `routes.rs`). The attendance
+//! loop reads the whole room on every join, so both ask for the same thing:
+//! every announcement in the room, and no media until something reads it.
 //!
-//! **Only some hops can be named.** A host says its origin's hop in presence;
-//! a guest of ours declares its session's hop when it connects. A relay's hop
-//! is told to nobody, and nor is a member's gate, so the two look alike.
-//! Hence the rule: the last hop is the person's own host hop (direct), one of
-//! our guests' sessions (direct), another host's (via them), and **anything
-//! else is the far side of our own session, which is the relay**. That
-//! includes a host whose presence has not arrived yet, and a host on an older
-//! build that states no hop: both read as the relay. In a room hosted with
-//! `--host`, joined at `iroh://<host>/room`, that far side is the host
-//! itself, which states no hop there, so it is named from the address.
+//! **Everything beyond the last hop is the sender's word.** What they say
+//! in presence (`via`: where their media goes first) names the host before
+//! the session we read them on: "via relay, from that host" is a member on
+//! a host whose media the relay carries to us, and it is their claim, not
+//! something any route shows. A relay or a backup before a host we read
+//! them through is never named: it is not a person and has no tile. A path
+//! of more than two hops (a host bridged to a host bridged to the relay) is
+//! lost: it reads as the last hop and the sender's first.
 //!
-//! **The nearest intermediary is named, and the one before it only when it is
-//! a known host**: `[.., host, relay]` reads "via relay, from that host". The
-//! reverse, `[.., relay, host]`, reads only "via that host", because the relay
-//! before it cannot be told from a gate. Telling them apart needs each
-//! member to say its own hops (its publishing hop and its gates), which
-//! `routes.json` does for the room map: [`path_of`] reads the whole chain
-//! and leaves what it cannot name as numbers, for a viewer to name from
-//! everyone's claims (`web`).
-//!
-//! **This is the route the announcement names as best, not a measurement of
-//! where bytes flow.** The library serves a broadcast from the same ranking
-//! the announcement follows, moving make-before-break, so the data follows
-//! within a moment (read in moq-net, not measured); a route that refused a
-//! request is the case where they could differ.
+//! **The last hop is what serves the broadcast, not a measurement of where
+//! the bytes came from**: the library serves a read from the route it
+//! names, moving make-before-break (read in moq-net, not measured).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+use super::backup::Way;
 use super::web::Hop;
 
 /// Through whom someone's broadcasts reach us.
@@ -53,10 +52,14 @@ use super::web::Hop;
 pub enum Arrival {
     /// Straight from them, with nobody between.
     Direct,
-    /// Through the relay (or whatever we joined), and, when it is known, the
-    /// host the relay heard it from.
+    /// Through the room's relay (or whatever we joined), and, when they say
+    /// so, the host their media goes to first.
     Relay { from: Option<String> },
-    /// Through a host, by endpoint id, and the host before it when known.
+    /// Through one of the room's backup relays, by its tag, and the host
+    /// before it when they say so.
+    Backup { tag: String, from: Option<String> },
+    /// Through a host, by endpoint id, and the host before it when they say
+    /// so.
     Host { id: String, from: Option<String> },
 }
 
@@ -87,185 +90,141 @@ pub enum MeetsAt {
     Endpoint(String),
 }
 
-/// What we know when reading one chain.
-pub(crate) struct Known<'a> {
-    /// Their own origin's hop, when they host and say so.
-    pub(crate) theirs: Option<u64>,
-    /// Every host's origin hop, to its endpoint id.
-    pub(crate) hosts: &'a BTreeMap<u64, String>,
-    /// The hops our direct guests' sessions declared, while we host.
-    pub(crate) guests: &'a HashSet<u64>,
-    /// Our own origin's hop.
-    pub(crate) ours: u64,
-    /// The endpoint id on the far side of our session, when it is a person in
-    /// the room rather than a relay: a room hosted with `--host` is joined at
-    /// `iroh://<host>/room`, and that host states no hop.
-    pub(crate) far: Option<&'a str>,
-    /// Whose chain this is.
-    pub(crate) who: &'a str,
-    /// The hops we know to be the meeting place: the last hop of every chain
-    /// [`read`] takes for the relay, since that is the far side of our own
-    /// session to it. Only [`path_of`] uses them, to name the relay where it
-    /// sits further back in a chain.
-    pub(crate) venue: &'a HashSet<u64>,
-}
-
-/// Reads a route's hop chain, oldest first. `None` for a chain that names us,
-/// which the library should never hand back, or names nobody.
-pub(crate) fn read(hops: &[u64], known: &Known<'_>) -> Option<Arrival> {
-    if hops.contains(&known.ours) && known.ours != 0 {
-        return None;
-    }
-    let (&last, before) = hops.split_last()?;
-    if known.theirs == Some(last) || known.guests.contains(&last) {
-        return Some(Arrival::Direct);
-    }
-    // The hop before the nearest, named only when it is a host other than
-    // them: anything else there is their own hop, a gate, or a relay.
-    let from = before
-        .last()
-        .filter(|&&hop| known.theirs != Some(hop))
-        .and_then(|hop| known.hosts.get(hop))
-        .cloned();
-    Some(match (known.hosts.get(&last), known.far) {
-        (Some(id), _) => Arrival::Host { id: id.clone(), from },
-        (None, Some(far)) if far == known.who => Arrival::Direct,
-        (None, Some(far)) => Arrival::Host { id: far.to_string(), from },
-        (None, None) => Arrival::Relay { from },
-    })
-}
-
-/// Whether a chain's last hop is the far side of our session to the meeting
-/// place, as [`read`] judges it: what fills [`Known::venue`].
-pub(crate) fn ends_at_venue(hops: &[u64], known: &Known<'_>) -> bool {
-    matches!(read(hops, known), Some(Arrival::Relay { .. }))
-}
-
-/// Every node between them and us, nearest them first: the whole chain,
-/// where [`read`] names only its last two. `None` where `read` is.
+/// The sessions of ours a route can name, by the id each assigned its peer,
+/// while each lives: what turns a route's session into a way into the room.
 ///
-/// The first hop is their origin and is left out, and so is their own
-/// host hop. A hop further back is named when it is a host's or the
-/// meeting place's, and is otherwise left as a number for a viewer to name
-/// from the claims everyone makes ([`super::web::build_reported`]): a gate
-/// cannot be told from a relay here. The last hop is named as `read` names
-/// it. **Unread for a reader of the second hop**: when it names nobody
-/// and no other chain passes through it, it is taken for their gate and
-/// left out by the caller ([`own_gates`]).
-pub(crate) fn path_of(hops: &[u64], known: &Known<'_>) -> Option<Vec<Hop>> {
-    if hops.contains(&known.ours) && known.ours != 0 {
-        return None;
-    }
-    let (&last, before) = hops.split_last()?;
-    let mut path: Vec<Hop> = Vec::new();
-    if before.is_empty() {
-        // Their origin is the far side of the session: straight from them.
-        // `read` says relay for an unknown lone hop; no chain this app
-        // builds is one, so either would do (inferred from the table above).
-        return Some(path);
-    }
-    let name = |hop: u64| -> Option<Hop> {
-        if known.theirs == Some(hop) {
-            return None;
-        }
-        match known.hosts.get(&hop) {
-            Some(id) if id == known.who => None,
-            Some(id) => Some(Hop::Person(id.clone())),
-            None if known.venue.contains(&hop) => Some(Hop::Venue),
-            None => Some(Hop::Unnamed(hop)),
-        }
-    };
-    path.extend(before[1..].iter().filter_map(|&hop| name(hop)));
-    if known.theirs != Some(last) && !known.guests.contains(&last) {
-        match (known.hosts.get(&last), known.far) {
-            (Some(id), _) if id == known.who => {}
-            (Some(id), _) => path.push(Hop::Person(id.clone())),
-            (None, Some(far)) if far == known.who => {}
-            (None, Some(far)) => path.push(Hop::Person(far.to_string())),
-            (None, None) => path.push(Hop::Venue),
-        }
-    }
-    path.dedup();
-    Some(path)
-}
-
-/// The hops at the second place of `chains` (each person's chain, by id)
-/// that sit nowhere else in any chain: each is the one person's gate, and
-/// so theirs rather than a hop between. A relay or a host is in the chains
-/// of everyone it carries; a gate only in its owner's. **Inferred**, from
-/// how `sessions` makes one gate per session: a relay carrying one person
-/// only looks the same, and is lost from their path for a viewer who does
-/// not hear their own report.
-pub(crate) fn own_gates<'c>(chains: impl IntoIterator<Item = &'c [u64]> + Clone) -> HashSet<u64> {
-    let mut seen: HashMap<u64, usize> = HashMap::new();
-    for chain in chains.clone() {
-        let mut hops: Vec<u64> = chain.iter().skip(1).copied().collect();
-        hops.sort_unstable();
-        hops.dedup();
-        for hop in hops {
-            *seen.entry(hop).or_default() += 1;
-        }
-    }
-    chains
-        .into_iter()
-        .filter(|chain| chain.len() >= 3)
-        .map(|chain| chain[1])
-        .filter(|hop| seen.get(hop) == Some(&1))
-        .collect()
-}
-
-/// The hops our direct guests' sessions declared, while each session lives.
-///
-/// **Display only.** A hop is the guest's own claim, unauthenticated; it
-/// decides nothing but a log line and a tile's border. Counted, because one guest can hold
-/// two sessions for a moment across a redial.
+/// Ids are drawn at random per connection by moq-tokio and kept across its
+/// reconnects (read in its `connection.rs`), so one entry per dial, taken
+/// back when the dial is dropped ([`Entered`]).
 #[derive(Default)]
-pub(crate) struct Guests(std::sync::Mutex<HashMap<u64, usize>>);
+pub(crate) struct Ways(Mutex<HashMap<u64, Way>>);
 
-impl Guests {
-    pub(crate) fn add(&self, hop: u64) {
-        if let Ok(mut hops) = self.0.lock() {
-            *hops.entry(hop).or_default() += 1;
+impl Ways {
+    /// Keeps `node` as `way` until the returned guard is dropped.
+    pub(crate) fn enter(self: &Arc<Self>, node: moq_net::NodeId, way: Way) -> Entered {
+        let node = node.get();
+        if let Ok(mut ways) = self.0.lock() {
+            ways.insert(node, way);
         }
+        Entered { ways: self.clone(), node }
     }
 
-    pub(crate) fn remove(&self, hop: u64) {
-        if let Ok(mut hops) = self.0.lock() {
-            if let Some(count) = hops.get_mut(&hop) {
-                *count -= 1;
-                if *count == 0 {
-                    hops.remove(&hop);
-                }
-            }
-        }
+    /// The way a route's session is, `None` for one we do not hold (any
+    /// more).
+    pub(crate) fn of(&self, node: u64) -> Option<Way> {
+        self.0.lock().ok().and_then(|ways| ways.get(&node).cloned())
     }
 
-    pub(crate) fn hops(&self) -> HashSet<u64> {
-        self.0.lock().map(|hops| hops.keys().copied().collect()).unwrap_or_default()
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().map(|ways| ways.len()).unwrap_or(0)
+    }
+}
+
+/// One session's entry in [`Ways`], taken back on drop: a dial is dropped
+/// mid-await when a join lets a session go, so a removal written after an
+/// await would never run.
+pub(crate) struct Entered {
+    ways: Arc<Ways>,
+    node: u64,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        if let Ok(mut ways) = self.ways.0.lock() {
+            ways.remove(&self.node);
+        }
+    }
+}
+
+/// Where a route came in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// On no session of ours that names itself: a guest's, while we host.
+    Here,
+    /// On one of our sessions, which is this way into the room.
+    Session(Way),
+}
+
+impl Entry {
+    /// What a route's `peer_node` says, given the sessions we hold. `None`
+    /// for a session we no longer hold: nothing to say until the route
+    /// moves.
+    pub(crate) fn of(node: Option<u64>, ways: &Ways) -> Option<Entry> {
+        match node {
+            None => Some(Entry::Here),
+            Some(node) => ways.of(node).map(Entry::Session),
+        }
+    }
+}
+
+/// What we know beside the route when reading it.
+pub(crate) struct Known<'a> {
+    /// Whose route this is.
+    pub(crate) who: &'a str,
+    /// Where they say their media goes first (`via` in their presence).
+    pub(crate) said: Option<&'a Sending>,
+    /// The endpoint id on the far side of our session to the main relay,
+    /// when it is a person in the room: a room hosted with `--host` is
+    /// joined at `iroh://<host>/room`.
+    pub(crate) far: Option<&'a str>,
+}
+
+/// Reads where someone's route came in.
+pub(crate) fn read(entry: &Entry, known: &Known<'_>) -> Arrival {
+    // The host before the last hop, on their word alone.
+    let from = |last: Option<&str>| match known.said {
+        Some(Sending::Host(id)) if id != known.who && Some(id.as_str()) != last => Some(id.clone()),
+        _ => None,
+    };
+    let host = |id: &str| match id == known.who {
+        true => Arrival::Direct,
+        false => Arrival::Host { id: id.to_string(), from: from(Some(id)) },
+    };
+    match entry {
+        Entry::Here => Arrival::Direct,
+        Entry::Session(Way::Host(id)) => host(id),
+        Entry::Session(Way::Main) => match known.far {
+            Some(far) => host(far),
+            None => Arrival::Relay { from: from(None) },
+        },
+        Entry::Session(Way::Backup(tag)) => Arrival::Backup { tag: tag.clone(), from: from(None) },
+    }
+}
+
+/// The path between them and us as `routes.json` says it, nearest them
+/// first: the sender's first host when they name one, then the last hop.
+/// A backup is said as the meeting place, as the document has no word for
+/// one.
+pub(crate) fn path_of(arrival: &Arrival) -> Vec<Hop> {
+    match arrival {
+        Arrival::Direct => Vec::new(),
+        Arrival::Relay { from } | Arrival::Backup { from, .. } => from.iter().cloned().map(Hop::Person).chain([Hop::Venue]).collect(),
+        Arrival::Host { id, from } => from.iter().cloned().chain([id.clone()]).map(Hop::Person).collect(),
     }
 }
 
 /// The hosts someone's broadcasts pass through on their way to us, nearest
-/// first: whoever the route names, the one before the nearest included. A
-/// host the route names is carrying their media for us, so a tile can say
-/// so; the relay is not a person and has no tile.
+/// first: the host we read them through, and the one they say they send to
+/// first. A host the route names is carrying their media for us, so a tile
+/// can say so; a relay is not a person and has no tile.
 pub(crate) fn through(arrival: &Arrival) -> Vec<String> {
     match arrival {
-        Arrival::Direct | Arrival::Relay { from: None } => Vec::new(),
-        Arrival::Relay { from: Some(id) } => vec![id.clone()],
+        Arrival::Direct => Vec::new(),
+        Arrival::Relay { from } | Arrival::Backup { from, .. } => from.iter().cloned().collect(),
         Arrival::Host { id, from } => std::iter::once(id.clone()).chain(from.clone()).collect(),
     }
 }
 
 /// For the log: full ids, and "host" said, so a scripted run can be
-/// judged by grepping for an id.
+/// judged by grepping for an id. A backup by its tag only, never its link.
 pub(crate) fn arrival_log(arrival: &Arrival) -> String {
+    let from = |from: &Option<String>| from.as_ref().map(|id| format!(", from host {id}")).unwrap_or_default();
     match arrival {
         Arrival::Direct => "directly".to_string(),
-        Arrival::Relay { from: None } => "via relay".to_string(),
-        Arrival::Relay { from: Some(id) } => format!("via relay, from host {id}"),
-        Arrival::Host { id, from: None } => format!("via host {id}"),
-        Arrival::Host { id, from: Some(before) } => format!("via host {id}, from host {before}"),
+        Arrival::Relay { from: before } => format!("via relay{}", from(before)),
+        Arrival::Backup { tag, from: before } => format!("via {}{}", super::backup::spoken(tag), from(before)),
+        Arrival::Host { id, from: before } => format!("via host {id}{}", from(before)),
     }
 }
 
@@ -273,195 +232,97 @@ pub(crate) fn arrival_log(arrival: &Arrival) -> String {
 mod tests {
     use super::*;
 
-    const MEMBER: u64 = 11;
-    const GATE: u64 = 12;
-    const RELAY: u64 = 20;
-    const HOST: u64 = 30;
-    const OTHER_HOST: u64 = 31;
-    const US: u64 = 40;
+    const TAG: &str = "relay:0a1b2c3d";
 
-    fn hosts() -> BTreeMap<u64, String> {
-        BTreeMap::from([(HOST, "h".to_string()), (OTHER_HOST, "k".to_string())])
+    fn reading(entry: Entry, who: &str, said: Option<Sending>, far: Option<&str>) -> Arrival {
+        read(&entry, &Known { who, said: said.as_ref(), far })
     }
 
-    /// Reads `hops` as a member's (no hop of their own known), with `guests`.
-    fn member(hops: &[u64], guests: &[u64]) -> Option<Arrival> {
-        let hosts = hosts();
-        let guests: HashSet<u64> = guests.iter().copied().collect();
-        read(hops, &Known { theirs: None, hosts: &hosts, guests: &guests, ours: US, far: None, who: "m", venue: &HashSet::new() })
+    fn host(id: &str, from: Option<&str>) -> Arrival {
+        Arrival::Host { id: id.to_string(), from: from.map(str::to_string) }
     }
 
-    /// Reads `hops` as the host `h`'s own broadcasts.
-    fn of_host(hops: &[u64]) -> Option<Arrival> {
-        let hosts = hosts();
-        let guests = HashSet::new();
-        read(hops, &Known { theirs: Some(HOST), hosts: &hosts, guests: &guests, ours: US, far: None, who: "h", venue: &HashSet::new() })
-    }
-
-    fn host(id: &str) -> Arrival {
-        Arrival::Host { id: id.to_string(), from: None }
-    }
-
-    const RELAYED: Arrival = Arrival::Relay { from: None };
-
-    #[test]
-    fn a_member_through_the_relay_reads_as_the_relay_gated_or_not() {
-        assert_eq!(member(&[MEMBER, GATE, RELAY], &[]), Some(RELAYED));
-        assert_eq!(member(&[MEMBER, RELAY], &[]), Some(RELAYED));
+    fn on(way: Way) -> Entry {
+        Entry::Session(way)
     }
 
     #[test]
-    fn a_member_on_a_host_we_are_on_reads_as_that_host() {
-        assert_eq!(member(&[MEMBER, GATE, HOST], &[]), Some(host("h")));
+    fn the_session_a_route_came_in_on_is_the_last_hop() {
+        assert_eq!(reading(on(Way::Main), "m", Some(Sending::Relay), None), Arrival::Relay { from: None });
+        assert_eq!(reading(on(Way::Backup(TAG.into())), "m", None, None), Arrival::Backup { tag: TAG.into(), from: None });
+        assert_eq!(reading(on(Way::Host("h".into())), "m", Some(Sending::Host("h".into())), None), host("h", None));
     }
 
     #[test]
-    fn a_bridged_member_names_the_relay_and_the_host_behind_it() {
-        assert_eq!(
-            member(&[MEMBER, GATE, HOST, RELAY], &[]),
-            Some(Arrival::Relay { from: Some("h".to_string()) })
-        );
-        assert_eq!(
-            member(&[MEMBER, GATE, OTHER_HOST, HOST], &[]),
-            Some(Arrival::Host { id: "h".to_string(), from: Some("k".to_string()) })
-        );
+    fn a_hosts_own_through_our_session_to_it_is_direct() {
+        assert_eq!(reading(on(Way::Host("h".into())), "h", Some(Sending::Guests), None), Arrival::Direct);
     }
 
     #[test]
-    fn a_relay_behind_a_host_cannot_be_told_from_a_gate() {
-        assert_eq!(member(&[MEMBER, GATE, RELAY, HOST], &[]), Some(host("h")));
+    fn a_route_that_names_no_session_came_in_on_a_guests() {
+        assert_eq!(reading(Entry::Here, "g", Some(Sending::Host("us".into())), None), Arrival::Direct);
     }
 
     #[test]
-    fn a_hosts_own_reads_direct_straight_from_it_and_relay_through_the_relay() {
-        assert_eq!(of_host(&[HOST]), Some(Arrival::Direct));
-        assert_eq!(of_host(&[HOST, RELAY]), Some(RELAYED), "their own hop is not a host before the relay");
-    }
-
-    #[test]
-    fn when_we_host_a_guest_is_direct_and_anyone_else_on_the_relay_is_not() {
-        assert_eq!(member(&[MEMBER, GATE], &[GATE]), Some(Arrival::Direct));
-        assert_eq!(member(&[MEMBER, GATE, RELAY], &[GATE]), Some(RELAYED));
-        assert_eq!(member(&[MEMBER, GATE, OTHER_HOST], &[GATE]), Some(host("k")));
-    }
-
-    #[test]
-    fn an_unknown_last_hop_is_the_relay_and_a_chain_naming_us_or_nobody_is_nothing() {
-        assert_eq!(member(&[MEMBER, 99], &[]), Some(RELAYED));
-        assert_eq!(member(&[MEMBER, US, RELAY], &[]), None);
-        assert_eq!(member(&[], &[]), None);
+    fn the_host_before_the_last_hop_is_their_word() {
+        // On a host, carried to us by the relay.
+        let on_h = Some(Sending::Host("h".into()));
+        assert_eq!(reading(on(Way::Main), "m", on_h.clone(), None), Arrival::Relay { from: Some("h".into()) });
+        assert_eq!(reading(on(Way::Backup(TAG.into())), "m", on_h.clone(), None), Arrival::Backup { tag: TAG.into(), from: Some("h".into()) });
+        // On one host, read through another.
+        assert_eq!(reading(on(Way::Host("k".into())), "m", on_h.clone(), None), host("k", Some("h")));
+        // On the host we read them through: nobody before it.
+        assert_eq!(reading(on(Way::Host("h".into())), "m", on_h, None), host("h", None));
+        // A relay before a host is no person, and a sender cannot name itself.
+        assert_eq!(reading(on(Way::Host("k".into())), "m", Some(Sending::Relay), None), host("k", None));
+        assert_eq!(reading(on(Way::Main), "m", Some(Sending::Host("m".into())), None), Arrival::Relay { from: None });
     }
 
     #[test]
     fn in_a_room_hosted_with_host_the_far_side_is_that_host() {
-        let hosts = BTreeMap::new();
-        let guests = HashSet::new();
-        let venue = HashSet::new();
-        let at = |who| Known { theirs: None, hosts: &hosts, guests: &guests, ours: US, far: Some("x"), who, venue: &venue };
-        assert_eq!(read(&[99], &at("x")), Some(Arrival::Direct), "the host's own");
-        assert_eq!(read(&[MEMBER, 99], &at("m")), Some(host("x")), "another guest's");
+        assert_eq!(reading(on(Way::Main), "x", None, Some("x")), Arrival::Direct, "the host's own");
+        assert_eq!(reading(on(Way::Main), "m", Some(Sending::Host("x".into())), Some("x")), host("x", None), "another guest's");
     }
 
     #[test]
-    fn a_guest_stays_known_until_its_last_session_ends() {
-        let guests = Guests::default();
-        guests.add(GATE);
-        guests.add(GATE);
-        guests.remove(GATE);
-        assert!(guests.hops().contains(&GATE));
-        guests.remove(GATE);
-        guests.remove(GATE);
-        assert!(guests.hops().is_empty());
+    fn a_session_is_known_until_its_dial_is_dropped() {
+        let ways = Arc::new(Ways::default());
+        let node = moq_net::NodeId::random();
+        let entered = ways.enter(node, Way::Host("h".into()));
+        assert_eq!(Entry::of(Some(node.get()), &ways), Some(on(Way::Host("h".into()))));
+        assert_eq!(Entry::of(None, &ways), Some(Entry::Here));
+        drop(entered);
+        assert_eq!(Entry::of(Some(node.get()), &ways), None, "a session we no longer hold says nothing");
+        assert_eq!(ways.len(), 0);
     }
 
     #[test]
-    fn every_host_a_route_names_is_passed_through_and_the_relay_is_nobody() {
+    fn every_host_a_route_names_is_passed_through_and_a_relay_is_nobody() {
         assert!(through(&Arrival::Direct).is_empty());
-        assert!(through(&RELAYED).is_empty());
+        assert!(through(&Arrival::Relay { from: None }).is_empty());
+        assert!(through(&Arrival::Backup { tag: TAG.into(), from: None }).is_empty());
         assert_eq!(through(&Arrival::Relay { from: Some("h".into()) }), ["h"]);
-        assert_eq!(through(&host("h")), ["h"]);
-        assert_eq!(through(&Arrival::Host { id: "h".into(), from: Some("k".into()) }), ["h", "k"]);
+        assert_eq!(through(&Arrival::Backup { tag: TAG.into(), from: Some("h".into()) }), ["h"]);
+        assert_eq!(through(&host("h", None)), ["h"]);
+        assert_eq!(through(&host("h", Some("k"))), ["h", "k"]);
     }
 
     #[test]
-    fn logs_say_ids() {
-        assert_eq!(arrival_log(&host("h")), "via host h");
+    fn a_path_is_their_first_host_then_the_last_hop() {
+        let person = |id: &str| Hop::Person(id.to_string());
+        assert_eq!(path_of(&Arrival::Direct), []);
+        assert_eq!(path_of(&Arrival::Relay { from: None }), [Hop::Venue]);
+        assert_eq!(path_of(&Arrival::Relay { from: Some("h".into()) }), [person("h"), Hop::Venue]);
+        assert_eq!(path_of(&Arrival::Backup { tag: TAG.into(), from: None }), [Hop::Venue]);
+        assert_eq!(path_of(&host("k", Some("h"))), [person("h"), person("k")]);
+    }
+
+    #[test]
+    fn logs_say_ids_and_a_backup_by_tag() {
+        assert_eq!(arrival_log(&host("h", None)), "via host h");
+        assert_eq!(arrival_log(&host("h", Some("k"))), "via host h, from host k");
         assert_eq!(arrival_log(&Arrival::Direct), "directly");
         assert_eq!(arrival_log(&Arrival::Relay { from: Some("h".into()) }), "via relay, from host h");
-    }
-
-    /// The whole path of a member's chain, knowing `venue` as the meeting
-    /// place's hops.
-    fn member_path(hops: &[u64], guests: &[u64], venue: &[u64]) -> Option<Vec<Hop>> {
-        let hosts = hosts();
-        let guests: HashSet<u64> = guests.iter().copied().collect();
-        let venue: HashSet<u64> = venue.iter().copied().collect();
-        path_of(hops, &Known { theirs: None, hosts: &hosts, guests: &guests, ours: US, far: None, who: "m", venue: &venue })
-    }
-
-    fn person(id: &str) -> Hop {
-        Hop::Person(id.to_string())
-    }
-
-    #[test]
-    fn a_path_names_every_hop_of_every_chain_shape() {
-        use Hop::{Unnamed, Venue};
-        // Through the relay, gated or not.
-        assert_eq!(member_path(&[MEMBER, GATE, RELAY], &[], &[]), Some(vec![Unnamed(GATE), Venue]));
-        assert_eq!(member_path(&[MEMBER, RELAY], &[], &[]), Some(vec![Venue]));
-        // On a host we are on, and bridged on to the relay.
-        assert_eq!(member_path(&[MEMBER, GATE, HOST], &[], &[]), Some(vec![Unnamed(GATE), person("h")]));
-        assert_eq!(member_path(&[MEMBER, GATE, HOST, RELAY], &[], &[]), Some(vec![Unnamed(GATE), person("h"), Venue]));
-        // On the relay, via a host: the relay is named only when we know its
-        // hop, as the far side of our own session to it.
-        assert_eq!(member_path(&[MEMBER, GATE, RELAY, HOST], &[], &[]), Some(vec![Unnamed(GATE), Unnamed(RELAY), person("h")]));
-        assert_eq!(member_path(&[MEMBER, GATE, RELAY, HOST], &[], &[RELAY]), Some(vec![Unnamed(GATE), Venue, person("h")]));
-        // Two hosts.
-        assert_eq!(member_path(&[MEMBER, GATE, OTHER_HOST, HOST], &[], &[]), Some(vec![Unnamed(GATE), person("k"), person("h")]));
-        // Our own guest: straight to us.
-        assert_eq!(member_path(&[MEMBER, GATE], &[GATE], &[]), Some(vec![]));
-        assert_eq!(member_path(&[MEMBER, GATE, RELAY], &[GATE], &[]), Some(vec![Unnamed(GATE), Venue]));
-        // A chain naming us, or nobody, is nothing.
-        assert_eq!(member_path(&[MEMBER, US, RELAY], &[], &[]), None);
-        assert_eq!(member_path(&[], &[], &[]), None);
-    }
-
-    #[test]
-    fn a_hosts_own_path_leaves_out_its_own_hop() {
-        let hosts = hosts();
-        let none = HashSet::new();
-        let theirs = Known { theirs: Some(HOST), hosts: &hosts, guests: &none, ours: US, far: None, who: "h", venue: &none };
-        assert_eq!(path_of(&[HOST], &theirs), Some(vec![]));
-        assert_eq!(path_of(&[HOST, RELAY], &theirs), Some(vec![Hop::Venue]));
-        assert_eq!(path_of(&[HOST, OTHER_HOST], &theirs), Some(vec![person("k")]));
-    }
-
-    #[test]
-    fn in_a_room_hosted_with_host_a_path_runs_through_that_host() {
-        let hosts = BTreeMap::new();
-        let none = HashSet::new();
-        let at = |who| Known { theirs: None, hosts: &hosts, guests: &none, ours: US, far: Some("x"), who, venue: &none };
-        assert_eq!(path_of(&[99], &at("x")), Some(vec![]));
-        assert_eq!(path_of(&[MEMBER, 99], &at("m")), Some(vec![person("x")]));
-    }
-
-    #[test]
-    fn a_hop_second_in_one_chain_only_is_its_owners_gate() {
-        let chains: Vec<Vec<u64>> = vec![
-            vec![MEMBER, GATE, RELAY],
-            vec![MEMBER + 1, GATE + 1, RELAY],
-            vec![HOST, RELAY],
-            // A relay carrying many is no gate.
-            vec![MEMBER + 2, RELAY + 1, HOST],
-            vec![MEMBER + 3, RELAY + 1, HOST],
-        ];
-        let gates = own_gates(chains.iter().map(Vec::as_slice));
-        assert_eq!(gates, HashSet::from([GATE, GATE + 1]));
-        // The ends-at-the-venue test is `read`'s.
-        let hosts = hosts();
-        let none = HashSet::new();
-        let reading = Known { theirs: None, hosts: &hosts, guests: &none, ours: US, far: None, who: "m", venue: &none };
-        assert!(ends_at_venue(&[MEMBER, GATE, RELAY], &reading));
-        assert!(!ends_at_venue(&[MEMBER, GATE, HOST], &reading));
+        assert_eq!(arrival_log(&Arrival::Backup { tag: TAG.into(), from: None }), "via backup 0a1b2c3d");
     }
 }
