@@ -53,17 +53,17 @@
 //! - **Our own microphone**: in `audio::control`'s `OwnVoice`, after echo
 //!   cancellation. Its `silence` (the input closed, which includes a mute)
 //!   calls [`Cutter::gap`]; a buffer of another shape ([`Cutter::fits`])
-//!   finishes the cutter and starts another. **That runs on the capture
-//!   driver's thread, which must not wait**, so a segment is sent with
+//!   finishes the cutter and starts another. **That runs on the
+//!   microphone's thread, which must not wait**, so a segment is sent with
 //!   `try_send` and dropped and counted if the transcriber is that far
 //!   behind. The cutter is made there, on the first buffer after
 //!   transcription is turned on: about a megabyte once, never per buffer;
 //!   after that it allocates once per finished segment (its copy of the
 //!   samples). If that ever shows in capture timing, the tap can instead
 //!   hand the 16 kHz frames to another thread and run the cutter there.
-//!   Capture runs only while the track has a listener, so the call holds
-//!   one of its own while transcription runs (`net::audio`'s
-//!   `hold_microphone`): alone, we are still heard.
+//!   The microphone is captured whenever we are unmuted in a call, whoever
+//!   listens (`net::microphone`), so alone we are still heard; muted, it
+//!   is closed, or kept open and heard by nothing.
 
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};

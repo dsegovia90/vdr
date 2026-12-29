@@ -6,9 +6,10 @@ carries no licence files, so that commit adds upstream's `LICENSE-MIT` and
 `LICENSE-APACHE` from the repository root. `Cargo.toml` is the published
 (normalised) one, untouched.
 
-The patch is two changes, each its own commit and each exactly the diff offered
-upstream as its own pull request (upstream may take one and not the other). No
-vid names in either. Each adds its line to `CHANGELOG.md`.
+The patch is three changes, each its own commit and each exactly the diff
+offered upstream as its own pull request (upstream may take one and not the
+others). No vid names in any. Each adds its line to `CHANGELOG.md`. The third
+is for tests only and is off in the app's own build.
 
 ## 1. The speaker opens at the rate the device is running at (macOS)
 
@@ -81,6 +82,29 @@ on the audio thread.
 **Tests:** `statistics_follow_the_attached_microphone`,
 `statistics_never_contend_with_the_callback`.
 
+## 3. A capture source fed from memory, for tests (`memory` feature)
+
+`Cargo.toml` (a `memory` feature, implying `capture`) and `src/capture.rs`.
+
+**Why.** An app that owns a capture (when it opens one, what it does with its
+consumers, what reaches the published track) cannot test that without an
+audio device: the crate's own in-memory stream (`Stream::Test`,
+`test_source`) is `cfg(test)`, and a `capture::Consumer` can only come from a
+`capture::Producer`. vid's microphone owner is tested through this, with
+generated samples through the real fan-out, `encode::publish_capture` and its
+encoder.
+
+**The change.** `capture::Producer::memory(sample_rate, channels)` returns a
+producer whose stream is a queue, and a `capture::Memory` handle that feeds
+it: `push` a buffer (stamped when `run` reads it, as a host with no capture
+time is), `fail` with an error as a device does, `stop`, and `is_open`, which
+says whether the producer (or its `run` future) still exists, which is what
+closes a real device. Everything after the stream is the same code as a
+microphone's. Behind the `memory` feature, so no build gets it unless it asks:
+vid enables it in `[dev-dependencies]` only.
+
+**Tests:** none in the crate; vid's `net::microphone` tests use it.
+
 ## What went from the 0.1 patch, and why
 
 - The echo fix (the canceller never received the speaker signal) is upstream:
@@ -94,6 +118,10 @@ on the audio thread.
 
 ## Tested
 
+- Change 3 is exercised by vid's `net::microphone` tests (with
+  `--features memory` through its dev-dependency); the crate's own tests were
+  not rerun for it, since it adds a stream variant and touches no existing
+  path except widening `Samples::plain`'s `cfg`.
 - The crate's `aec::` and `playback::device` unit tests (43 passed, 1 ignored:
   `taps_a_real_output_device`, which needs an output device), run from a copy
   of this folder outside the workspace: the published package omits
@@ -106,10 +134,10 @@ on the audio thread.
 ## Dropping it
 
 When a release carries a change (or another public way to the same), drop its
-half: re-vendor without it, or, once both are upstream, delete this folder and
+part: re-vendor without it, or, once all are upstream, delete this folder and
 the `[patch.crates-io]` entry in `app/Cargo.toml` and relax the `=0.22.4` pin
 to the minor version. Until then every moq-audio bump means re-vendoring the
-new version and re-applying the two commits' diffs.
+new version and re-applying the three commits' diffs.
 
 Upstream `main` had not changed `playback/device.rs` since 0.22.4 when this
 was written; its `aec.rs` has (`Attachment::process` now returns the capture

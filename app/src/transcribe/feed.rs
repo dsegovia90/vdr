@@ -13,8 +13,8 @@
 //! a pause (no buffer came during it) still starts afresh after it, never
 //! stitching what was said before the pause to what is said after.
 //!
-//! **A tap never waits.** Our own microphone's tap runs on the capture
-//! driver's thread, where the next buffer waits for it, so a segment goes to
+//! **A tap never waits.** Our own microphone's tap runs on the
+//! microphone's thread, where the next buffer waits for it, so a segment goes to
 //! the transcriber with `try_send` on a bounded channel: if the worker is so
 //! far behind that the channel is full, the segment is dropped and counted
 //! ([`Feed::take_missed`]), never queued without bound. The sender is
@@ -88,10 +88,6 @@ pub struct Feed {
     missed_ms: AtomicU64,
     /// Our endpoint id once bound, for our own lines.
     me: Mutex<Option<String>>,
-    /// Whether a turn-on is current, for what must follow it without
-    /// polling: the call's hold on our own microphone (`net::audio`'s
-    /// `hold_microphone`).
-    running: tokio::sync::watch::Sender<bool>,
 }
 
 /// The feed's state behind its lock.
@@ -145,17 +141,10 @@ impl Feed {
         }
     }
 
-    /// Makes what the taps and `running` see match `slot`.
+    /// Makes what the taps see match `slot`.
     fn follow(&self, slot: &Slot) {
         let live = slot.live();
         self.generation.store(if live { slot.generation } else { 0 }, Ordering::Release);
-        self.running.send_if_modified(|running| std::mem::replace(running, live) != live);
-    }
-
-    /// Follows whether transcription is running: `true` from a turn-on to
-    /// the next off or pause.
-    pub(crate) fn running(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.running.subscribe()
     }
 
     /// Segments lost on the way in since the last look, and their audio.
@@ -269,7 +258,6 @@ impl Tap {
 
     /// The audio stopped, or what comes next does not follow on: hands on
     /// the open segment and listens afresh.
-    #[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
     pub(crate) fn gap(&mut self) {
         self.flush(|cutter, out| cutter.gap(out));
     }
@@ -448,33 +436,15 @@ mod tests {
     }
 
     #[test]
-    fn running_follows_on_and_off() {
-        let shared = Feed::default();
-        let mut running = shared.running();
-        assert!(!*running.borrow_and_update());
-        let _rx = on(&shared, 1, 8);
-        assert!(running.has_changed().unwrap());
-        assert!(*running.borrow_and_update());
-        // A restart is on to on: nothing for a follower to do.
-        let _rx = on(&shared, 2, 8);
-        assert!(!running.has_changed().unwrap());
-        shared.close();
-        assert!(!*running.borrow_and_update());
-    }
-
-    #[test]
     fn paused_holds_nothing_and_a_resume_starts_afresh() {
         let shared = Arc::new(Feed::default());
         let rx = on(&shared, 1, 8);
-        let mut running = shared.running();
-        assert!(*running.borrow_and_update());
         let (id, stats) = ada();
         let mut tap = Tap::peer(shared.clone(), id, stats);
         let signal = sentence();
         let half = feed(&mut tap, &signal[..48_000 * 2], zero());
         shared.set_paused(true);
         assert_eq!(shared.generation(), 0, "paused is off to the taps");
-        assert!(!*running.borrow_and_update(), "and lets the microphone go");
         let later = feed(&mut tap, &signal[48_000 * 2..], half);
         assert!(tap.live.is_none(), "no cutter while paused");
         assert!(rx.try_recv().is_err(), "the half sentence was dropped, not sent");
@@ -483,7 +453,7 @@ mod tests {
         let rx = on(&shared, 2, 8);
         assert_eq!(shared.generation(), 0);
         shared.set_paused(false);
-        assert!(*running.borrow_and_update());
+        assert_ne!(shared.generation(), 0);
         feed(&mut tap, &signal, later + Duration::from_secs(5));
         assert!(rx.try_recv().is_ok(), "transcribed again once resumed");
         assert!(rx.try_recv().is_err());

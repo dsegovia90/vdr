@@ -140,20 +140,17 @@ focus.
   kept, never its text, and turning off logs how many were doubted. Padding
   such clips with quiet and a loudness floor were both measured and lose
   real short replies.
-  Our own microphone is captured while transcription runs even with nobody
-  listening (`net/audio.rs`, `hold_microphone`: an in-process consumer of
-  our own audio track, which moq-audio counts as a listener; nothing more
-  goes on the wire). Alone, that is Opus encoded for nobody. Muted is still
-  closed, unless the Profile tab's "Keep the microphone open while muted"
-  is on (`--keep-mic-open` for a run): then the hold stays for the whole
-  call, and muting hushes the publication (moq-audio's
-  `Publication::hush`): the device stays open and every buffer is dropped
-  before the level, both taps and the encoder, so nothing reaches the wire,
-  the dot or the transcript, exactly as after a stop.
+  Our own microphone is captured whenever we are unmuted in a call, with
+  or without listeners (`net/microphone.rs`), so it is transcribed alone
+  in a room; transcription needs nothing of its own. Muted is closed,
+  unless the Profile tab's "Keep the microphone open while muted" is on
+  (`--keep-mic-open` for a run): then muting drops only the publication,
+  the device stays open, and its buffers are read and dropped before the
+  level, both taps and the encoder, so nothing reaches the wire, the dot
+  or the transcript, exactly as when closed.
   The transcript panel's header has **Pause / Resume** while a model is
   loading or loaded: paused keeps the model, feeds it nothing (every tap
-  drops its open segment, the microphone hold lets go unless the
-  microphone is kept open) and is not saved.
+  drops its open segment) and is not saved.
   Our `transcribing` in presence, and the mark on our tile, mean "running
   now", so a pause turns both off and a resume back on; nothing new is said
   for a pause. Turning the switch off clears it.
@@ -782,7 +779,7 @@ focus.
 | `transcribe/models.rs` | the speech models on offer: the pinned table (URL by revision, size, SHA-256, licence, attribution line), `BASE` (the one place naming the host), file names, resume-or-restart and the server's range answer, progress throttling, the hidden `--model-list`/`--model-fetch` command line (pure) |
 | `transcribe/fetch.rs` | fetching a model into `models/` in the data folder: into a locked `.part`, resumed after a break, renamed only once size and SHA-256 match; deleting; `Models`, the handle the interface drives over a channel; running the hidden commands (stdout, no window, no app log). Ready is the final name (which carries the hash) at the table's length, so nothing is hashed at launch |
 | `channel.rs` | shared single-slot channel primitive |
-| `audio/` | `Controls` (mute, and whether it keeps the microphone open and hushed; chosen devices, level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; its module doc says where the two taps are) |
+| `audio/` | `Controls` (what is asked of the microphone: mute, whether muting keeps it open, the chosen input; what the call's owner has; level, each person's volume), device enumeration, `boost.rs` (a person's volume: its split between the sink and a boost above 100%, and the boost's limiter), `catchup.rs`, `voice.rs` (whether a peer's audio holds a voice, for their talking dot: rate conversion to 16 kHz mono and re-framing for the `earshot` detector), `segment.rs` (each person's audio cut into speech segments for transcription, 16 kHz mono with when each began: the same detector without the dot's loudness floor, pre-roll, pause, minimum and maximum length, holes in the audio; its module doc says where the two taps are) |
 | `camera/hooks/` | chosen device, on/off, persistence, the stream and its watchdog |
 | `camera/pattern.rs` | the test pattern (`--test-pattern`): generated frames, and the thread that feeds them in where a camera's go |
 | `camera/frames.rs` | `FrameSlot`: newest-wins handoff, with its own neutral `Frame`/`Pixels` |
@@ -799,7 +796,8 @@ focus.
 | `net/roster.rs` | `--who`'s network half, a child of `call.rs` so it reuses `controller_of`, `participant_of` and the presence reader `listen`: one subscribe-only session, no redial, no key of ours over `http(s)` and a throwaway one over iroh |
 | `net/door.rs` | a hosted room's door: its name, the secret guests present as `?door=`, the check (pure); `Doors`, what the interface hands the call for a join (our door, the room's hosts, its backups as a watch) |
 | `net/backup.rs` | a room's backup relays, kept and passed on in the invite as `host=` values that are links: cleaning a link (http, https or iroh, its token alone), the `relay:` tag that names one without its link (and how a log line says it), the order of ways in (`Way`), which link wins (newest from a link, the later JWT `exp` when announced: `expires`), expiry, removed ones staying removed, caps (links before announced ones), the `backups` field of presence (`Announced`, read so it cannot fail, cleaned with the sender's id, `takes`), what the Topology tab refuses and why (`refused`), how a backup is shown (`shown`), the switch on announced ones (`usable`) and the set a join uses (`in_use`) (pure) |
-| `net/audio.rs` | the audio half: Opus out, each peer's voice in, echo cancelled |
+| `net/audio.rs` | the audio half: each peer's voice in, the call's echo canceller |
+| `net/microphone.rs` | our microphone in a call: the owner of its capture on the microphone's thread (open while unmuted, or kept open; a new track at each unmute and each input; the taps), and `Open`, the seam its tests feed from memory |
 | `net/share.rs` | screen sharing: capture and its own broadcast |
 | `net/loopback.rs` | the in-process H.264 round trip |
 | `net/runtime.rs` | the single tokio runtime |

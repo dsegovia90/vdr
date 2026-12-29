@@ -144,7 +144,7 @@ impl Relay {
     }
 }
 
-fn at(port: u16) -> url::Url {
+pub(in crate::net) fn at(port: u16) -> url::Url {
     format!("moqt://localhost:{port}").parse().unwrap()
 }
 
@@ -161,11 +161,11 @@ fn client_config() -> moq_tokio::client::Config {
     config
 }
 
-fn client() -> moq_tokio::Client {
+pub(in crate::net) fn client() -> moq_tokio::Client {
     client_config().init().expect("client config")
 }
 
-async fn established(connecting: moq_tokio::Connecting) -> moq_tokio::Connection {
+pub(in crate::net) async fn established(connecting: moq_tokio::Connecting) -> moq_tokio::Connection {
     tokio::time::timeout(PATIENCE, connecting)
         .await
         .expect("connected in time")
@@ -1141,13 +1141,13 @@ async fn a_quiet_track_still_answers_a_later_reader_after_a_switch() {
 
 /// Our relay's binary (`VDR_TEST_RELAY_BIN`, a `vdr-relay`), open to every
 /// path, on a loopback port: QUIC alone, which `moqt://` dials.
-struct Binary {
+pub(in crate::net) struct Binary {
     child: std::process::Child,
     port: u16,
 }
 
 impl Binary {
-    fn start(port: u16) -> Option<Binary> {
+    pub(in crate::net) fn start(port: u16) -> Option<Binary> {
         let bin = std::env::var("VDR_TEST_RELAY_BIN").ok()?;
         let dir = std::env::temp_dir().join(format!("vdr-routes-relay-{port}"));
         std::fs::create_dir_all(&dir).ok()?;
@@ -1162,7 +1162,7 @@ impl Binary {
         Some(Binary { child, port })
     }
 
-    fn url(&self) -> url::Url {
+    pub(in crate::net) fn url(&self) -> url::Url {
         at(self.port)
     }
 

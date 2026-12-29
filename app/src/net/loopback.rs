@@ -109,35 +109,28 @@ async fn pump(
 
     let no_audio = crate::args::Args::get().no_audio;
     let engine = if no_audio { None } else { audio::open_playback(&controls).await };
+    // Our own microphone, published as in a call, mute and input included.
     // Nothing to divide in-process: an unlimited allocator leaves the
-    // microphone at its configured rate.
-    let published = if no_audio {
-        Err("--no-audio".to_string())
-    } else {
-        audio::publish(
-            broadcast.clone(),
-            catalog,
-            engine.as_ref(),
-            moq_net::bandwidth::Allocator::unlimited(),
-            controls.voice_tap(),
+    // microphone at its configured rate. No presence to tell.
+    let _microphone = (!no_audio).then(|| {
+        let canceller = audio::canceller(engine.as_ref());
+        // Loopback plays our own voice back, which the canceller's
+        // reference holds: the easy case, useful for seeing it settle.
+        if let Some(canceller) = canceller.clone() {
+            tokio::spawn(audio::report_aec(canceller, None));
+        }
+        super::microphone::start(
+            controls.clone(),
+            super::microphone::Call {
+                broadcast: broadcast.clone(),
+                catalog,
+                bandwidth: moq_net::bandwidth::Allocator::unlimited(),
+                canceller,
+                local: None,
+            },
+            super::microphone::device(),
         )
-    };
-    match published {
-        Ok((publication, driver, canceller)) => {
-            controls.attach(publication);
-            audio::drive(driver);
-            // Loopback plays our own voice back, which the canceller's
-            // reference holds: the easy case, useful for seeing it settle.
-            if let Some(canceller) = canceller {
-                tokio::spawn(audio::report_aec(canceller, None));
-            }
-        }
-        Err(_) if no_audio => {}
-        Err(error) => {
-            tracing::warn!("loopback: [audio] the microphone is not being published: {error}");
-            controls.attach_failed();
-        }
-    }
+    });
     route.announce()?;
     let audio_decode = engine.map(|engine| {
         let broadcast = broadcast.consume();

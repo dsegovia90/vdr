@@ -54,6 +54,7 @@ capture = [
     "dep:objc2-screen-capture-kit",
 ]
 default = []
+memory = ["capture"]
 pipewire = ["cpal?/pipewire"]
 playback = [
     "dep:cpal",

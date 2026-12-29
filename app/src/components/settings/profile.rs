@@ -171,7 +171,7 @@ pub fn ProfileTab(local: Arc<PeerStats>, audio: Arc<Controls>) -> Element {
                 }
             }
             // Applied to the call at once, muted included: on, a muted
-            // microphone opens hushed; off, a muted one closes.
+            // microphone opens and sends nothing; off, a muted one closes.
             div { class: "mt-8 text-base font-semibold text-neutral-100", "Microphone" }
             div { class: "mt-2 flex flex-col",
                 Row {

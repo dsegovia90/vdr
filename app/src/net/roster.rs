@@ -464,6 +464,8 @@ mod tests {
         // Ana holds a backup relay and says so, link and token: the reader
         // must neither show it nor dial it.
         ana.set_backups_said(vec![format!("https://backup.example.com:4444/room?jwt={BACKUP_TOKEN}")]);
+        // Her microphone published, as a call's owner says it.
+        ana.set_mic_sent(true);
         let bo = named("Bo");
         bo.set_camera(false);
         bo.set_mic(false);
@@ -497,9 +499,7 @@ mod tests {
         let ana = &people[0];
         assert_eq!(ana.name.as_deref(), Some("Ana"), "cleaned as on a tile");
         assert_eq!(ana.subroom.as_deref(), Some("Kitchen"));
-        // Her microphone is on, but said off while this build sends none.
-        let mic = Some(crate::net::audio::MICROPHONE_SENT);
-        assert_eq!((ana.camera, ana.mic, ana.sharing, ana.hosting), (Some(true), mic, Some(false), Some(false)));
+        assert_eq!((ana.camera, ana.mic, ana.sharing, ana.hosting), (Some(true), Some(true), Some(false), Some(false)));
         let bo = &people[1];
         assert_eq!((bo.name.as_deref(), bo.camera, bo.mic), (Some("Bo"), Some(false), Some(false)));
         assert_eq!(people[2].name, None);
