@@ -657,6 +657,11 @@ pub struct PeerStats {
     camera_on: AtomicBool,
     /// Whether their microphone is on, the same way.
     mic_on: AtomicBool,
+    /// For our own entry only: whether our microphone is published now, a
+    /// capture open and its track out. What presence says beside `mic_on`,
+    /// so a microphone that failed to open, or is still opening, is not
+    /// announced as one the room can hear.
+    mic_sent: AtomicBool,
     /// How their camera clock maps to wall-clock time, as they last said.
     /// For our own entry, the mapping we say. See [`Clock`].
     clock: std::sync::Mutex<Option<Clock>>,
@@ -951,6 +956,7 @@ impl Default for PeerStats {
             talking: Arc::default(),
             camera_on: AtomicBool::new(true),
             mic_on: AtomicBool::new(true),
+            mic_sent: AtomicBool::new(false),
             clock: std::sync::Mutex::new(None),
             room: std::sync::Mutex::new(None),
             name: std::sync::Mutex::new(None),
@@ -1034,6 +1040,17 @@ impl PeerStats {
     /// Records whether their microphone is on.
     pub fn set_mic(&self, on: bool) {
         self.mic_on.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether our microphone is published now (our own entry only).
+    pub fn mic_sent(&self) -> bool {
+        self.mic_sent.load(Ordering::Relaxed)
+    }
+
+    /// Records whether our microphone is published now: the microphone's
+    /// owner sets it as its publication comes and goes.
+    pub(crate) fn set_mic_sent(&self, sent: bool) {
+        self.mic_sent.store(sent, Ordering::Relaxed);
     }
 
     /// The subroom they are in, or `None` for the main room.

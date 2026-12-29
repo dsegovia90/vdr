@@ -17,7 +17,8 @@
 //! paints whenever a frame lands.
 //!
 //! Most of the hard part is not ours. `moq-audio` ships the jitter buffer, the
-//! device lifecycle across stop / replace / failure, and the echo canceller.
+//! capture and its encoder, and the echo canceller; when our microphone is
+//! open and published is `microphone.rs`'s.
 //! What it does **not** do is correct drift: its sink resamples at a fixed
 //! ratio, so a peer whose microphone runs fast against our speaker builds up
 //! delay -- as does every network stall's backlog -- that only the sink's
@@ -28,7 +29,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use moq_audio::{decode, encode, playback};
+use moq_audio::{decode, playback};
 
 use crate::audio::boost::{self, Boost};
 use crate::audio::catchup::{self, Catchup, Outcome};
@@ -88,53 +89,28 @@ pub(super) async fn open_playback(controls: &Controls) -> Option<playback::Engin
     engine
 }
 
-/// Why the microphone is not published in this build, said once a call.
-pub(super) const NOT_PUBLISHED: &str = "the microphone is not published in this build: \
-     moq-audio 0.22 splits capture from publishing, and the owner of our \
-     capture (mute, keeping it open, switching input, our own taps) is not built yet";
-
-/// Whether this build sends our microphone at all. While it cannot
-/// ([`publish`] refuses), presence says the microphone is off whatever the
-/// button says, so nobody in the room waits on a voice that never comes or
-/// asks someone to unmute who would not be heard. True again, or gone, when
-/// [`publish`] publishes.
-pub(super) const MICROPHONE_SENT: bool = false;
-
-/// Would register the microphone track on an existing broadcast and catalog;
-/// for now refuses, so a call goes on as with `--no-audio` for capture while
-/// still playing everyone else.
+/// The call's echo canceller, from the engine playing the call: cancelling
+/// an echo means subtracting what that speaker emitted. Its defaults turn on
+/// noise suppression and automatic gain too, what a browser gives a call,
+/// and cost up to 10 ms of capture latency.
 ///
-/// moq-audio 0.22 opens the device as a `capture::Producer` with a consumer
-/// per destination (the encoder, our talking dot, the transcript), and
-/// publishes one consumer with `encode::publish_capture`; stopping is
-/// dropping the publish driver, and another input or an unmute is a new
-/// track. No mode of it closes the device while nobody listens. Mute,
-/// "keep the microphone open while muted", switching input and
-/// [`hold_microphone`] all lean on the 0.1 publication's start, stop, hush
-/// and replace, so they wait for that owner, and publishing half of it would
-/// open the microphone with none of the rules that keep it closed.
-///
-/// Two decisions from the 0.1 publication that the rebuild keeps:
-/// - **Discontinuous transmission stays off.** It saves bandwidth through
-///   silence and marks that silence on the wire, and it was audible: a soft
-///   knock about twice a second whenever the other person was not talking,
-///   Opus refreshing the decoder's comfort-noise model. One voice needs no
-///   saving, and the talking dot reads decoded audio anyway.
-/// - The canceller comes from the playback engine (`engine`), because
-///   cancelling an echo means subtracting what that speaker emitted; with no
-///   engine there is nothing to cancel and the microphone goes out plain.
-///   Its defaults turn on noise suppression and automatic gain too, what a
-///   browser gives a call.
-pub(super) fn publish(
-    broadcast: moq_net::broadcast::Producer,
-    catalog: super::fresh::Catalog,
-    engine: Option<&playback::Engine>,
-    bandwidth: moq_net::bandwidth::Allocator,
-    // Our own tile's talking dot, heard on what we send (`Controls::voice_tap`).
-    tap: crate::audio::control::VoiceTap,
-) -> Result<(encode::Publication, encode::Driver, Option<moq_audio::aec::Control>), String> {
-    let _ = (broadcast, catalog, engine, bandwidth, tap);
-    Err(NOT_PUBLISHED.to_string())
+/// One per call: the engine refuses a second, and each capture of the call
+/// (every unmute and every input) attaches to this one in turn, which keeps
+/// its adapted filter across a reopen at the same format (read in
+/// moq-audio 0.22.4's `aec.rs`). With no engine there is nothing to cancel,
+/// and the microphone goes out plain.
+pub(super) fn canceller(engine: Option<&playback::Engine>) -> Option<moq_audio::aec::Control> {
+    let Some(engine) = engine else {
+        tracing::warn!("[audio] no output device, so nothing to cancel and nothing to cancel it against");
+        return None;
+    };
+    match engine.canceller(moq_audio::aec::Config::default()) {
+        Ok(control) => Some(control),
+        Err(error) => {
+            tracing::warn!("[audio] no echo cancellation: {error:#}");
+            None
+        }
+    }
 }
 
 /// Logs how well our echo canceller is doing, every few seconds, and keeps the
@@ -166,114 +142,6 @@ pub(super) async fn report_aec(
 /// How often the echo canceller's numbers are logged. Often enough to see it
 /// settle after a join, rare enough not to drown the log.
 const AEC_REPORT_EVERY: Duration = Duration::from_secs(5);
-
-/// Runs the capture driver on a thread of its own, until the publication drops.
-///
-/// **A thread rather than a branch of the call's `select!`, and that is the
-/// whole point.** The obvious shape is to await this beside the video encode
-/// loop, since a native capture stream is `!Send` and so cannot be handed to
-/// `tokio::spawn`, while the call thread reaches its work through
-/// `Runtime::block_on`, which imposes no such bound. It compiles, it looks
-/// right, and it silently does not work: **the video encode loop never yields
-/// while frames are arriving.** Converting a 1080p frame to I420 and encoding it
-/// are both synchronous, and the loop's only `.await` is the short sleep it
-/// reaches when there is *no* frame waiting. Two futures in one `select!` are
-/// one task, so for as long as video has work, this half is never polled at all.
-///
-/// The symptom is worth writing down, because it does not look like a
-/// scheduling problem from the outside. Audio sets up perfectly -- the track
-/// publishes, the peer's rendition is found, the device opens -- and then no
-/// audio ever arrives. It also looks *fixed* in a release build, where the same
-/// work fits inside the gap between camera frames and audio slips through the
-/// slack. It is not fixed there; it is unmeasured. A debug build, a larger
-/// frame, or a slower machine brings it straight back.
-///
-/// So the driver gets its own thread and the operating system arbitrates,
-/// rather than a cooperative scheduler that video declines to cooperate with.
-/// `Publication` is `Send + Sync`, so the controls stay wherever they like; only
-/// this end is pinned here.
-///
-/// Ends when the last [`Publication`](encode::Publication) clone drops, which is
-/// what the call does when the attempt finishes.
-pub(super) fn drive(driver: encode::Driver) {
-    let spawned = std::thread::Builder::new()
-        .name("microphone".into())
-        .spawn(move || {
-            let Some(runtime) = super::runtime::runtime() else {
-                tracing::warn!("[audio] no runtime, so the microphone cannot run");
-                return;
-            };
-
-            runtime.block_on(async move {
-                match driver.run().await {
-                    Ok(()) => tracing::info!("[audio] the microphone publication ended"),
-                    Err(error) => tracing::warn!("[audio] the microphone stopped: {error:#}"),
-                }
-            });
-        });
-    if let Err(error) = spawned {
-        tracing::warn!("[audio] could not spawn the microphone thread: {error}");
-    }
-}
-
-/// Keeps our microphone captured while transcription runs, or while the
-/// device is to be kept open through mutes, whether or not anyone is
-/// listening to it.
-///
-/// **Why it is needed.** Capture is on demand: moq-audio opens the
-/// microphone only while the track has a consumer and releases it when the
-/// last one goes (`no listeners: released audio capture`). Our transcript
-/// tap sits on what the encoder is given, so alone in a room nothing we said
-/// was transcribed. This holds one in-process consumer of our own audio
-/// track while transcription is running (`Feed::running`), which is demand
-/// to the library exactly as a remote subscriber is, and drops it when
-/// transcription stops, so with transcription off the microphone is
-/// released as before.
-///
-/// **Nothing goes on the wire because of it.** The consumer is local and
-/// never subscribes: moq-net counts a track as used while any consumer
-/// handle exists (read in moq-net 0.3.24 and kio 0.6.4, not measured on
-/// the wire). Alone, the cost is capturing and encoding Opus for nobody,
-/// and our audio's bandwidth reservation counting against a budget no
-/// video is using. Muted is still closed, unless the device is kept open
-/// (below): a stopped publication idles whatever the demand.
-///
-/// **Kept open (`keep_open`, the Profile tab's switch)** is the other
-/// reason to hold: a Bluetooth headset changes between call and music sound
-/// whenever its microphone opens or closes, and with nobody listening the
-/// library would close it, alone in a room or muted, flipping the headset
-/// all the same. Muted and kept open, the publication is hushed: open, and
-/// nothing of it reaches the encoder, so the hold costs no Opus then.
-pub(super) async fn hold_microphone(
-    broadcast: moq_net::broadcast::Consumer,
-    track: String,
-    mut running: tokio::sync::watch::Receiver<bool>,
-    mut keep_open: tokio::sync::watch::Receiver<bool>,
-) {
-    let mut held: Option<moq_net::track::Consumer> = None;
-    loop {
-        let on = *running.borrow_and_update() || *keep_open.borrow_and_update();
-        if on && held.is_none() {
-            match broadcast.track(&track) {
-                Ok(consumer) => {
-                    tracing::debug!("[audio] holding the microphone open");
-                    held = Some(consumer);
-                }
-                Err(error) => tracing::debug!("[audio] could not hold the microphone open: {error:#}"),
-            }
-        } else if !on && held.take().is_some() {
-            tracing::debug!("[audio] no longer holding the microphone open");
-        }
-        // A sender gone is the controls gone, which only happens at exit.
-        let changed = tokio::select! {
-            changed = running.changed() => changed,
-            changed = keep_open.changed() => changed,
-        };
-        if changed.is_err() {
-            return;
-        }
-    }
-}
 
 /// What decides how loud a peer outside our subroom is: where we are, and the
 /// volume chosen for everyone who is somewhere else.
@@ -797,7 +665,7 @@ async fn next_frame(consumer: &mut decode::Consumer) -> Result<Option<moq_audio:
 /// Catch-up (`audio::catchup`) was measured against moq-audio 0.1's sink,
 /// which resampled at a fixed ratio; 0.22's stretches toward its own latency.
 /// Whether the two now pull against each other has not been measured.
-fn decode_config() -> decode::Options {
+pub(super) fn decode_config() -> decode::Options {
     let mut options = decode::Options::default();
     options.delay.max = Some(LATENCY_MAX);
     options.estimate = false;
@@ -816,75 +684,5 @@ mod tests {
         assert_eq!(options.delay.min, None);
         assert_eq!(options.delay.max, Some(LATENCY_MAX));
         assert_eq!(options.start, decode::Start::Oldest);
-    }
-
-    /// Waits until the track's demand is `want`, or fails.
-    async fn settles(track: &moq_net::track::Producer, want: bool) {
-        let what = if want { "used" } else { "unused" };
-        let mut demand = track.demand();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match demand.wanted_changed().await {
-                    Ok(wanted) if wanted == want => return,
-                    Ok(_) => {}
-                    Err(error) => panic!("the track ended: {error}"),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the track never became {what}"));
-    }
-
-    /// The hold is demand while transcription runs and none otherwise, on a
-    /// track reserved before it is served, as moq-audio's is.
-    #[tokio::test]
-    #[ignore = "rewritten with the move to moq 0.22: a bare track consumer no longer counts as demand, and the hold moves to the microphone's new owner"]
-    async fn the_microphone_is_held_only_while_transcription_runs() {
-        let origin = moq_tokio::origin::spawn();
-        let broadcast_route = origin.route("held", moq_net::origin::RouteOptions::hidden()).unwrap();
-        let broadcast = broadcast_route.broadcast().clone();
-        let reserved = broadcast.reserve_track("audio").unwrap();
-        let (running, follow) = tokio::sync::watch::channel(true);
-        let (_keep_open, kept) = tokio::sync::watch::channel(false);
-        let holding = tokio::spawn(hold_microphone(broadcast.consume(), "audio".to_string(), follow, kept));
-        // Held before the track is served, as before the microphone's first
-        // probe.
-        tokio::task::yield_now().await;
-        let track = reserved.accept(None);
-        settles(&track, true).await;
-        running.send_replace(false);
-        settles(&track, false).await;
-        running.send_replace(true);
-        settles(&track, true).await;
-        holding.abort();
-        let _ = holding.await;
-        settles(&track, false).await;
-    }
-
-    /// Either reason holds it: transcription running, or the device kept
-    /// open through mutes; neither, and it is let go.
-    #[tokio::test]
-    #[ignore = "rewritten with the move to moq 0.22: a bare track consumer no longer counts as demand, and the hold moves to the microphone's new owner"]
-    async fn the_microphone_is_held_while_either_asks() {
-        let origin = moq_tokio::origin::spawn();
-        let broadcast_route = origin.route("held", moq_net::origin::RouteOptions::hidden()).unwrap();
-        let broadcast = broadcast_route.broadcast().clone();
-        let reserved = broadcast.reserve_track("audio").unwrap();
-        let (running, follow) = tokio::sync::watch::channel(false);
-        let (keep_open, kept) = tokio::sync::watch::channel(true);
-        let holding = tokio::spawn(hold_microphone(broadcast.consume(), "audio".to_string(), follow, kept));
-        tokio::task::yield_now().await;
-        let track = reserved.accept(None);
-        settles(&track, true).await;
-        running.send_replace(true);
-        keep_open.send_replace(false);
-        settles(&track, true).await;
-        running.send_replace(false);
-        settles(&track, false).await;
-        keep_open.send_replace(true);
-        settles(&track, true).await;
-        holding.abort();
-        let _ = holding.await;
-        settles(&track, false).await;
     }
 }

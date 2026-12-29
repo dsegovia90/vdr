@@ -1,15 +1,16 @@
 //! The microphone as the interface sees it: mute, a chosen input, a level, and
 //! whether anyone else is talking.
 //!
-//! Shared directly rather than through a channel. `moq_audio`'s publication
-//! handle is `Send + Sync` and its controls only flip a flag that the capture
-//! driver picks up, so the interface thread can call them itself and does not
-//! need anything carried across for it. What *does* need carrying is the other
-//! direction -- a level worth drawing changes faster than anything wants to be
-//! pushed a message about -- so that half is polled.
+//! The interface only ever states an intent here ([`Want`]): muted or not,
+//! the device kept open or not, which input. The call's microphone owner
+//! (`net::microphone`) follows it on a thread of its own, since opening a
+//! device waits for its first buffer, and reports back what it has (the
+//! publication, a failure), which the interface polls with the level. So
+//! a click never waits on a device, and a peer's mute request can be
+//! honoured from any task.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -47,26 +48,29 @@ const HOLD: u32 = 15;
 
 /// What the microphone is doing.
 ///
-/// Ours rather than `moq_audio`'s, because the interface needs one state the
-/// crate does not have -- there is no publication at all between calls -- and
-/// because muted is a thing the user did, not a thing the device is.
+/// Ours rather than `moq_audio`'s, because the interface needs states the
+/// crate does not have -- there is no publication at all between calls, nor
+/// while muted -- and because muted is a thing the user did, not a thing the
+/// device is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MicStatus {
     /// No call, so nothing is published.
     #[default]
     Idle,
-    /// Muted. The device is released, so the hardware light goes out;
-    /// or, with "Keep the microphone open while muted" on, it stays open
-    /// and nothing it hears is published, measured or tapped.
+    /// Muted. The device is closed, so the hardware light goes out; or,
+    /// with "Keep the microphone open while muted" on, it stays open and
+    /// nothing it hears is published, measured or tapped.
     Muted,
-    /// Published and waiting for someone to listen. The device is not open:
-    /// capture is on demand, so an unheard microphone is never opened at all.
+    /// Published and waiting for someone to listen. Never reached while the
+    /// owner publishes continuously, as it does; kept for the crate's
+    /// on-demand state.
     Waiting,
     /// Opening the device.
     Starting,
     /// Capturing and publishing.
     Live,
-    /// The input is unavailable. Retried automatically.
+    /// The input could not be opened, or failed. Tried again at the next
+    /// unmute, choice of input, or turning "keep open" on.
     Failed,
 }
 
@@ -90,46 +94,25 @@ impl std::fmt::Display for MicStatus {
     }
 }
 
-/// What the user has asked for, plus the publication currently honouring it.
-///
-/// The two are separate because the intent outlives any one call: muting while
-/// idle has to still be true when the next call starts, and the publication is
-/// built fresh each attempt.
-struct Mic {
-    enabled: bool,
-    /// Muting keeps the device open and hushes it instead of closing it.
-    keep_open: bool,
-    device: Option<String>,
-    publication: Option<encode::Publication>,
-    /// A call is up and its microphone could not be published, so nothing
-    /// we say is sent: the button must not look as though it is.
-    unpublished: bool,
+/// What the user has asked of the microphone. Outlives every call: muting
+/// while idle has to still be true when the next call starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Want {
+    pub enabled: bool,
+    /// Muting keeps the device open, publishing nothing, instead of closing it.
+    pub keep_open: bool,
+    /// The input, by the id `devices` reports; `None` is the system default.
+    pub device: Option<String>,
+    /// Bumped at every unmute. A publication made before the latest one
+    /// outlived a mute its owner never saw (a mute and unmute faster than it
+    /// looked), so it is replaced: what was said in between was muted.
+    pub unmutes: u64,
+    /// Bumped by everything worth trying a failed device again for: an
+    /// unmute, a choice of input, "keep open" turned on.
+    pub retries: u64,
 }
 
-impl Mic {
-    /// Puts the publication in the state `enabled` and `keep_open` ask for.
-    ///
-    /// **The order of each pair is load-bearing.** Unmuting lifts the hush
-    /// before starting, so a stream opened by the start is not hushed for
-    /// its first buffers; muting with the device kept open hushes before
-    /// starting, so a stream opened by the start never hands on a sample.
-    /// Muting without it stops and leaves any hush alone: a hush cleared
-    /// before the driver has closed the device could let a buffer through,
-    /// and the next unmute clears it anyway.
-    fn apply(&self, publication: &impl Switches) {
-        if self.enabled {
-            publication.hush(false);
-            publication.start();
-        } else if self.keep_open {
-            publication.hush(true);
-            publication.start();
-        } else {
-            publication.stop();
-        }
-    }
-}
-
-impl Default for Mic {
+impl Default for Want {
     fn default() -> Self {
         Self {
             // Unmuted, like every other calling app. A call that starts silent
@@ -138,39 +121,28 @@ impl Default for Mic {
             enabled: true,
             keep_open: false,
             device: None,
-            publication: None,
-            unpublished: false,
+            unmutes: 0,
+            retries: 0,
         }
     }
 }
 
-/// What [`Mic::apply`] does to a publication, apart so a test can watch the
-/// order of it without a microphone.
-trait Switches {
-    fn hush(&self, hushed: bool);
-    fn start(&self);
-    fn stop(&self);
+/// What the call's microphone owner has, as the interface reads it.
+#[derive(Default)]
+struct Live {
+    /// Which owner wrote this. One whose call has ended may still be
+    /// closing when the next call's starts, and must not write over it.
+    owner: u64,
+    /// A call's owner is running.
+    in_call: bool,
+    /// The publication while one exists: unmuted, the device open.
+    publication: Option<encode::Publication>,
+    /// The device would not open, or failed, and has not been tried since.
+    failed: bool,
 }
 
-/// moq-audio 0.22's publication can do none of the three: stopping is dropping
-/// its driver, and an unmute or another input is a new track over a capture
-/// that someone owns. Until that owner exists no publication is ever attached
-/// (`net::audio::publish` refuses), so these are never reached in a call; if
-/// one were, it says so and leaves the publication as it is rather than
-/// stopping the call.
-impl Switches for encode::Publication {
-    fn hush(&self, hushed: bool) {
-        tracing::warn!("[audio] cannot {} this microphone publication", if hushed { "hush" } else { "unhush" });
-    }
-
-    fn start(&self) {
-        tracing::warn!("[audio] cannot start this microphone publication");
-    }
-
-    fn stop(&self) {
-        tracing::warn!("[audio] cannot stop this microphone publication");
-    }
-}
+/// Each owner's number, for [`Live::owner`]. Zero is nobody.
+static OWNERS: AtomicU64 = AtomicU64::new(1);
 
 /// Where the call is heard: the chosen output, and the engine playing into it
 /// while a call is up. Separate for the reason [`Mic`] is.
@@ -207,7 +179,10 @@ impl Default for Crosstalk {
 /// The shared handle: one per process, held by the interface and by the call.
 #[derive(Default)]
 pub struct Controls {
-    mic: Mutex<Mic>,
+    /// What the user asked for; the microphone's owner follows it.
+    want: tokio::sync::watch::Sender<Want>,
+    /// What the owner has.
+    live: Mutex<Live>,
     output: Mutex<Output>,
     crosstalk: Mutex<Crosstalk>,
     /// How loud each person is played, as we set it, keyed by endpoint id;
@@ -216,10 +191,6 @@ pub struct Controls {
     /// Whether we are talking, heard on what we send. Outlives each call's
     /// publication, like the rest of this.
     own: Arc<OwnVoice>,
-    /// Whether muting keeps the device open, for the call's hold on our
-    /// microphone (`net::audio::hold_microphone`): capture is on demand, so
-    /// a device kept open for nobody would otherwise close anyway.
-    keep_open: tokio::sync::watch::Sender<bool>,
 }
 
 impl PartialEq for Controls {
@@ -240,75 +211,86 @@ impl Controls {
     /// Whether the microphone is on: the last [`set_enabled`](Self::set_enabled),
     /// whoever called it -- our own button, or a peer's mute request.
     pub fn enabled(&self) -> bool {
-        self.mic.lock().map(|mic| mic.enabled).unwrap_or(true)
+        self.want.borrow().enabled
     }
 
     /// Mute or unmute.
     ///
-    /// Muting releases the device rather than publishing silence, so the track
-    /// and its catalog rendition survive: the peer's decoder stays open and
-    /// simply stops being fed, and the microphone light goes out, which is the
-    /// only honest way to show a mute.
+    /// Muting closes the device rather than publishing silence: the call's
+    /// microphone owner drops the publication, whose track ends and whose
+    /// rendition leaves the catalog, and then the capture, so the
+    /// microphone light goes out and a Bluetooth headset can go back to
+    /// its music sound. An unmute opens the device again and publishes a
+    /// new track, which viewers follow through the catalog.
     ///
     /// **Unless the device is kept open** ([`set_keep_open`](Self::set_keep_open)),
     /// for a Bluetooth headset that changes between call and music sound
-    /// each time its microphone opens or closes. Then muting hushes the
-    /// publication: the device stays open and every buffer is dropped before
-    /// the level, our taps and the encoder, so the wire is exactly a
-    /// stopped publication's, with no frames at all. The light stays on;
-    /// that is the cost the person chose.
+    /// each time its microphone opens or closes. Then muting drops only the
+    /// publication: the device stays open, and nothing it hears reaches the
+    /// wire, the level, our dot or the transcript. The light stays on; that
+    /// is the cost the person chose.
+    ///
+    /// Never waits: the owner acts on it on its own thread.
     pub fn set_enabled(&self, enabled: bool) {
+        // The taps' own guard, at once, whatever the owner has done yet.
         self.own.muted.store(!enabled, Ordering::Relaxed);
-        let Ok(mut mic) = self.mic.lock() else { return };
-        mic.enabled = enabled;
-        if let Some(publication) = mic.publication.as_ref() {
-            mic.apply(publication);
-        }
+        self.want.send_if_modified(|want| {
+            if want.enabled == enabled {
+                return false;
+            }
+            want.enabled = enabled;
+            if enabled {
+                want.unmutes += 1;
+                want.retries += 1;
+            }
+            true
+        });
     }
 
     /// Whether muting keeps the device open (the Profile tab's switch).
     pub fn keeps_open(&self) -> bool {
-        self.mic.lock().map(|mic| mic.keep_open).unwrap_or(false)
+        self.want.borrow().keep_open
     }
 
     /// Keep the device open while muted, or close it on mute as before.
     ///
     /// Takes effect at once, mid-call and muted included: turned on while
-    /// muted, the device opens hushed; turned off while muted, it closes.
+    /// muted, the device opens and publishes nothing; turned off while
+    /// muted, it closes.
     pub fn set_keep_open(&self, keep_open: bool) {
-        if let Ok(mut mic) = self.mic.lock() {
-            mic.keep_open = keep_open;
-            if let Some(publication) = mic.publication.as_ref() {
-                mic.apply(publication);
+        self.want.send_if_modified(|want| {
+            if want.keep_open == keep_open {
+                return false;
             }
-        }
-        self.keep_open.send_if_modified(|kept| std::mem::replace(kept, keep_open) != keep_open);
-    }
-
-    /// Follows [`keeps_open`](Self::keeps_open), for the call's hold on our
-    /// microphone.
-    pub(crate) fn keep_open_watch(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.keep_open.subscribe()
+            want.keep_open = keep_open;
+            if keep_open {
+                want.retries += 1;
+            }
+            true
+        });
     }
 
     /// Choose an input by the id [`devices`](super::devices) reports, or `None`
     /// for the system default.
     ///
-    /// Swapping does not change the track: the publication keeps its identity
-    /// across a replace, so the peer hears a new microphone rather than a new
-    /// participant.
+    /// **Live during a call**: the owner closes the old device (the echo
+    /// canceller takes one live microphone at a time) and opens the new one,
+    /// which is a new track; the peer's player follows it through the
+    /// catalog, so they hear a new microphone, not a new participant.
     pub fn set_device(&self, device: Option<String>) {
-        let Ok(mut mic) = self.mic.lock() else { return };
-        if mic.device == device {
-            return;
-        }
-        mic.device = device;
-        // Remembered for the next call. Moving a live publication to another
-        // input is a new capture and a new track on moq-audio 0.22, which
-        // waits for the microphone's owner; none is attached until then.
-        if mic.publication.is_some() {
-            tracing::warn!("[audio] the input changes at the next call");
-        }
+        self.want.send_if_modified(|want| {
+            if want.device == device {
+                return false;
+            }
+            want.device = device;
+            want.retries += 1;
+            true
+        });
+    }
+
+    /// What the user has asked for, followed by the call's microphone owner.
+    pub(crate) fn want(&self) -> tokio::sync::watch::Receiver<Want> {
+        self.want.subscribe()
     }
 
     /// Post-processing loudness of the most recent buffer, `0.0..=1.0`.
@@ -317,13 +299,16 @@ impl Controls {
     /// peer will actually hear rather than what the room is doing. Zero while
     /// the input is closed and between calls, and always while muted, even
     /// with the device kept open: the meter must not say a muted microphone
-    /// hears anything.
+    /// hears anything (and kept open, nothing measures it then: the level is
+    /// the publication's, which goes at a mute).
     pub fn level(&self) -> f32 {
-        self.mic
+        if !self.enabled() {
+            return 0.0;
+        }
+        self.live
             .lock()
             .ok()
-            .filter(|mic| mic.enabled)
-            .and_then(|mic| mic.publication.as_ref().map(|p| p.level().rms()))
+            .and_then(|live| live.publication.as_ref().map(|p| p.level().rms()))
             .unwrap_or(0.0)
     }
 
@@ -335,10 +320,10 @@ impl Controls {
         self.own.heard.swap(false, Ordering::Relaxed)
     }
 
-    /// The tap for a new publication: hears our microphone after echo
-    /// cancellation and noise suppression, the samples the encoder is given.
-    /// On moq-audio 0.22 those samples are a consumer of the capture of its
-    /// own, beside the encoder's, read into this.
+    /// Our talking dot and transcript: fed from a consumer of the capture
+    /// of its own, beside the encoder's, so it hears the samples the
+    /// encoder is given (after echo cancellation, noise suppression and
+    /// gain, which run in the capture itself).
     pub(crate) fn voice_tap(&self) -> VoiceTap {
         VoiceTap(self.own.clone())
     }
@@ -351,44 +336,48 @@ impl Controls {
 
     /// What the microphone is doing.
     pub fn status(&self) -> MicStatus {
-        let Ok(mic) = self.mic.lock() else {
+        let enabled = self.enabled();
+        let Ok(live) = self.live.lock() else {
             return MicStatus::Idle;
         };
-        let Some(publication) = mic.publication.as_ref() else {
-            return if mic.unpublished { MicStatus::Failed } else { MicStatus::Idle };
-        };
-        // Kept open, a muted publication is live, but muted is what it is.
-        if !mic.enabled && mic.keep_open {
-            return MicStatus::Muted;
-        }
-        match publication.state().status() {
-            encode::Status::Waiting => MicStatus::Waiting,
-            encode::Status::Starting => MicStatus::Starting,
-            encode::Status::Live => MicStatus::Live,
-            encode::Status::Failed(_) => MicStatus::Failed,
-            // `Ended` means the track closed, which from here is the same as
-            // there being no call. Non-exhaustive upstream, so this also catches
-            // whatever is added next.
-            _ => MicStatus::Idle,
-        }
+        status(enabled, &live)
     }
 
-    /// Hand over the publication a new call just created, and apply the intent
-    /// that was set while there was nothing to apply it to.
-    pub(crate) fn attach(&self, publication: encode::Publication) {
-        let Ok(mut mic) = self.mic.lock() else { return };
-        // The chosen input is the capture's to open, and the capture is the
-        // caller's on moq-audio 0.22: nothing to move here.
-        mic.apply(&publication);
-        mic.publication = Some(publication);
+    /// A call's microphone owner starts: from now until [`end_call`] or
+    /// [`detach`], the status is the owner's. Returns its number, which
+    /// every report from it carries.
+    ///
+    /// [`end_call`]: Self::end_call
+    /// [`detach`]: Self::detach
+    pub(crate) fn begin_call(&self) -> u64 {
+        let owner = OWNERS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut live) = self.live.lock() {
+            *live = Live { owner, in_call: true, ..Live::default() };
+        }
+        owner
     }
 
-    /// Record that the call now starting could not publish the microphone
-    /// (not `--no-audio`, which is a choice), so [`status`](Self::status)
-    /// says so until the call ends instead of reading as idle.
-    pub(crate) fn attach_failed(&self) {
-        if let Ok(mut mic) = self.mic.lock() {
-            mic.unpublished = true;
+    /// The owner's publication now, or none (muted, closed, failed).
+    pub(crate) fn set_publication(&self, owner: u64, publication: Option<encode::Publication>) {
+        self.report(owner, |live| live.publication = publication);
+    }
+
+    /// Whether the owner's device failed and has not been tried since.
+    pub(crate) fn set_failed(&self, owner: u64, failed: bool) {
+        self.report(owner, |live| live.failed = failed);
+    }
+
+    /// The owner is done: nothing open, nothing published.
+    pub(crate) fn end_call(&self, owner: u64) {
+        self.report(owner, |live| *live = Live::default());
+    }
+
+    /// Applies an owner's report if it is still the current one.
+    fn report(&self, owner: u64, change: impl FnOnce(&mut Live)) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.in_call && live.owner == owner {
+                change(&mut live);
+            }
         }
     }
 
@@ -479,11 +468,10 @@ impl Controls {
         }
     }
 
-    /// Forget the publication and the engine when their call ends.
+    /// Forget the microphone's owner and the engine when their call ends.
     pub(crate) fn detach(&self) {
-        if let Ok(mut mic) = self.mic.lock() {
-            mic.publication = None;
-            mic.unpublished = false;
+        if let Ok(mut live) = self.live.lock() {
+            *live = Live::default();
         }
         if let Ok(mut output) = self.output.lock() {
             output.engine = None;
@@ -515,26 +503,54 @@ async fn switch_output(engine: playback::Engine, device: Option<String>) {
     }
 }
 
-/// Our own voice detector, run on the microphone's samples where the capture
-/// driver hands them to the encoder.
+/// What the microphone is doing, from whether it is switched on and what the
+/// call's owner has.
+fn status(enabled: bool, live: &Live) -> MicStatus {
+    if !live.in_call {
+        return MicStatus::Idle;
+    }
+    // Muted is what it is, whether the device is closed or kept open, and
+    // whatever a failure before the mute was: it is retried at the unmute.
+    if !enabled {
+        return MicStatus::Muted;
+    }
+    if live.failed {
+        return MicStatus::Failed;
+    }
+    let Some(publication) = live.publication.as_ref() else {
+        // Unmuted in a call with nothing published yet: the device is opening.
+        return MicStatus::Starting;
+    };
+    match publication.state().status() {
+        encode::Status::Waiting => MicStatus::Waiting,
+        encode::Status::Starting => MicStatus::Starting,
+        encode::Status::Live => MicStatus::Live,
+        encode::Status::Failed(_) => MicStatus::Failed,
+        // `Ended` or `Cancelled`: the owner is replacing it or the call is
+        // ending, so the device is about to open again or close. Non-exhaustive
+        // upstream, so this also catches whatever is added next.
+        _ => MicStatus::Starting,
+    }
+}
+
+/// Our own voice detector, run on the microphone's samples as a consumer of
+/// the capture beside the encoder's.
 ///
-/// **On the capture driver's thread, so nothing here may wait or allocate
-/// per buffer.** The detector is built on the first buffer and only reset
-/// after that. The lock is only ever taken from that one thread, and with
-/// `try_lock`, so it never waits; the interface reads the atomic.
-/// Each detector frame puts about 4 KB on that thread's stack (the crate's
-/// working arrays), which a thread's default stack holds easily (inferred).
+/// **On the microphone's thread, which also delivers the capture and runs
+/// the encoder, so nothing here may wait or allocate per buffer**: a tap
+/// that falls more than the capture's short history behind loses audio.
+/// The detector is built on the first buffer and only reset after that.
+/// The lock is only ever taken from that one thread, and with `try_lock`,
+/// so it never waits; the interface reads the atomic. Each detector frame
+/// puts about 4 KB on that thread's stack (the crate's working arrays),
+/// which a thread's default stack holds easily (inferred).
 ///
 /// **The transcript's tap is here too**, for the same samples, under a lock
-/// of its own taken the same way. It hears nothing while we are muted:
-/// muting stops the capture, or hushes it when the device is kept open, so
-/// no buffer arrives (read in moq-audio's driver: a stop ends the capture
-/// and calls `silence`, the first hushed buffer calls `silence` and none
-/// after it reaches the tap). A buffer that arrives anyway while the switch
-/// says muted is taken as silence, by the dot and the transcript alike.
-/// (That is moq-audio 0.1's driver with our patch. On 0.22 nothing feeds
-/// this yet: the microphone is not published until its capture has an owner.)
-#[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
+/// of its own taken the same way. It hears nothing while we are muted: a
+/// mute closes the capture, or with the device kept open the owner reads
+/// and drops every buffer before this, and calls [`silence`](SampleTap::silence)
+/// as the mute begins. A buffer that arrives anyway while the switch says
+/// muted is taken as silence, by the dot and the transcript alike.
 struct OwnVoice {
     speech: Mutex<Option<Speech>>,
     /// Talking heard since the interface last asked. Set, never cleared,
@@ -563,24 +579,29 @@ impl Default for OwnVoice {
 }
 
 /// Where our own captured samples go: the talking dot and the transcript.
-/// moq-audio 0.1 called into one of these from its encoder (our patch);
-/// 0.22 hands the same samples to any consumer of the capture, which feeds
-/// this.
-#[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
 pub(crate) trait SampleTap {
     fn samples(&self, samples: &[f32], rate: u32, channels: u32);
     fn silence(&self);
 }
 
-/// The handle a publication is given to feed [`OwnVoice`].
-#[cfg_attr(not(test), expect(dead_code, reason = "fed by our own captured samples, which nothing publishes yet"))]
+/// The handle the microphone's owner feeds [`OwnVoice`] through.
 #[derive(Clone)]
 pub(crate) struct VoiceTap(Arc<OwnVoice>);
 
+impl SampleTap for VoiceTap {
+    fn samples(&self, samples: &[f32], rate: u32, channels: u32) {
+        self.0.samples(samples, rate, channels);
+    }
+
+    fn silence(&self) {
+        self.0.silence();
+    }
+}
+
 impl SampleTap for OwnVoice {
     fn samples(&self, samples: &[f32], rate: u32, channels: u32) {
-        // Muted, nothing heard counts, whatever the driver delivers: the
-        // hush is the guarantee, this is the second one.
+        // Muted, nothing heard counts, whatever arrives: the owner not
+        // passing it on is the guarantee, this is the second one.
         if self.muted.load(Ordering::Relaxed) {
             self.silence();
             return;
@@ -923,51 +944,42 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    /// What `Mic::apply` did, in order.
-    #[derive(Default)]
-    struct Recorded(Mutex<Vec<&'static str>>);
-
-    impl Switches for Recorded {
-        fn hush(&self, hushed: bool) {
-            self.0.lock().unwrap().push(if hushed { "hush" } else { "unhush" });
-        }
-        fn start(&self) {
-            self.0.lock().unwrap().push("start");
-        }
-        fn stop(&self) {
-            self.0.lock().unwrap().push("stop");
-        }
-    }
-
-    fn applied(enabled: bool, keep_open: bool) -> Vec<&'static str> {
-        let mic = Mic { enabled, keep_open, ..Mic::default() };
-        let recorded = Recorded::default();
-        mic.apply(&recorded);
-        recorded.0.into_inner().unwrap()
-    }
-
-    /// Unmuting lifts the hush before a start can open a stream; muting with
-    /// the device kept open hushes before it; muting without it only stops,
-    /// leaving a hush in place until the device has closed.
+    /// Each intent is a change only once, and what bumps the counters the
+    /// owner follows: an unmute is both, a choice of input or "keep open"
+    /// turned on is worth retrying a failed device for, a mute is neither.
     #[test]
-    fn the_hush_is_set_and_lifted_in_the_order_that_lets_nothing_through() {
-        assert_eq!(applied(true, false), ["unhush", "start"]);
-        assert_eq!(applied(true, true), ["unhush", "start"]);
-        assert_eq!(applied(false, true), ["hush", "start"]);
-        assert_eq!(applied(false, false), ["stop"], "the switch off is mute as it always was");
-    }
-
-    #[test]
-    fn the_hold_follows_the_switch() {
+    fn the_intent_counts_unmutes_and_what_is_worth_a_retry() {
         let controls = Controls::default();
-        let mut watch = controls.keep_open_watch();
-        assert!(!*watch.borrow_and_update());
+        let mut want = controls.want();
+        let first = want.borrow_and_update().clone();
+        assert!(first.enabled && !first.keep_open && first.device.is_none());
+
+        controls.set_enabled(false);
+        assert!(want.has_changed().unwrap());
+        let muted = want.borrow_and_update().clone();
+        assert_eq!((muted.unmutes, muted.retries), (first.unmutes, first.retries), "a mute is neither");
+        controls.set_enabled(false);
+        assert!(!want.has_changed().unwrap(), "the same value is not a change");
+
+        controls.set_enabled(true);
+        let unmuted = want.borrow_and_update().clone();
+        assert_eq!((unmuted.unmutes, unmuted.retries), (first.unmutes + 1, first.retries + 1));
+
         controls.set_keep_open(true);
-        assert!(watch.has_changed().unwrap());
-        assert!(*watch.borrow_and_update());
+        let kept = want.borrow_and_update().clone();
+        assert!(kept.keep_open && controls.keeps_open());
+        assert_eq!((kept.unmutes, kept.retries), (unmuted.unmutes, unmuted.retries + 1));
         controls.set_keep_open(true);
-        assert!(!watch.has_changed().unwrap(), "the same value is not a change");
-        assert!(controls.keeps_open());
+        assert!(!want.has_changed().unwrap());
+        controls.set_keep_open(false);
+        assert_eq!(want.borrow_and_update().retries, kept.retries, "turning it off is no retry");
+
+        controls.set_device(Some("usb".into()));
+        let chosen = want.borrow_and_update().clone();
+        assert_eq!(chosen.device.as_deref(), Some("usb"));
+        assert_eq!((chosen.unmutes, chosen.retries), (unmuted.unmutes, kept.retries + 1));
+        controls.set_device(Some("usb".into()));
+        assert!(!want.has_changed().unwrap());
     }
 
     /// Muted with the device kept open, the driver hears nothing to tap;
@@ -1183,71 +1195,41 @@ mod tests {
         assert_eq!(loudness(&[]), 0.0);
     }
 
-    /// A call whose microphone could not be published reads as a problem,
-    /// not as idle, for that call only.
+    /// Idle outside a call; in one, muted whenever switched off (closed or
+    /// kept open, failed or not), and otherwise opening, live or failed as
+    /// the owner reports, until the call ends.
     #[test]
-    fn a_microphone_that_could_not_be_published_reads_as_failed_until_the_call_ends() {
+    fn the_status_follows_the_switch_and_the_owner() {
         let controls = Controls::default();
         assert_eq!(controls.status(), MicStatus::Idle);
-        controls.attach_failed();
+        let owner = controls.begin_call();
+        assert_eq!(controls.status(), MicStatus::Starting, "unmuted, nothing published yet");
+        controls.set_failed(owner, true);
         assert_eq!(controls.status(), MicStatus::Failed);
         assert!(controls.status().is_error());
-        controls.detach();
+        controls.set_enabled(false);
+        assert_eq!(controls.status(), MicStatus::Muted, "a failure is retried at the unmute");
+        controls.set_enabled(true);
+        controls.set_failed(owner, false);
+        assert_eq!(controls.status(), MicStatus::Starting);
+        assert_eq!(controls.level(), 0.0, "nothing open, nothing heard");
+        controls.end_call(owner);
         assert_eq!(controls.status(), MicStatus::Idle);
     }
-}
 
-// Compiled out, not deleted: these drive moq-audio 0.1's `Publication::hush`
-// and `is_hushed` through our patch, which 0.22 has no equivalent of. They
-// are what the microphone's new owner has to meet (muted with the device
-// kept open lets nothing through and reads as muted; the hush outlives a
-// close until the next unmute), rewritten against it.
-#[cfg(any())]
-mod hush_tests {
-    use super::*;
-
-    /// A publication as a call makes one, never driven: nothing opens.
-    fn publication() -> encode::Publication {
-        let mut broadcast = moq_net::broadcast::Info::new().produce();
-        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-        let (publication, _driver) =
-            encode::Publication::new(broadcast, catalog, encode::PublicationOptions::default()).unwrap();
-        publication
-    }
-
+    /// An owner whose call ended, still closing as the next call's starts,
+    /// writes nothing over it.
     #[test]
-    fn kept_open_and_muted_is_hushed_and_reads_as_muted() {
+    fn an_old_owner_cannot_write_over_the_next_call() {
         let controls = Controls::default();
-        let publication = publication();
-        controls.attach(publication.clone());
-        assert!(!publication.is_hushed());
-
-        controls.set_keep_open(true);
-        assert!(!publication.is_hushed(), "unmuted: nothing to hush");
-        controls.set_enabled(false);
-        assert!(publication.is_hushed());
-        assert_eq!(controls.status(), MicStatus::Muted);
-        assert_eq!(controls.level(), 0.0);
-
-        controls.set_enabled(true);
-        assert!(!publication.is_hushed(), "unmuted");
-        assert_ne!(controls.status(), MicStatus::Muted);
-    }
-
-    /// Turned off while muted, the device closes; the hush stays until the
-    /// next unmute, so no buffer slips out while it does.
-    #[test]
-    fn turning_the_switch_off_while_muted_closes_and_stays_hushed() {
-        let controls = Controls::default();
-        let publication = publication();
-        controls.set_keep_open(true);
-        controls.set_enabled(false);
-        controls.attach(publication.clone());
-        assert!(publication.is_hushed(), "a call joined muted with the switch on starts hushed");
-
-        controls.set_keep_open(false);
-        assert!(publication.is_hushed());
-        controls.set_enabled(true);
-        assert!(!publication.is_hushed());
+        let old = controls.begin_call();
+        controls.detach();
+        let new = controls.begin_call();
+        controls.set_failed(old, true);
+        assert_eq!(controls.status(), MicStatus::Starting);
+        controls.end_call(old);
+        assert_eq!(controls.status(), MicStatus::Starting, "still the new call's");
+        controls.end_call(new);
+        assert_eq!(controls.status(), MicStatus::Idle);
     }
 }

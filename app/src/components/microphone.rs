@@ -118,9 +118,9 @@ pub fn MicControl(props: MicrophoneProps) -> Element {
                 .spawn(move || {
                     // Our own tile's talking dot, by the same rule as everyone
                     // else's: a voice in what we send, loud enough, held as
-                    // long. Heard on the capture thread; this only asks
+                    // long. Heard on the microphone's thread; this only asks
                     // whether we talked since the last poll. Nothing while
-                    // muted: the input is closed, or hushed if kept open.
+                    // muted: the input is closed, or kept open and unheard.
                     let mut talking = Talking::every(POLL);
                     let mut sent: Option<Meter> = None;
                     loop {

@@ -888,9 +888,10 @@ impl Presence {
         Self {
             state: State::Here,
             camera: local.camera_on(),
-            // Off while this build cannot send it at all, so the room is not
+            // On only while it is published: switched on, and its device
+            // open (not failed, not still opening), so the room is never
             // told of a microphone nobody can hear.
-            mic: local.mic_on() && audio::MICROPHONE_SENT,
+            mic: local.mic_on() && local.mic_sent(),
             clock: local.clock(),
             room: local.room(),
             requests: local.requests(),
@@ -1377,43 +1378,34 @@ async fn run(
         } else {
             audio::open_playback(&controls).await
         };
+        // Unmuted, the microphone opens and is published from the start,
+        // whoever is here; its owner follows mute, "keep open" and the input
+        // on a thread of its own (`microphone.rs`).
         let mut aec_report = None;
-        let mut microphone_hold = None;
-        let published = if no_audio {
-            Err("--no-audio".to_string())
+        let microphone = if no_audio {
+            None
         } else {
-            audio::publish(
-                broadcast.clone(),
-                catalog.clone(),
-                engine.as_ref(),
-                link.allocator.clone(),
-                controls.voice_tap(),
-            )
+            let canceller = audio::canceller(engine.as_ref());
+            // A clone: clones share one adaptive filter, so this one sees
+            // what the microphone's does.
+            aec_report = canceller
+                .clone()
+                .map(|canceller| Abort(tokio::spawn(audio::report_aec(canceller, Some(metrics.clone())))));
+            Some(super::microphone::start(
+                controls.clone(),
+                super::microphone::Call {
+                    broadcast: broadcast.clone(),
+                    catalog: catalog.clone(),
+                    bandwidth: link.allocator.clone(),
+                    canceller,
+                    local: Some(local.clone()),
+                },
+                super::microphone::device(),
+            ))
         };
-        match published {
-            Ok((publication, driver, canceller)) => {
-                // Our own voice is transcribed even with nobody listening,
-                // and a microphone kept open through mutes stays open alone.
-                microphone_hold = Some(Abort(tokio::spawn(audio::hold_microphone(
-                    broadcast.consume(),
-                    publication.track_name().to_string(),
-                    controls.transcript_feed().running(),
-                    controls.keep_open_watch(),
-                ))));
-                controls.attach(publication);
-                audio::drive(driver);
-                aec_report = canceller
-                    .map(|canceller| Abort(tokio::spawn(audio::report_aec(canceller, Some(metrics.clone())))));
-            }
-            Err(_) if no_audio => {}
-            Err(error) => {
-                tracing::warn!("[audio] the microphone is not being published: {error}");
-                // So the button says so, rather than looking live.
-                controls.attach_failed();
-            }
-        }
-        // The camera broadcast likewise, once its catalog and the microphone's
-        // track exist. Its video track is not here yet; see the encode thread.
+        // The camera broadcast likewise, once its catalog exists. Neither the
+        // microphone's track nor the video track is here yet; each is added
+        // to the catalog as it comes.
         camera_route
             .announce()
             .map_err(|error| format!("could not announce our camera: {error:#}"))?;
@@ -2114,7 +2106,8 @@ async fn run(
         drop(metering);
         metrics.clear();
         drop(aec_report);
-        drop(microphone_hold);
+        // The publication, then the capture: the device closes.
+        drop(microphone);
         controls.detach();
         // Requests went to a room that is gone, and "muted by" was about it.
         // The mic button stays red if the mic is still off, which is honest
@@ -4204,8 +4197,9 @@ impl Asked {
             // Marked seen even when the mic is already off, so a later unmute
             // is not undone by the same request.
             if honour(&self.seen, from, nonce) && local.mic_on() {
-                // The mic button's own path. `set_enabled` only flips a flag
-                // on the publication, so it is fine from this task.
+                // The mic button's own path. `set_enabled` only states the
+                // intent, which the microphone's owner acts on on its own
+                // thread, so it is fine from this task.
                 self.rooms.controls.set_enabled(false);
                 local.set_mic(false);
                 local.set_muted_by(Some(from.to_string()));
@@ -4951,13 +4945,20 @@ mod presence_tests {
         assert_eq!(older.name.as_deref(), Some("Ada"));
     }
 
-    /// The button's intent is kept, but the room hears the microphone is off
-    /// while this build sends none. Goes with `MICROPHONE_SENT`.
+    /// The room hears the microphone is on only while it is switched on and
+    /// published: not while it opens or after it failed, nor once muted.
     #[test]
-    fn a_microphone_this_build_cannot_send_is_said_off() {
+    fn the_microphone_is_said_on_only_while_it_is_published() {
         let local = crate::net::PeerStats::default();
         assert!(local.mic_on());
-        assert!(!Presence::here(&local).mic);
+        assert!(!Presence::here(&local).mic, "on, but nothing published yet");
+        local.set_mic_sent(true);
+        assert!(Presence::here(&local).mic);
+        local.set_mic(false);
+        assert!(!Presence::here(&local).mic, "muted, before the owner has caught up");
+        local.set_mic(true);
+        local.set_mic_sent(false);
+        assert!(!Presence::here(&local).mic, "its device failed");
     }
 
     #[test]
@@ -4966,7 +4967,7 @@ mod presence_tests {
         let heard: Unwoven = serde_json::from_str(&json).unwrap();
         assert_eq!(heard.name.as_deref(), Some("Ada"));
         assert!(heard.camera);
-        assert_eq!(heard.mic, super::audio::MICROPHONE_SENT);
+        assert!(!heard.mic, "nothing published in this test");
     }
 
     #[test]

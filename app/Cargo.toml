@@ -182,6 +182,12 @@ moq-video = { version = "0.22", default-features = false, features = ["openh264"
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "inhibit"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
+# Tests only: a capture source fed from memory (the third change in
+# vendor/moq-audio/PATCH.md), so the microphone's owner is tested with no
+# audio device. A dev-dependency's feature is not in the app's own build.
+[dev-dependencies]
+moq-audio = { version = "=0.22.4", default-features = false, features = ["capture", "playback", "memory"] }
+
 # A patched blitz-dom: its hit test unwraps child ids that a DOM change has
 # already removed, and panics if the pointer moves before the next layout.
 # Same tag as dioxus-native. See vendor/blitz-dom/PATCH.md. Drop this once

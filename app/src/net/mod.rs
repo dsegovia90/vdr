@@ -29,6 +29,7 @@ mod grace;
 pub(crate) mod health;
 pub(crate) mod door;
 mod metrics;
+mod microphone;
 pub(crate) mod p2p;
 mod loopback;
 pub(crate) mod moves;
