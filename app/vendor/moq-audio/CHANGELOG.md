@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `capture::Producer::memory` (behind the new `memory` feature): a capture source fed from memory through a `capture::Memory` handle, so code that owns a capture and publishes it can be tested without an audio device.
 - `aec::Control::statistics` returns the echo canceller's latest `aec::Stats` for the microphone attached through `capture::Config::aec`, the device path's counterpart of `aec::Processor::statistics`. It never contends with the microphone callback, which copies the figures out after each buffer.
 
 ### Fixed
