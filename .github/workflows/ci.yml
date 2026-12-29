@@ -113,18 +113,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
           key: wayland-share
 
-      # A check, not clippy: the question is whether it compiles. An empty
-      # stylesheet is enough for `asset!`, which only needs the file to exist.
-      - name: check
+      # Clippy, not only a check: the Wayland share's own code (the portal's
+      # grant in `net/share.rs`) is compiled only with this feature, so this
+      # is the one place it is linted. An empty stylesheet is enough for
+      # `asset!`, which only needs the file to exist.
+      - name: clippy
         run: |
           mkdir -p assets && touch assets/tailwind.css
-          cargo check --locked --all-targets --features wayland-share
+          cargo clippy --locked --all-targets --features wayland-share -- -D warnings
+
+      # The share's tests with the portal built in; the rest of the app's
+      # tests run in the job above.
+      - name: share tests
+        run: cargo test --locked --features wayland-share -- net::share
 
   licences:
     name: third-party licences
