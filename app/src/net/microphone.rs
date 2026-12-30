@@ -14,11 +14,17 @@
 //! - **Muted** (the default): the publication goes, then the capture. The
 //!   device closes, so the microphone light goes out and a Bluetooth headset
 //!   can go back to its music sound. An unmute opens it again: a new track.
-//! - **Muted with "Keep the microphone open while muted"**: only the
-//!   publication goes. The capture stays open, and its buffers are read and
-//!   dropped, so nothing captured while muted reaches the wire, the level,
-//!   our dot or the transcript. At the unmute a new publication starts at
-//!   the next buffer captured.
+//! - **Muted with "Keep the microphone open while muted"**: the capture
+//!   and the publication both stay, and the publication is muted
+//!   (`Publication::set_muted`): one track across the mute, which ends its
+//!   audio where it stands (a viewer's decoder reads an end, and plays
+//!   comfort noise or silence) and resumes at the unmute with the first
+//!   buffer captured after it. Nothing captured while muted reaches the
+//!   wire (upstream skips every buffer captured before the unmute, even one
+//!   delivered after it), and nothing reaches our dot or the transcript
+//!   (their reader is drained at the unmute) or the meter (upstream keeps
+//!   measuring the level while muted, so `Controls::level` says zero while
+//!   muted itself). Presence says the microphone is off while muted.
 //! - **Another input**: the publication and the capture go, then the new
 //!   device opens and is published, a new track. In that order because the
 //!   echo canceller takes one live microphone at a time.
@@ -31,11 +37,18 @@
 //! moq-audio 0.22.4's `aec.rs` and `capture/buffer.rs`), so our dot and the
 //! transcript hear what the encoder is given, from a consumer of their own.
 //!
+//! **A publication encodes whether or not anyone listens** (`on_demand`
+//! off). moq-audio 0.22.5 made a capture publication wait for a subscriber
+//! by default, holding raw audio meanwhile and replaying it to the first one;
+//! ours is live from the unmute, as it was, so the status says live and a
+//! viewer who arrives later hears now, not the last seconds before it came.
+//!
 //! **One thread, the "microphone" thread, for all of it.** On macOS the
-//! capture's `open` and `run` futures are not `Send` (moq-audio's
-//! `capture.rs` asserts `Send` only off macOS, and asks for a local task),
-//! so they cannot be spawned onto the runtime; they are driven here with
-//! `Runtime::block_on` on a thread of our own, as the old driver was. The
+//! capture's `open` and `run` futures were not `Send` up to moq-audio
+//! 0.22.4 (its `capture.rs` asserted `Send` only off macOS); from 0.22.5 it
+//! asserts them `Send` on every backend (`assert_capture_send`), so that
+//! reason is gone. They are still driven here with `Runtime::block_on` on a
+//! thread of our own, for the second reason below. The
 //! encoder's driver (which is `Send`) and the taps run on the same thread,
 //! beside the capture: each is a few milliseconds of work per buffer at
 //! most, and none may sit behind anything else. **Not in the call's own
@@ -163,8 +176,10 @@ impl Opened {
 
 /// A publication of the open capture.
 struct Publishing {
-    /// The unmute it was made for (`Want::unmutes`).
+    /// The unmute it was made for, or last unmuted at (`Want::unmutes`).
     unmutes: u64,
+    /// Muted in place, the device kept open (`Publication::set_muted`).
+    muted: bool,
     publication: encode::Publication,
     /// The encoder's driver: dropping it ends the track, unfinished, and
     /// takes its rendition out of the catalog.
@@ -199,14 +214,12 @@ async fn run(owner: u64, controls: Arc<Controls>, call: Call, open: Open, mut st
         }
         let same_device = capture.as_ref().is_some_and(|opened| opened.device == now.device);
 
-        // What is not wanted goes, the publication before its capture.
-        //
-        // Upstream's unreleased `Publication::set_muted` would change only
-        // this step and the publish below: kept open, a mute would set it
-        // on the publication rather than drop it, and the unmute clear it,
-        // one track across the mute; without "keep open" the capture still
-        // has to go, and the publication with it.
-        let keep = now.enabled && same_device && publishing.as_ref().is_some_and(|p| p.unmutes == now.unmutes);
+        // What is not wanted goes, the publication before its capture. A
+        // publication made for an earlier unmute outlived a mute nobody saw
+        // here, so it goes, unless the device is kept open: then it was
+        // muted in place (below) and lives on.
+        let kept = now.keep_open && same_device && publishing.is_some();
+        let keep = kept || (now.enabled && same_device && publishing.as_ref().is_some_and(|p| p.unmutes == now.unmutes));
         if !keep && publishing.take().is_some() {
             set_sent(&call, false);
             controls.set_publication(owner, None);
@@ -216,6 +229,28 @@ async fn run(owner: u64, controls: Arc<Controls>, call: Call, open: Open, mut st
         if !((now.enabled || now.keep_open) && same_device) && capture.take().is_some() {
             voice.silence();
             tracing::info!("[audio] closed the microphone");
+        }
+        // Kept open: a mute mutes the publication, one track across it, and
+        // the unmute clears it. A mute and unmute too quick to see here is
+        // still a mute: what was said between them must not go out.
+        if let (Some(published), Some(opened)) = (publishing.as_mut(), capture.as_mut()) {
+            let muted = !now.enabled;
+            if muted && !published.muted {
+                published.publication.set_muted(true);
+                published.muted = true;
+                voice.silence();
+                tracing::info!("[audio] muted the microphone's track, the device kept open");
+            } else if !muted && (published.muted || published.unmutes != now.unmutes) {
+                if !published.muted {
+                    published.publication.set_muted(true);
+                }
+                // Our taps' reader holds what was captured while muted.
+                opened.drain();
+                published.publication.set_muted(false);
+                published.muted = false;
+                published.unmutes = now.unmutes;
+                tracing::info!("[audio] unmuted the microphone's track");
+            }
         }
 
         // What is wanted and missing: the device, then its publication.
@@ -269,7 +304,8 @@ async fn run(owner: u64, controls: Arc<Controls>, call: Call, open: Open, mut st
                 }
             }
         }
-        set_sent(&call, publishing.is_some());
+        // Muted in place is not sent: presence says off.
+        set_sent(&call, publishing.as_ref().is_some_and(|p| !p.muted));
 
         let event = {
             let (delivering, reader) = match capture.as_mut() {
@@ -292,7 +328,9 @@ async fn run(owner: u64, controls: Arc<Controls>, call: Call, open: Open, mut st
             Event::Buffer(Ok(buffer)) => {
                 // Read always, so a capture kept open through a mute never
                 // falls behind; heard only while published and switched on.
-                if publishing.is_some() && want.borrow().enabled {
+                // Not by `want` alone: an unmute seen here before the loop
+                // drained what was captured while muted must not be heard.
+                if publishing.as_ref().is_some_and(|p| !p.muted) && want.borrow().enabled {
                     if let Some(opened) = capture.as_ref() {
                         let (rate, channels) = opened.shape();
                         voice.samples(&buffer.data, rate, channels);
@@ -396,10 +434,13 @@ async fn open_capture(open: &Open, want: &Want, canceller: Option<aec::Control>)
 /// needs no saving, and the talking dot reads decoded audio anyway.
 fn publish(call: &Call, opened: &Opened, unmutes: u64) -> Result<Publishing, moq_audio::Error> {
     let mut options = encode::Capture::new(opened.reader.clone());
+    // Live from the start, listened to or not: see the module doc.
+    options.on_demand = false;
     options.encode.bandwidth = call.bandwidth.clone();
     let (publication, driver) = encode::publish_capture(call.broadcast.clone(), call.catalog.clone(), options)?;
     Ok(Publishing {
         unmutes,
+        muted: false,
         publication,
         driver: Box::pin(driver.run()),
     })
@@ -539,12 +580,14 @@ pub(super) mod tests {
         out
     }
 
-    /// What a viewer saw: the audio renditions each catalog offered, and
-    /// every decoded frame with the track it came on and when.
+    /// What a viewer saw: the audio renditions each catalog offered, every
+    /// decoded frame with the track it came on and when, and every end the
+    /// publisher declared on a track (a mute in place), with when.
     #[derive(Clone, Default)]
     pub(in crate::net) struct Seen {
         pub offered: Arc<Mutex<Vec<String>>>,
         pub frames: Arc<Mutex<Vec<(String, Instant, u64)>>>,
+        pub ends: Arc<Mutex<Vec<(String, Instant)>>>,
         pub players: Arc<AtomicUsize>,
     }
 
@@ -561,6 +604,11 @@ pub(super) mod tests {
 
         pub(in crate::net) fn frames_after(&self, since: Instant) -> usize {
             self.frames.lock().unwrap().iter().filter(|(_, at, _)| *at >= since).count()
+        }
+
+        /// The ends declared on `track` after `since`.
+        pub(in crate::net) fn ends_after(&self, since: Instant, track: &str) -> usize {
+            self.ends.lock().unwrap().iter().filter(|(on, at)| *at >= since && on == track).count()
         }
 
         pub(in crate::net) fn offered(&self) -> Vec<String> {
@@ -595,6 +643,7 @@ pub(super) mod tests {
                             let stamp = frame.timestamp.as_micros().unwrap_or(0) as u64;
                             seen.frames.lock().unwrap().push((name.clone(), Instant::now(), stamp));
                         }
+                        Ok(Some(decode::Read::End { .. })) => seen.ends.lock().unwrap().push((name.clone(), Instant::now())),
                         Ok(Some(_)) => {}
                         Ok(None) | Err(_) => return Played::Lost,
                     }
@@ -768,12 +817,14 @@ pub(super) mod tests {
         room.live().await;
     }
 
-    /// Kept open, a mute drops only the publication: the device stays open,
-    /// and nothing it hears while muted reaches the wire, the level, the dot
-    /// or the transcript. The unmute publishes a new track on the same
-    /// device, starting after the unmute.
+    /// Kept open, a mute mutes the publication in place: the device stays
+    /// open, the track stays (still offered, the same name), the viewer reads
+    /// one end of its audio and then no frames, the room is told the
+    /// microphone is off, and nothing it hears while muted reaches the wire,
+    /// the level, the dot or the transcript. The unmute resumes the same
+    /// track on the same device, with nothing from before the unmute.
     #[tokio::test(flavor = "multi_thread")]
-    async fn kept_open_a_mute_keeps_the_device_and_publishes_nothing() {
+    async fn kept_open_a_mute_keeps_the_device_and_the_track() {
         let devices = Arc::new(Devices::default());
         let controls = Arc::new(Controls::default());
         controls.set_keep_open(true);
@@ -781,22 +832,32 @@ pub(super) mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         room.controls.transcript_feed().open(1, tx);
         room.live().await;
-        let first = room.plays(Instant::now(), None).await;
+        let track = room.plays(Instant::now(), None).await;
 
+        let muting = Instant::now();
         room.set_mic(false);
-        until(|| !room.local.mic_sent(), "the publication to go").await;
-        until(|| room.seen.offered().is_empty(), "the rendition to leave the catalog").await;
+        until(|| !room.local.mic_sent(), "presence to say nothing is sent").await;
+        assert!(!room.said_on());
+        until(|| room.seen.ends_after(muting, &track) > 0, "the viewer to read an end").await;
         assert!(devices.is_open(0), "the device stays open");
         assert_eq!(room.controls.status(), MicStatus::Muted);
+        assert_eq!(room.seen.offered(), std::slice::from_ref(&track), "the track stays offered");
+        // What was being said when the mute came is sent as it lands: drain it.
+        while rx.try_recv().is_ok() {}
         let muted = Instant::now();
         devices.talking.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(700)).await;
         devices.talking.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(room.seen.frames_after(muted + Duration::from_millis(50)), 0, "frames while muted");
+        // The end comes as the mute lands, and nothing more while muted. It
+        // was seen read twice within a millisecond, with the codec's drain
+        // between: moq-audio's decoder, not a second mute.
+        assert_eq!(room.seen.ends_after(muted + Duration::from_millis(50), &track), 0, "an end long after the mute");
         assert_eq!(room.controls.level(), 0.0, "the meter heard a muted microphone");
         assert!(!room.controls.talked(), "the dot lit while muted");
         assert!(rx.try_recv().is_err(), "transcribed while muted");
+        assert!(!room.said_on(), "said on while muted");
 
         // Talking straight through the unmute: nothing from before it goes out.
         devices.talking.store(true, Ordering::SeqCst);
@@ -804,13 +865,67 @@ pub(super) mod tests {
         let unmuted = Instant::now();
         let unmuted_at = room.catalog.clock().now().as_micros().unwrap() as u64;
         room.set_mic(true);
-        let second = room.plays(unmuted, Some(&first)).await;
-        assert_ne!(second, first, "a new track");
+        until(|| room.seen.frames_after(unmuted) > 0, "frames again after the unmute").await;
+        let (again, _, stamp) = room.seen.first_after(unmuted, None).unwrap();
+        assert_eq!(again, track, "the same track");
+        assert_eq!(room.seen.offered(), std::slice::from_ref(&track));
         assert_eq!(devices.opened(), 1, "the same capture");
-        let (_, _, stamp) = room.seen.first_after(unmuted, Some(&first)).unwrap();
         assert!(stamp + 2_000 >= unmuted_at, "audio from {} us before the unmute went out", unmuted_at - stamp);
         room.live().await;
         until(|| room.controls.talked(), "our dot again").await;
+        assert_eq!(room.seen.players.load(Ordering::SeqCst), 1, "the viewer played one track throughout");
+    }
+
+    /// Kept open, a mute and unmute faster than the owner looks is still a
+    /// mute: the viewer reads an end, and the track goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kept_open_a_mute_too_quick_to_see_still_ends_the_audio() {
+        let devices = Arc::new(Devices::default());
+        let controls = Arc::new(Controls::default());
+        controls.set_keep_open(true);
+        let room = Room::start(controls, devices.clone()).await;
+        room.live().await;
+        let track = room.plays(Instant::now(), None).await;
+        let muting = Instant::now();
+        room.set_mic(false);
+        room.set_mic(true);
+        until(|| room.seen.ends_after(muting, &track) > 0, "the viewer to read an end").await;
+        let after = Instant::now();
+        until(|| room.seen.frames_after(after) > 0, "frames again").await;
+        assert_eq!(room.seen.first_after(after, None).unwrap().0, track);
+        room.live().await;
+    }
+
+    /// Unmuted with nobody subscribed, the microphone is encoded and live
+    /// all the same: moq-audio's capture publications wait for a subscriber
+    /// by default, and ours must not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_with_nobody_listening() {
+        let devices = Arc::new(Devices::default());
+        let controls = Arc::new(Controls::default());
+        let origin = moq_tokio::origin::spawn();
+        let route = origin.route("me", moq_net::origin::RouteOptions::hidden()).unwrap();
+        let mut broadcast = route.broadcast().clone();
+        let catalog = super::super::fresh::catalog(&mut broadcast).unwrap();
+        let local = Arc::new(PeerStats::default());
+        local.set_mic(true);
+        let _microphone = start(
+            controls.clone(),
+            Call {
+                broadcast,
+                catalog,
+                bandwidth: moq_net::bandwidth::Allocator::unlimited(),
+                canceller: None,
+                local: Some(local.clone()),
+            },
+            devices.open(),
+        );
+        let _feeding = devices.feed();
+        until(|| controls.status() == MicStatus::Live, "live with no subscriber").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(controls.status(), MicStatus::Live, "waiting for a subscriber");
+        assert!(local.mic_sent());
+        drop(route);
     }
 
     /// Another input mid-call: the old device closes before the new one

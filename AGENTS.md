@@ -144,10 +144,13 @@ focus.
   or without listeners (`net/microphone.rs`), so it is transcribed alone
   in a room; transcription needs nothing of its own. Muted is closed,
   unless the Profile tab's "Keep the microphone open while muted" is on
-  (`--keep-mic-open` for a run): then muting drops only the publication,
-  the device stays open, and its buffers are read and dropped before the
-  level, both taps and the encoder, so nothing reaches the wire, the dot
-  or the transcript, exactly as when closed.
+  (`--keep-mic-open` for a run): then muting mutes the publication in
+  place (moq-audio's `Publication::set_muted`), one track across the mute:
+  the device stays open, viewers read an end and play comfort noise or
+  silence, and nothing captured while muted reaches the wire, the dot, the
+  meter or the transcript; presence says off. The publication encodes
+  whether or not anyone listens (`on_demand` off, which moq-audio 0.22.5
+  made the default).
   The transcript panel's header has **Pause / Resume** while a model is
   loading or loaded: paused keeps the model, feeds it nothing (every tap
   drops its open segment) and is not saved.
