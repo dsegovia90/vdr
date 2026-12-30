@@ -6,6 +6,7 @@
 //! - WebSocket (qmux over WebSocket, the fallback when QUIC is blocked)
 //! - TCP via the `tcp://` (plaintext) and `tls://` schemes (qmux)
 //! - Unix domain socket via the `unix://` scheme (qmux, peer-credential aware; unix-only)
+//! - Any other transport the application runs itself, through [`custom`]
 //!
 //! Every transport is compiled in, and the URL scheme or config picks one at runtime.
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
@@ -26,6 +27,7 @@ pub mod client;
 pub mod connect;
 pub mod connection;
 pub mod crypto;
+pub mod custom;
 mod error;
 pub mod failover;
 #[cfg(feature = "jemalloc")]

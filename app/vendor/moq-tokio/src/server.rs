@@ -1319,8 +1319,8 @@ impl Incoming {
 
 /// The connection [`Request::ok`] applies [`Request::with_quic_limits`] to.
 pub(crate) enum Under {
-	/// A transport moq-tokio cannot widen beyond what moq-net's `set_limits` reaches.
-	#[cfg(test)]
+	/// A transport moq-tokio cannot widen beyond what moq-net's `set_limits` reaches: an
+	/// application's own ([`crate::custom`]), or a test's.
 	Opaque,
 	/// A raw QUIC or WebTransport connection.
 	Quic(crate::quic::driver::connection::Connection),
@@ -1553,7 +1553,9 @@ impl Request {
 	/// `ok` applies the other limits first, then has moq-net open `receive_window`, or
 	/// `[quic] receive_window` when it is unset, so a `receive_rate` set here paces the opened
 	/// window. A qmux session starts at the `[quic]` windows and takes the windows and stream
-	/// count set here; it never paces, so `ok` refuses a rate cap on one.
+	/// count set here; it never paces, so `ok` refuses a rate cap on one. A
+	/// [`custom`](crate::custom) session takes only `receive_window`: the rest is its transport's
+	/// to set.
 	pub fn with_quic_limits(mut self, limits: kuic::Limits) -> Result<Self, kuic::LimitsError> {
 		limits.validate()?;
 		self.quic_limits = limits;
@@ -1608,7 +1610,6 @@ impl Request {
 		let mut limits = self.quic_limits;
 		let window = limits.receive_window.take();
 		match &self.under {
-			#[cfg(test)]
 			Under::Opaque => {}
 			Under::Quic(quic) => {
 				quic.set_limits(limits).expect("validated by with_quic_limits");
