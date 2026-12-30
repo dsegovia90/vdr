@@ -1,4 +1,6 @@
-use crate::quic::web::{ConnectRequest, ConnectResponse, Connecting, Error, HandshakeError, Session, Settings};
+use crate::quic::web::{
+	ConnectRequest, ConnectResponse, Connecting, Error, HandshakeError, Session, Settings, session::Sorter,
+};
 
 /// How long [`Request::reject`] waits for the peer to acknowledge its response.
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -14,22 +16,31 @@ const H3_GENERAL_PROTOCOL_ERROR: u32 = 0x0101;
 pub struct Request {
 	conn: crate::quic::driver::connection::Connection,
 	settings: Settings,
+	/// Holds the peer's streams open, for the session to take over.
+	///
+	/// Only moved out whole, so an unwind never exposes it half updated.
+	sorter: std::panic::AssertUnwindSafe<Sorter>,
 	connect: Connecting,
 }
 
 impl Request {
-	/// Accept a new WebTransport session from a client.
+	/// Accept a new WebTransport session from a client, on a connection whose handshake may
+	/// still be underway (see [`Connecting::into_half_rtt`](crate::quic::driver::connection::Connecting::into_half_rtt)).
 	pub async fn accept(conn: crate::quic::driver::connection::Connection) -> Result<Self, Error> {
-		// Perform the H3 handshake by sending/reciving SETTINGS frames.
-		let settings = Settings::connect(&conn).await?;
+		// Our SETTINGS go out as 0.5-RTT data, so the client holds them when its handshake
+		// completes and sends its CONNECT at once rather than a round trip later.
+		let established = async { conn.established().await.map_err(Error::from) };
+		let ((settings, sorter), ()) = futures::try_join!(Settings::connect(&conn), established)?;
 
-		// Accept the CONNECT request but don't send a response yet.
+		// Accept the CONNECT request but don't send a response yet. It is read only once the
+		// handshake completes, so whoever admits it sees the client's certificates.
 		let connect = Connecting::accept(&conn).await?;
 
 		// Return the resulting request with a reference to the settings/connect streams.
 		Ok(Self {
 			conn,
 			settings,
+			sorter: std::panic::AssertUnwindSafe(sorter),
 			connect,
 		})
 	}
@@ -48,7 +59,7 @@ impl Request {
 			return Err(HandshakeError::Status(response.status.as_u16()).into());
 		}
 		let connect = self.connect.respond(response).await?;
-		Ok(Session::new(self.conn, self.settings, connect))
+		Ok(Session::new(self.conn, self.settings, self.sorter.0, connect))
 	}
 
 	/// Reject the session with a 4xx or 5xx response, which may carry headers such as
@@ -62,10 +73,11 @@ impl Request {
 		if !response.status.is_client_error() && !response.status.is_server_error() {
 			return Err(HandshakeError::Status(response.status.as_u16()).into());
 		}
-		// The settings streams outlive the close, so they drop after the guard.
+		// The HTTP/3 streams outlive the close, so they drop after the guard.
 		let Self {
 			conn,
 			settings: _settings,
+			sorter: _sorter,
 			connect,
 		} = self;
 		// Closes however this returns, including a caller cancelling it mid-grace.

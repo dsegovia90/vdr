@@ -16,8 +16,9 @@ pub enum Error {
 	#[error("unknown session")]
 	UnknownSession,
 
-	/// HTTP/3 closed the connection with a code of its own, one that names no WebTransport
-	/// code (`H3_NO_ERROR`, say), so not a code the peer's application chose.
+	/// The session ended with an HTTP/3 code that names no WebTransport code: the peer's
+	/// connection close (`H3_NO_ERROR`, say) or CONNECT stream reset, or a malformed capsule
+	/// (`H3_MESSAGE_ERROR`).
 	#[error("http/3 closed: code={code} reason={reason:?}")]
 	Http3 {
 		/// The HTTP/3 error code.
@@ -112,9 +113,46 @@ pub(crate) struct CloseReason {
 
 #[derive(Debug, Default)]
 struct Reason {
-	err: Option<Error>,
-	/// Readers that saw WT_SESSION_GONE before the reason was recorded.
+	state: State,
+	/// Whoever waits for the next state: the CONNECT reader for WT_SESSION_GONE, and everyone
+	/// who saw it for the reason.
 	waiters: kio::WaiterList,
+}
+
+/// Where the session's close stands, each state following the last.
+#[derive(Debug, Default)]
+enum State {
+	#[default]
+	Open,
+	/// The peer ended a stream with WT_SESSION_GONE, so it closed the session, for a reason that
+	/// has yet to arrive.
+	Gone,
+	Closed(Recorded),
+}
+
+#[derive(Debug)]
+pub(super) enum Recorded {
+	/// The CONNECT reader has ended the session, even if QUIC is still open.
+	Peer(Error),
+	/// QUIC determines completion, including after a local capsule write.
+	Connection(Error),
+}
+
+impl Recorded {
+	fn error(&self) -> &Error {
+		match self {
+			Self::Peer(err) | Self::Connection(err) => err,
+		}
+	}
+}
+
+impl State {
+	fn closed(&self) -> Option<&Recorded> {
+		match self {
+			Self::Closed(reason) => Some(reason),
+			Self::Open | Self::Gone => None,
+		}
+	}
 }
 
 impl CloseReason {
@@ -126,7 +164,19 @@ impl CloseReason {
 	}
 
 	pub(crate) fn get(&self) -> Option<Error> {
-		self.reason.lock().unwrap().err.clone()
+		self.reason
+			.lock()
+			.unwrap()
+			.state
+			.closed()
+			.map(|reason| reason.error().clone())
+	}
+
+	pub(super) fn peer(&self) -> Option<Error> {
+		match self.reason.lock().unwrap().state.closed() {
+			Some(Recorded::Peer(err)) => Some(err.clone()),
+			_ => None,
+		}
 	}
 
 	/// The QUIC code to reset or stop a stream with: WT_SESSION_GONE once the session closed,
@@ -135,7 +185,7 @@ impl CloseReason {
 		if self.raw {
 			return code.into();
 		}
-		if self.reason.lock().unwrap().err.is_some() {
+		if self.reason.lock().unwrap().state.closed().is_some() {
 			return crate::quic::driver::VarInt::from_u64(WT_SESSION_GONE).unwrap();
 		}
 		crate::quic::driver::VarInt::try_from(web_transport_proto::error_to_http3(code)).unwrap()
@@ -158,7 +208,8 @@ impl CloseReason {
 	/// (draft-ietf-webtrans-http3 §4.4), or None for any other code.
 	///
 	/// The reset can beat the close capsule, so this is pending until the reason is recorded,
-	/// which the capsule or the connection's close always does.
+	/// which the capsule, the connection's close, or the end of the CONNECT reader's grace
+	/// always does.
 	pub(crate) fn poll_session_gone(
 		&self,
 		waiter: &kio::Waiter,
@@ -168,23 +219,54 @@ impl CloseReason {
 			return None;
 		}
 		let mut reason = self.reason.lock().unwrap();
-		Some(match &reason.err {
-			Some(err) => Poll::Ready(err.clone()),
-			None => {
+		if let State::Closed(err) = &reason.state {
+			return Some(Poll::Ready(err.error().clone()));
+		}
+		let mut woken = match std::mem::replace(&mut reason.state, State::Gone) {
+			State::Open => reason.waiters.take(),
+			State::Gone | State::Closed(_) => Default::default(),
+		};
+		reason.waiters.register(waiter);
+		drop(reason);
+		woken.wake();
+		Some(Poll::Pending)
+	}
+
+	/// Ready once the peer closed the session without having said why. Pending for good once
+	/// the reason is recorded.
+	pub(super) fn poll_gone(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let mut reason = self.reason.lock().unwrap();
+		match reason.state {
+			State::Gone => Poll::Ready(()),
+			State::Open => {
 				reason.waiters.register(waiter);
 				Poll::Pending
 			}
-		})
+			State::Closed(_) => Poll::Pending,
+		}
+	}
+
+	/// Ready while the session takes new streams: always, except between the peer closing it and
+	/// the reason being recorded, after which the accepts drain what arrived and end.
+	pub(super) fn poll_accepting(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let mut reason = self.reason.lock().unwrap();
+		match reason.state {
+			State::Gone => {
+				reason.waiters.register(waiter);
+				Poll::Pending
+			}
+			State::Open | State::Closed(_) => Poll::Ready(()),
+		}
 	}
 
 	/// Record the close reason, returning false if one was already recorded.
-	pub(crate) fn set(&self, err: Error) -> bool {
+	pub(super) fn set(&self, err: Recorded) -> bool {
 		let mut waiters = {
 			let mut reason = self.reason.lock().unwrap();
-			if reason.err.is_some() {
+			if reason.state.closed().is_some() {
 				return false;
 			}
-			reason.err = Some(err);
+			reason.state = State::Closed(err);
 			reason.waiters.take()
 		};
 		waiters.wake();
@@ -261,121 +343,4 @@ impl moq_net::transport::Error for Error {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn transport_error_kinds_preserve_stream_and_session_registries() {
-		use moq_net::transport::{CloseKind, Error as _};
-		let idle = Error::Connection(crate::quic::driver::connection::Error::TimedOut);
-		assert_eq!(idle.close_kind(), CloseKind::IdleTimeout);
-		assert_eq!(
-			super::super::recv::Error::Session(idle.clone()).close_kind(),
-			CloseKind::IdleTimeout
-		);
-		assert_eq!(
-			super::super::send::Error::Session(idle).close_kind(),
-			CloseKind::IdleTimeout
-		);
-		assert_eq!(super::super::recv::Error::Evicted.close_kind(), CloseKind::Evicted);
-		let local = Error::Connection(crate::quic::driver::connection::Error::LocallyClosed {
-			code: 7u32.into(),
-			reason: String::new(),
-		});
-		assert_eq!(local.close_kind(), CloseKind::Closed);
-		let session = Error::Closed(7, "session".into());
-		assert_eq!(session.session_error(), Some((7, "session".into())));
-		assert_eq!(session.stream_error(), None);
-		let stream = super::super::recv::Error::Reset(7);
-		assert_eq!(stream.session_error(), None);
-		assert_eq!(stream.stream_error(), Some(7));
-		let close = CloseReason::new(false);
-		let header = Error::Write(crate::quic::driver::send::Error::Stopped(close.encode_stream_code(7)));
-		assert_eq!(header.stream_error(), Some(7));
-		let invalid = Error::Write(crate::quic::driver::send::Error::Stopped(7u32.into()));
-		assert_eq!(invalid.stream_error(), None);
-	}
-
-	/// WebTransport keeps the HTTP/3 mapping in both directions, and a code outside its
-	/// range is not a WebTransport code.
-	#[test]
-	fn http3_stream_codes_stay_mapped() {
-		let close = CloseReason::new(false);
-		let mapped = close.encode_stream_code(5);
-		assert_eq!(mapped.into_inner(), web_transport_proto::error_to_http3(5));
-		assert_eq!(close.decode_stream_code(mapped), Some(5));
-		assert_eq!(close.decode_stream_code(5u32.into()), None);
-	}
-
-	/// Raw QUIC sends the code as is and reads both the raw and the legacy mapped form.
-	#[test]
-	fn raw_stream_codes_pass_through() {
-		let close = CloseReason::new(true);
-		assert_eq!(close.encode_stream_code(5).into_inner(), 5);
-		assert_eq!(close.decode_stream_code(5u32.into()), Some(5));
-		assert_eq!(close.decode_stream_code(u32::MAX.into()), Some(u32::MAX));
-
-		let legacy = crate::quic::driver::VarInt::try_from(web_transport_proto::error_to_http3(5)).unwrap();
-		assert_eq!(close.decode_stream_code(legacy), Some(5));
-
-		// Past u32 and outside the HTTP/3 range: neither form.
-		let invalid = crate::quic::driver::VarInt::from_u64(1 << 40).unwrap();
-		assert_eq!(close.decode_stream_code(invalid), None);
-	}
-
-	/// WT_SESSION_GONE waits for the session's close reason, and a closed session sends it.
-	#[test]
-	fn session_gone_waits_for_the_close() {
-		let gone = crate::quic::driver::VarInt::from_u64(WT_SESSION_GONE).unwrap();
-		let close = CloseReason::new(false);
-		struct Flag(std::sync::atomic::AtomicBool);
-		impl std::task::Wake for Flag {
-			fn wake(self: std::sync::Arc<Self>) {
-				self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-			}
-		}
-		let flag = std::sync::Arc::new(Flag(Default::default()));
-		let waiter = kio::Waiter::new(flag.clone().into());
-		assert!(matches!(close.poll_session_gone(&waiter, gone), Some(Poll::Pending)));
-		assert!(close.poll_session_gone(&waiter, close.encode_stream_code(7)).is_none());
-
-		close.set(Error::Closed(7, "bye".into()));
-		assert!(flag.0.load(std::sync::atomic::Ordering::SeqCst));
-		assert!(matches!(
-			close.poll_session_gone(&waiter, gone),
-			Some(Poll::Ready(Error::Closed(7, reason))) if reason == "bye"
-		));
-		assert_eq!(close.encode_stream_code(7), gone);
-
-		// Raw QUIC has no HTTP/3 code space, so the same number is an application code.
-		assert!(CloseReason::new(true).poll_session_gone(&waiter, gone).is_none());
-	}
-
-	/// A peer close maps into WebTransport code space, or is HTTP/3's own failure when its
-	/// code names none, and raw QUIC passes the code through.
-	#[test]
-	fn a_peer_close_decodes_by_mode() {
-		use moq_net::transport::Error as _;
-		let closed = |code: u64| {
-			Error::Connection(crate::quic::driver::connection::Error::ApplicationClosed(
-				kuic::ApplicationClose {
-					error_code: crate::quic::driver::VarInt::from_u64(code).unwrap(),
-					reason: "bye".into(),
-				},
-			))
-		};
-
-		let web = CloseReason::new(false);
-		let mapped = web.map(closed(web_transport_proto::error_to_http3(7)));
-		assert_eq!(mapped.session_error(), Some((7, "bye".into())));
-		let h3 = web.map(closed(0x100));
-		assert!(
-			matches!(&h3, Error::Http3 { code: 0x100, reason } if reason == "bye"),
-			"got {h3:?}"
-		);
-		assert_eq!(h3.session_error(), None);
-
-		let raw = CloseReason::new(true);
-		assert_eq!(raw.map(closed(7)).session_error(), Some((7, "bye".into())));
-	}
-}
+mod test;

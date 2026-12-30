@@ -16,8 +16,6 @@ pub enum Transport {
 	WebTransport,
 	/// A TCP connection using qmux framing inside TLS, a `tls://` stream link.
 	Tls,
-	/// A transport the application runs itself; see [`crate::custom`].
-	Custom,
 }
 
 impl Transport {
@@ -30,7 +28,6 @@ impl Transport {
 			Self::Unix => "unix",
 			Self::WebTransport => "webtransport",
 			Self::Tls => "tls",
-			Self::Custom => "custom",
 		}
 	}
 }
