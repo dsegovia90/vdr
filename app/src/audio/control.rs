@@ -225,10 +225,10 @@ impl Controls {
     ///
     /// **Unless the device is kept open** ([`set_keep_open`](Self::set_keep_open)),
     /// for a Bluetooth headset that changes between call and music sound
-    /// each time its microphone opens or closes. Then muting drops only the
-    /// publication: the device stays open, and nothing it hears reaches the
-    /// wire, the level, our dot or the transcript. The light stays on; that
-    /// is the cost the person chose.
+    /// each time its microphone opens or closes. Then muting mutes the
+    /// publication in place, one track across the mute: the device stays
+    /// open, and nothing it hears reaches the wire, the level, our dot or the
+    /// transcript. The light stays on; that is the cost the person chose.
     ///
     /// Never waits: the owner acts on it on its own thread.
     pub fn set_enabled(&self, enabled: bool) {
@@ -299,8 +299,10 @@ impl Controls {
     /// peer will actually hear rather than what the room is doing. Zero while
     /// the input is closed and between calls, and always while muted, even
     /// with the device kept open: the meter must not say a muted microphone
-    /// hears anything (and kept open, nothing measures it then: the level is
-    /// the publication's, which goes at a mute).
+    /// hears anything. Kept open, the publication is muted in place, and
+    /// moq-audio keeps measuring its level while muted (read in 0.22.11's
+    /// `encode/capture.rs`, `Publication::level`), so both the switch and the
+    /// publication's own mute are checked here.
     pub fn level(&self) -> f32 {
         if !self.enabled() {
             return 0.0;
@@ -308,7 +310,7 @@ impl Controls {
         self.live
             .lock()
             .ok()
-            .and_then(|live| live.publication.as_ref().map(|p| p.level().rms()))
+            .and_then(|live| live.publication.as_ref().filter(|p| !p.muted()).map(|p| p.level().rms()))
             .unwrap_or(0.0)
     }
 

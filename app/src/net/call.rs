@@ -1143,8 +1143,9 @@ const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 /// come back. The two have to agree or one side tears down a call the other is
 /// still repairing.
 ///
-/// The escalation itself is left alone: 1 s, doubling to 5 s, is a sensible
-/// climb, and the jitter matters even between two peers.
+/// The escalation itself is left to the library: 200 ms doubling to 5 s
+/// since moq-net 0.22.5 (1 s before), and the jitter matters even between
+/// two peers.
 fn backoff() -> moq_tokio::Backoff {
     let mut backoff = moq_tokio::Backoff::default();
     backoff.timeout = Some(RETRY_BUDGET.into());
@@ -5893,47 +5894,96 @@ mod served_tests {
         assert!(ended.is_ok(), "the session outlived the call");
     }
 
-    /// Writes 1000 bytes on `broadcast`'s video track every 20 ms (400 kbps)
-    /// for as long as the returned task lives.
-    fn stream(broadcast: &moq_net::broadcast::Producer) -> Abort {
-        let mut track = broadcast.create_track(TRACK, crate::net::testing::millis()).unwrap();
-        Abort(tokio::spawn(async move {
-            for n in 0u64.. {
-                let frame = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(n * 20).unwrap(), [0u8; 1000].as_slice());
-                if track.write_frame(frame).is_err() {
-                    return;
-                }
+    /// `broadcast`'s video track, written only when asked: each frame 1000
+    /// bytes that begin with its number, so a reader can say which it has.
+    struct Writer {
+        track: moq_net::track::Producer,
+        next: u64,
+    }
+
+    impl Writer {
+        fn new(broadcast: &moq_net::broadcast::Producer) -> Self {
+            Self { track: broadcast.create_track(TRACK, crate::net::testing::millis()).unwrap(), next: 0 }
+        }
+
+        /// Writes `n` frames 20 ms apart (400 kbps while it lasts), as a camera
+        /// paces them, and returns the number of the last. Paced rather than
+        /// written at once so that no group is superseded before it is sent.
+        async fn write(&mut self, n: u64) -> u64 {
+            for _ in 0..n {
+                let mut payload = [0u8; 1000];
+                payload[..8].copy_from_slice(&self.next.to_le_bytes());
+                let frame = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(self.next * 20).unwrap(), payload.as_slice());
+                self.track.write_frame(frame).unwrap();
+                self.next += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-        }))
+            self.next - 1
+        }
+    }
+
+    /// What a [`pull`] has read: one more than the highest frame number seen,
+    /// zero before any.
+    #[derive(Clone, Default)]
+    struct Pulled(Arc<std::sync::atomic::AtomicU64>);
+
+    impl Pulled {
+        /// Waits until frame `last` has been read.
+        async fn reaches(&self, last: u64) {
+            tokio::time::timeout(WITHIN, async {
+                while self.0.load(std::sync::atomic::Ordering::SeqCst) <= last {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the puller read the last frame in time");
+        }
+
+        fn any(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst) > 0
+        }
     }
 
     /// Reads every group of `path`'s video track as it arrives.
-    async fn pull(inbound: &moq_net::origin::Producer, path: String) -> Abort {
+    async fn pull(inbound: &moq_net::origin::Producer, path: String) -> (Abort, Pulled) {
         let consumer = inbound.consume();
         let broadcast = tokio::time::timeout(WITHIN, crate::net::testing::served(&consumer, &path))
             .await
             .expect("announced in time")
             .expect("a broadcast");
-        Abort(tokio::spawn(async move {
+        let pulled = Pulled::default();
+        let seen = pulled.clone();
+        let task = Abort(tokio::spawn(async move {
             let Ok(track) = broadcast.track(TRACK) else { return };
             let Ok(mut subscriber) = track.subscribe(None).await else { return };
             while let Ok(Some(mut group)) = subscriber.recv_group().await {
-                while let Ok(Some(_)) = group.read_frame().await {}
+                while let Ok(Some(frame)) = group.read_frame().await {
+                    if let Some(number) = frame.payload.get(..8) {
+                        let number = u64::from_le_bytes(number.try_into().unwrap());
+                        seen.0.fetch_max(number + 1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
             }
-        }))
+        }));
+        (task, pulled)
     }
 
-    /// One second of the host's counters, read the way the meter reads them.
-    async fn second_of(forwarded: &Forwarded) -> crate::rates::Hosting {
-        let start = tokio::time::Instant::now();
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        forwarded.sample(start.elapsed(), None).expect("serving")
+    /// The host's counters since the last read, as rates over one second
+    /// whatever time has passed: so a figure is the bytes counted, and no
+    /// scheduling delay in the test moves it.
+    fn counted(forwarded: &Forwarded) -> crate::rates::Hosting {
+        forwarded.sample(std::time::Duration::from_secs(1), None).expect("serving")
     }
 
     /// A host behind its door, as the app wires one: one origin for its own
-    /// camera and its guests, each guest counted. Its own camera streams
-    /// throughout; a guest's media is what it forwards.
+    /// camera and its guests, each guest counted. A guest's media is what it
+    /// forwards; its own camera is counted apart.
+    ///
+    /// Counted by what was written, not by a second of wall time: a stream
+    /// paced by sleeps writes fewer frames in a second on a busy machine, which
+    /// once read 280 kbps against a floor of 300. Here each side writes fifty
+    /// frames of 1000 bytes (400 kbps over a second) between two reads of the
+    /// counters, and the second read waits until the puller has the last.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_host_counts_what_it_forwards_apart_from_its_own() {
         let me = "h".repeat(64);
@@ -5941,7 +5991,7 @@ mod served_tests {
         let shared = crate::net::testing::relaying();
         let own_route = shared.route(camera_path(&me), moq_net::origin::RouteOptions::hidden()).unwrap();
         let own = own_route.broadcast().clone();
-        let _own_stream = stream(&own);
+        let mut own_writer = Writer::new(&own);
         own_route.announce().unwrap();
         let mut config = moq_tokio::server::Config::default();
         config.listen.bind = Some(moq_tokio::listen::Bind::Addr(([127, 0, 0, 1], 0).into()));
@@ -5963,22 +6013,38 @@ mod served_tests {
         );
 
         let a = guest(port, &invited(&hosting), "a");
-        let _a_stream = stream(a._camera.broadcast());
+        let mut a_writer = Writer::new(a._camera.broadcast());
         let b = guest(port, &invited(&hosting), "b");
         sees(&b, "a").await;
         sees(&b, &me).await;
 
-        // Connected, everything announced, nobody pulling: nothing but
-        // control traffic, which is not payload.
-        second_of(&forwarded).await;
-        let idle = second_of(&forwarded).await;
+        // Connected, everything announced, both cameras writing, nobody
+        // pulling: nothing but control traffic, which is not payload.
+        counted(&forwarded);
+        tokio::join!(a_writer.write(50), own_writer.write(50));
+        let idle = counted(&forwarded);
         assert_eq!(idle, crate::rates::Hosting { forwarded: 0, own: 0, guests: 2, pulling: 0, forwarding: false });
 
         // b pulls a's video, which we forward, and ours, which is our own.
-        let _from_a = pull(&b.inbound, camera_path("a")).await;
-        let _from_us = pull(&b.inbound, camera_path(&me)).await;
-        second_of(&forwarded).await;
-        let busy = second_of(&forwarded).await;
+        // Written until both readers have a frame, then everything already
+        // written read, so the next count starts with nothing in flight.
+        let (_from_a, a_pulled) = pull(&b.inbound, camera_path("a")).await;
+        let (_from_us, own_pulled) = pull(&b.inbound, camera_path(&me)).await;
+        tokio::time::timeout(WITHIN, async {
+            while !(a_pulled.any() && own_pulled.any()) {
+                tokio::join!(a_writer.write(1), own_writer.write(1));
+            }
+        })
+        .await
+        .expect("both pulls read a frame in time");
+        a_pulled.reaches(a_writer.next - 1).await;
+        own_pulled.reaches(own_writer.next - 1).await;
+        counted(&forwarded);
+
+        let (a_last, own_last) = tokio::join!(a_writer.write(50), own_writer.write(50));
+        a_pulled.reaches(a_last).await;
+        own_pulled.reaches(own_last).await;
+        let busy = counted(&forwarded);
         assert!((300..=500).contains(&busy.forwarded), "{busy:?}");
         assert!((300..=500).contains(&busy.own), "{busy:?}");
         assert_eq!((busy.guests, busy.pulling), (2, 1), "{busy:?}");

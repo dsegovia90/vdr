@@ -30,7 +30,7 @@ moq-relay = { version = "0.22", default-features = false }
 # transport hook in the app's patched copy (the workspace's `[patch]`), so they
 # are admitted exactly as a QUIC or WebSocket session is. Pinned exactly because
 # it is patched.
-moq-tokio = { version = "=0.22.3", default-features = false }
+moq-tokio = { version = "=0.22.6", default-features = false }
 moq-net = { version = "0.22", default-features = false }
 vdr-p2p = { path = "../crates/vdr-p2p" }
 # The command line: the relay's own flags flattened into ours, as upstream

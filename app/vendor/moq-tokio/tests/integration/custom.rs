@@ -136,17 +136,20 @@ async fn a_refused_dial_fails_the_connect() {
 	);
 }
 
-/// Without anyone answering dials, a scheme handed to the application reaches nothing.
+/// Without anyone answering dials, a scheme handed to the application reaches nothing, and
+/// says so as an address no transport of this client can dial, which is never retried.
 #[tokio::test]
 async fn a_dropped_dials_refuses_at_once() {
 	let (client, dials) = client();
 	drop(dials);
-	let err = kio::clock::timeout(WAIT, client.connect("mem://peer/".parse::<url::Url>().unwrap()))
+	let url = "mem://peer/".parse::<url::Url>().unwrap();
+	assert!(client.dialable(&url).is_err());
+	let err = kio::clock::timeout(WAIT, client.connect(url))
 		.await
 		.unwrap()
 		.expect_err("nobody answers");
 	assert!(
-		matches!(&err, moq_tokio::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused),
+		matches!(&err, moq_tokio::Error::Undialable { scheme, .. } if scheme == "mem"),
 		"{err:?}"
 	);
 }

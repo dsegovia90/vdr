@@ -297,16 +297,20 @@ impl Attachment {
 	/// microphone callback thread, so it never waits for the playback driver.
 	/// Contention during a reference switch passes this buffer through; the
 	/// next callback resumes cancellation.
-	pub(crate) fn process(&self, buf: &mut [f32]) {
+	///
+	/// Returns how many interleaved samples the output trails the input by: the
+	/// canceller holds back a partial 10 ms frame, so `buf`'s first sample was
+	/// captured that long before the input's.
+	pub(crate) fn process(&self, buf: &mut [f32]) -> usize {
 		let enabled = self.inner.enabled.load(Ordering::Relaxed);
 		let Ok(mut state) = self.inner.state.try_lock() else {
 			self.mark_discontinuous();
-			return;
+			return 0;
 		};
 		if self.inner.discontinuous.swap(false, Ordering::Relaxed) {
 			state.reset();
 		}
-		state.process(buf, enabled);
+		let delay = state.process(buf, enabled);
 
 		// Plain numbers, so the copy does not allocate on the audio thread.
 		if let Ok(mut stats) = self.inner.stats.try_lock() {
@@ -316,6 +320,7 @@ impl Attachment {
 				.filter(|_| enabled)
 				.map(Processor::statistics);
 		}
+		delay
 	}
 
 	/// Discard partial frames before processing the next capture buffer.
@@ -411,7 +416,8 @@ impl State {
 		self.running = false;
 	}
 
-	fn process(&mut self, buf: &mut [f32], enabled: bool) {
+	/// Cancel the echo in `buf`, returning the interleaved samples its output trails it by.
+	fn process(&mut self, buf: &mut [f32], enabled: bool) -> usize {
 		let Self {
 			processor,
 			reference,
@@ -422,7 +428,7 @@ impl State {
 
 		// No microphone has been opened against this canceller, so there is
 		// nothing to line the reference up against.
-		let Some(processor) = processor else { return };
+		let Some(processor) = processor else { return 0 };
 
 		if !enabled {
 			// Passthrough. Drop the partial frames that would otherwise
@@ -437,7 +443,7 @@ impl State {
 			if let Some(reference) = reference {
 				reference.discard(reference.available());
 			}
-			return;
+			return 0;
 		}
 		*running = true;
 
@@ -483,6 +489,7 @@ impl State {
 		processor
 			.process_capture(buf)
 			.expect("the device supplies channel-aligned finite PCM");
+		processor.capture_delay()
 	}
 }
 

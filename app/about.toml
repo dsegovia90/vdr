@@ -18,6 +18,9 @@ accepted = [
     # webpki-roots: the Mozilla CA list, under the Linux Foundation's
     # permissive data licence.
     "CDLA-Permissive-2.0",
+    # jpeg-encoder (through moq-video, not optional there): the IJG-derived
+    # parts of its encoder, whose licence asks for this very notice.
+    "IJG",
 ]
 
 # One file for both packages: the macOS universal app and the Linux build,

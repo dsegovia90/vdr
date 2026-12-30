@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.96"
 name = "moq-tokio"
-version = "0.22.3"
+version = "0.22.6"
 authors = ["Luke Curley"]
 build = false
 autolib = false
@@ -40,6 +40,7 @@ repository = "https://github.com/moq-dev/moq"
 resolver = "2"
 
 [features]
+_manual = ["kio/manual"]
 _relay = ["moq-net/_relay"]
 default = [
     "env-filter",
@@ -52,12 +53,13 @@ jemalloc = [
     "dep:tikv-jemalloc-ctl",
 ]
 test-support = [
+    "_manual",
     "kio/sim",
     "kuic/sim",
     "moq-net/test-support",
 ]
 toml = ["dep:toml"]
-watch = ["dep:notify"]
+watch = ["moq-crypto/watch"]
 
 [lib]
 name = "moq_tokio"
@@ -82,6 +84,16 @@ path = "tests/integration/main.rs"
 [[bench]]
 name = "fanout"
 path = "benches/fanout.rs"
+harness = false
+
+[[bench]]
+name = "simulation"
+path = "benches/simulation.rs"
+harness = false
+
+[[bench]]
+name = "tokio_connect"
+path = "benches/tokio_connect.rs"
 harness = false
 
 [dependencies.bytes]
@@ -109,50 +121,49 @@ version = "2.3"
 version = "1.1.1"
 
 [dependencies.kio]
-version = "0.7.2"
+version = "0.7.4"
 features = [
     "async",
     "runtime",
 ]
+default-features = false
 
 [dependencies.kongest]
-version = "0.1.2"
+version = "0.1.4"
 
 [dependencies.kuic]
-version = "0.1.3"
+version = "0.1.6"
 features = ["_quiesce"]
 default-features = false
 
 [dependencies.kuic-sock]
-version = "0.1.1"
+version = "0.1.3"
 
 [dependencies.mdns-sd]
 version = "0.22"
 features = ["async"]
 
 [dependencies.moq-crypto]
-version = "0.22.0"
-features = ["provider"]
+version = "0.22.2"
+features = [
+    "provider",
+    "tls",
+]
 default-features = false
 
 [dependencies.moq-net]
-version = "0.22.3"
-features = ["async"]
-
-[dependencies.notify]
-version = "9"
-optional = true
+version = "0.22.6"
+features = [
+    "_web",
+    "async",
+]
 
 [dependencies.qmux]
-version = "0.8.3"
+version = "0.8.6"
 default-features = false
 
 [dependencies.rand]
 version = "0.10.1"
-
-[dependencies.rcgen]
-version = "0.14"
-default-features = false
 
 [dependencies.reqwest]
 version = "0.13"
@@ -161,9 +172,6 @@ default-features = false
 [dependencies.rind]
 version = "0.5.0"
 default-features = false
-
-[dependencies.rind-rcgen]
-version = "0.14.5"
 
 [dependencies.rustc-hash]
 version = "2.1.3"
@@ -174,14 +182,6 @@ features = [
     "std",
     "tls12",
 ]
-default-features = false
-
-[dependencies.rustls-platform-verifier]
-version = "0.7"
-
-[dependencies.rustls-webpki]
-version = "0.103"
-features = ["std"]
 default-features = false
 
 [dependencies.serde]
@@ -196,20 +196,17 @@ features = ["hex"]
 version = "2"
 
 [dependencies.tikv-jemalloc-ctl]
-version = "0.7"
+version = "0.8"
 features = ["stats"]
 optional = true
 
 [dependencies.tikv-jemallocator]
-version = "0.7"
+version = "0.8"
 features = [
     "profiling",
     "unprefixed_malloc_on_supported_platforms",
 ]
 optional = true
-
-[dependencies.time]
-version = "0.3"
 
 [dependencies.tokio]
 version = "1.48"
@@ -243,10 +240,7 @@ version = "7.3.0"
 features = ["config"]
 
 [dependencies.web-transport-proto]
-version = "0.7.0"
-
-[dependencies.x509-parser]
-version = "0.18"
+version = "0.7.1"
 
 [dev-dependencies.anyhow]
 version = "1"
@@ -259,6 +253,9 @@ version = "0.4"
 
 [dev-dependencies.flume]
 version = "0.12"
+
+[dev-dependencies.kla]
+version = "0.4.0"
 
 [dev-dependencies.pem]
 version = "4.0.0"
@@ -303,17 +300,18 @@ version = "1.1"
 [dev-dependencies.tracing-test]
 version = "0.2"
 
-[target.'cfg(target_os = "android")'.dependencies.jni]
-version = "0.22"
-
 [target.'cfg(target_os = "android")'.dependencies.tracing-android]
 version = "0.2"
-
-[target.'cfg(target_os = "android")'.dependencies.webpki-roots]
-version = "1"
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2"
 
 [lints.clippy]
 allow_attributes_without_reason = "warn"
+await_holding_invalid_type = "deny"
+await_holding_lock = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(kani)"]

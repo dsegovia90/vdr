@@ -1,6 +1,6 @@
-# vid's patch to moq-tokio 0.22.3
+# vid's patch to moq-tokio 0.22.6
 
-moq-tokio 0.22.3 from crates.io (upstream commit `7c118d1`, `rs/moq-tokio`),
+moq-tokio 0.22.6 from crates.io (upstream commit `0a6b1ef`, `rs/moq-tokio`),
 MIT OR Apache-2.0, vendored unchanged in its own commit. The published package
 carries no licence files, so that commit adds upstream's `LICENSE-MIT` and
 `LICENSE-APACHE` from the repository root. `Cargo.toml` is the published
@@ -31,7 +31,8 @@ accepted and gets a `Request`):
   with `connect(session)` or `refuse(io::Error)`; dropping it refuses it.
   moq-tokio then runs the MoQ handshake (URL path and query in SETUP), the
   timeout, backoff and GOAWAY as over a socket. A scheme whose `Dials` is gone
-  counts as unreachable, so the loop stops instead of retrying.
+  counts as undialable (`Client::dialable` answers `Error::Undialable`,
+  which is never retried), so the loop stops instead of retrying.
 - `custom::accept(session, custom::Options::new(server, admitted))` reads
   SETUP on an accepted session and returns a `server::Request`, under the
   server's accept deadline and admission guard.
@@ -46,18 +47,30 @@ Nothing else moves: no existing signature, default or behaviour changes.
 
 ## Tested
 
-- `tests/integration/custom.rs` (4 tests) passes, run from a copy of this
+- `tests/integration/custom.rs` (4 tests) passes on 0.22.6, run from a copy of this
   folder with its `main.rs` cut down to that module: the published package
   omits dev-dependencies the other integration tests and the unit tests need
   (`test_env`, `moq_shaper`, kio's test feature), so those were not run.
 - `crates/vdr-p2p/tests/moq_tokio.rs`: the same hook over real peer-to-peer
   sessions on loopback.
 
+## Rebased from 0.22.3
+
+Most of it applied as it was. `client.rs` moved: `Client::new` now
+forwards to `client::Config::init`, which builds the client (so `dialers`
+is initialised there); `Client::reaches(&Url) -> bool` became the public
+`Client::dialable(&Url) -> Result`, so a closed `Dials` now answers
+`Error::Undialable` (the `a_dropped_dials_refuses_at_once` test was changed
+to expect it, where it expected `ConnectionRefused`); and an attempt's
+`moq_net::Client` already carries its URL and credential, so the dial no
+longer sets the URL itself. `server.rs`, `transport.rs` and `lib.rs`
+applied unchanged.
+
 ## Dropping it
 
 When a moq-tokio release carries this hook (or another public way to do the
 same), delete this folder and the `[patch.crates-io]` entry in
-`app/Cargo.toml`, relax the `=0.22.3` pins back to the minor version, and
+`app/Cargo.toml`, relax the `=0.22.6` pins back to the minor version, and
 adjust call sites to the released names. Until then, every moq-tokio bump means
 re-vendoring the new version and re-applying the diff
 (`git diff` of this folder between its two commits).

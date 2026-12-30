@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.96"
 name = "moq-audio"
-version = "0.22.4"
+version = "0.22.11"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 build = false
 autolib = false
@@ -39,27 +39,43 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/moq-dev/moq"
 resolver = "2"
 
+[package.metadata.cargo-shear]
+ignored = ["windows-core"]
+
 [features]
 capture = [
     "dep:cpal",
     "dep:tokio",
-    "dep:tracing",
     "dep:block2",
     "dep:dispatch2",
     "dep:objc2",
     "dep:objc2-av-foundation",
-    "dep:objc2-core-audio-types",
+    "dep:objc2-core-graphics",
     "dep:objc2-core-media",
     "dep:objc2-foundation",
     "dep:objc2-screen-capture-kit",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_Security",
+    "windows/Win32_Storage_Packaging_Appx",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Diagnostics_ToolHelp",
+    "windows/Win32_System_Performance",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_Variant",
+    "dep:windows-core",
 ]
 default = []
+filter = ["dep:nnnoiseless"]
 memory = ["capture"]
-pipewire = ["cpal?/pipewire"]
+pipewire = [
+    "cpal?/pipewire",
+    "dep:pipewire",
+    "dep:libc",
+]
 playback = [
     "dep:cpal",
     "dep:tokio",
-    "dep:tracing",
 ]
 pulseaudio = ["cpal?/pulseaudio"]
 
@@ -95,24 +111,36 @@ version = "0.18"
 optional = true
 
 [dependencies.hang]
-version = "0.22.3"
+version = "0.22.7"
 
 [dependencies.kio]
-version = "0.7.2"
+version = "0.7.4"
 features = [
     "async",
     "runtime",
 ]
+default-features = false
 
 [dependencies.kodecs-opus]
-version = "0.1.0"
+version = "0.2.1"
 
 [dependencies.moq-mux]
-version = "0.22.4"
+version = "0.22.11"
 features = ["async"]
 
 [dependencies.moq-net]
-version = "0.22.3"
+version = "0.22.6"
+
+[dependencies.nnnoiseless]
+version = "0.5.2"
+optional = true
+default-features = false
+
+[dependencies.oxideav-ac3]
+version = "0.0.13"
+
+[dependencies.oxideav-core]
+version = "0.1.44"
 
 [dependencies.rand]
 version = "0.10.1"
@@ -148,7 +176,6 @@ optional = true
 
 [dependencies.tracing]
 version = "0.1"
-optional = true
 
 [dev-dependencies.serde]
 version = "1"
@@ -165,8 +192,29 @@ features = [
     "test-util",
 ]
 
-[target.'cfg(target_os = "linux")'.dev-dependencies.perf-event2]
-version = "0.7.4"
+[dev-dependencies.tracing-test]
+version = "0.2"
+
+[target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies.objc2-audio-toolbox]
+version = "0.3.2"
+features = [
+    "std",
+    "AudioConverter",
+    "AudioFormat",
+    "objc2-core-audio-types",
+]
+default-features = false
+
+[target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies.objc2-core-audio-types]
+version = "0.3.2"
+
+[target.'cfg(target_os="linux")'.dependencies.libc]
+version = "0.2"
+optional = true
+
+[target.'cfg(target_os="linux")'.dependencies.pipewire]
+version = "0.10"
+optional = true
 
 [target.'cfg(target_os="macos")'.dependencies.block2]
 version = "0.6.2"
@@ -184,9 +232,11 @@ optional = true
 version = "0.3.2"
 optional = true
 
-[target.'cfg(target_os="macos")'.dependencies.objc2-core-audio-types]
+[target.'cfg(target_os="macos")'.dependencies.objc2-core-graphics]
 version = "0.3.2"
+features = ["CGWindow"]
 optional = true
+default-features = false
 
 [target.'cfg(target_os="macos")'.dependencies.objc2-core-media]
 version = "0.3.2"
@@ -211,5 +261,25 @@ features = [
 ]
 optional = true
 
+[target.'cfg(target_os="windows")'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+]
+
+[target.'cfg(target_os="windows")'.dependencies.windows-core]
+version = "0.101"
+optional = true
+
 [lints.clippy]
 allow_attributes_without_reason = "warn"
+await_holding_invalid_type = "deny"
+await_holding_lock = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(kani)"]
