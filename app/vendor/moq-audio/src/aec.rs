@@ -162,7 +162,6 @@ impl Control {
 			discontinuous: AtomicBool::new(false),
 			config,
 			state: Arc::new(Mutex::new(State::default())),
-			stats: Mutex::new(None),
 			shared: shared.clone(),
 		});
 
@@ -188,22 +187,6 @@ impl Control {
 	/// Whether cancellation is running. Starts out `true`.
 	pub fn enabled(&self) -> bool {
 		self.inner.enabled.load(Ordering::Relaxed)
-	}
-
-	/// The canceller's latest measurements of the attached microphone: how much
-	/// echo it removes, how loud the echo was, and where it finds it in time.
-	///
-	/// `None` until a microphone has been processed, and again while
-	/// cancellation is off or no microphone is attached. Sonora refreshes most
-	/// figures about once a second, so polling faster than that adds nothing.
-	///
-	/// Never contends with the microphone callback: the callback copies the
-	/// figures out after each buffer, and skips that copy rather than wait if
-	/// this is reading at the time. Reading them from the processor itself would
-	/// take the lock the callback only tries, and the callback passes its buffer
-	/// through uncancelled when it loses that race.
-	pub fn statistics(&self) -> Option<Stats> {
-		self.inner.stats.lock().unwrap().clone()
 	}
 
 	/// Attach the adaptive state to a microphone with this format.
@@ -297,25 +280,20 @@ impl Attachment {
 	/// microphone callback thread, so it never waits for the playback driver.
 	/// Contention during a reference switch passes this buffer through; the
 	/// next callback resumes cancellation.
-	pub(crate) fn process(&self, buf: &mut [f32]) {
+	///
+	/// Returns how many interleaved samples the output trails the input by: the
+	/// canceller holds back a partial 10 ms frame, so `buf`'s first sample was
+	/// captured that long before the input's.
+	pub(crate) fn process(&self, buf: &mut [f32]) -> usize {
 		let enabled = self.inner.enabled.load(Ordering::Relaxed);
 		let Ok(mut state) = self.inner.state.try_lock() else {
 			self.mark_discontinuous();
-			return;
+			return 0;
 		};
 		if self.inner.discontinuous.swap(false, Ordering::Relaxed) {
 			state.reset();
 		}
-		state.process(buf, enabled);
-
-		// Plain numbers, so the copy does not allocate on the audio thread.
-		if let Ok(mut stats) = self.inner.stats.try_lock() {
-			*stats = state
-				.processor
-				.as_ref()
-				.filter(|_| enabled)
-				.map(Processor::statistics);
-		}
+		state.process(buf, enabled)
 	}
 
 	/// Discard partial frames before processing the next capture buffer.
@@ -333,7 +311,6 @@ impl Drop for Attachment {
 			reference.discard(reference.available());
 		}
 		drop(state);
-		*self.inner.stats.lock().unwrap() = None;
 		self.inner.attached.store(false, Ordering::Release);
 	}
 }
@@ -355,10 +332,6 @@ struct Inner {
 	/// a handle on this `Inner`. Dropping such a handle from inside the driver's
 	/// own lock would re-enter it through [`Inner::drop`] below.
 	state: Arc<Mutex<State>>,
-	/// The processor's statistics as of the last microphone callback, kept
-	/// apart from [`Inner::state`] so reading them never contends with that
-	/// callback.
-	stats: Mutex<Option<Stats>>,
 	/// The engine's registry, so dropping the last clone removes the tap.
 	shared: Arc<playback::Shared>,
 }
@@ -411,7 +384,8 @@ impl State {
 		self.running = false;
 	}
 
-	fn process(&mut self, buf: &mut [f32], enabled: bool) {
+	/// Cancel the echo in `buf`, returning the interleaved samples its output trails it by.
+	fn process(&mut self, buf: &mut [f32], enabled: bool) -> usize {
 		let Self {
 			processor,
 			reference,
@@ -422,7 +396,7 @@ impl State {
 
 		// No microphone has been opened against this canceller, so there is
 		// nothing to line the reference up against.
-		let Some(processor) = processor else { return };
+		let Some(processor) = processor else { return 0 };
 
 		if !enabled {
 			// Passthrough. Drop the partial frames that would otherwise
@@ -437,7 +411,7 @@ impl State {
 			if let Some(reference) = reference {
 				reference.discard(reference.available());
 			}
-			return;
+			return 0;
 		}
 		*running = true;
 
@@ -483,6 +457,7 @@ impl State {
 		processor
 			.process_capture(buf)
 			.expect("the device supplies channel-aligned finite PCM");
+		processor.capture_delay()
 	}
 }
 
@@ -763,60 +738,6 @@ mod tests {
 			frame - 32,
 			"samples buffered before contention leaked across the passthrough"
 		);
-	}
-
-	/// Statistics appear once a microphone has been processed, go while
-	/// cancellation is off, and go with the microphone.
-	#[test]
-	fn statistics_follow_the_attached_microphone() {
-		let control = detached();
-		assert_eq!(control.statistics(), None, "nothing has been processed yet");
-
-		let canceller = control.attach(48_000, 1).unwrap();
-		assert_eq!(control.statistics(), None, "attached, but no buffer yet");
-
-		let mut buf = vec![0.5f32; frame(48_000)];
-		canceller.process(&mut buf);
-		let stats = control.statistics().expect("statistics after a processed frame");
-		assert!(stats.echo_return_loss.is_some());
-		assert!(stats.echo_return_loss_enhancement.is_some());
-
-		control.set_enabled(false);
-		canceller.process(&mut buf);
-		assert_eq!(control.statistics(), None, "cancellation is off");
-
-		control.set_enabled(true);
-		canceller.process(&mut buf);
-		assert!(control.statistics().is_some());
-
-		drop(canceller);
-		assert_eq!(control.statistics(), None, "no microphone is attached");
-	}
-
-	/// Reading statistics never waits on the microphone callback, and a reader
-	/// holding them never makes the callback pass its buffer through.
-	#[test]
-	fn statistics_never_contend_with_the_callback() {
-		let control = detached();
-		let canceller = control.attach(48_000, 1).unwrap();
-		let frame = frame(48_000);
-		let mut buf = vec![0.5f32; frame];
-		canceller.process(&mut buf);
-
-		// As if the callback were mid-buffer: this would deadlock if reading took
-		// the processor's lock.
-		let state = control.inner.state.lock().unwrap();
-		assert!(control.statistics().is_some());
-		drop(state);
-
-		// As if a reader were mid-copy: the callback still cancels and keeps its
-		// partial frame, rather than passing through and resetting.
-		let reading = control.inner.stats.lock().unwrap();
-		let mut first = vec![0.5f32; frame + 32];
-		canceller.process(&mut first);
-		drop(reading);
-		assert!(!control.inner.discontinuous.load(Ordering::Relaxed));
-		assert_eq!(control.pending_samples(), 32);
 	}
 
 	/// Turning it off must drop the partial frame that was in flight, which would

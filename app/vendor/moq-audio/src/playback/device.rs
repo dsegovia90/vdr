@@ -130,10 +130,10 @@ pub(super) fn open(selector: Option<&str>) -> Result<cpal::Device, Error> {
 /// Pick the stream format to open `device` with.
 ///
 /// Only considers formats in [`FORMATS`] and well-known layouts, and prefers in
-/// that order: the device's own channel count, the widest layout, the rate the
-/// device is running at (macOS only), a rate the pipeline already runs at, then
-/// a format we write without converting. Failing the rates it takes the highest
-/// the device supports, since resampling down is kinder than resampling up.
+/// that order: the device's own channel count, the widest layout, a rate the
+/// pipeline already runs at, then a format we write without converting. Failing
+/// the rates it takes the highest the device supports, since resampling down is
+/// kinder than resampling up.
 pub(super) fn negotiate(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, Error> {
 	let supported = device
 		.supported_output_configs()
@@ -142,25 +142,9 @@ pub(super) fn negotiate(device: &cpal::Device) -> Result<cpal::SupportedStreamCo
 	// What the device is set up for: a 5.1 HDMI sink reports six channels and a
 	// headset two. Taken first because a sound server's plugin also accepts
 	// every count up to its limit, where the widest would upmix a headset.
-	let default = device.default_output_config().ok();
-	let native = default.as_ref().map(|config| config.channels());
+	let native = device.default_output_config().ok().map(|config| config.channels());
 
-	// The rate the device is running at, where opening at another one means
-	// changing the device's clock. On macOS cpal reads the default from the
-	// device's live stream format, and opening at any other rate sets the
-	// device's nominal rate and waits for it to change. A Bluetooth headset whose
-	// microphone is open is held at its call rate (16 kHz, say) while still
-	// listing its music rates, so that wait times out ("Sample rate update timed
-	// out") and the output cannot be reopened until the microphone closes.
-	// Elsewhere the default is the host's or sound server's suggestion, not the
-	// device's state, so the usual order stands.
-	let running = if cfg!(target_os = "macos") {
-		default.as_ref().map(|config| config.sample_rate())
-	} else {
-		None
-	};
-
-	choose(supported, native, running).ok_or_else(|| {
+	choose(supported, native).ok_or_else(|| {
 		Error::Unsupported("output device offers no sample format and speaker layout we can write".into())
 	})
 }
@@ -210,13 +194,12 @@ pub(super) fn buffer_size(device: &cpal::Device, supported: &cpal::SupportedStre
 fn choose(
 	supported: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
 	native: Option<u16>,
-	running: Option<u32>,
 ) -> Option<cpal::SupportedStreamConfig> {
 	supported
 		.filter(|config| FORMATS.contains(&config.sample_format()))
 		.filter(|config| (1..=MAX_CHANNELS).contains(&config.channels()))
-		.min_by_key(|config| preference(config, native, running))
-		.map(|config| match preferred_rate(&config, running) {
+		.min_by_key(|config| preference(config, native))
+		.map(|config| match preferred_rate(&config) {
 			Some(rate) => config.try_with_sample_rate(rate).expect("a rate the range covers"),
 			None => config.with_max_sample_rate(),
 		})
@@ -233,17 +216,13 @@ fn choose(
 fn preference(
 	config: &cpal::SupportedStreamConfigRange,
 	native: Option<u16>,
-	running: Option<u32>,
 ) -> ((bool, std::cmp::Reverse<u16>), usize, std::cmp::Reverse<u32>, usize) {
 	let channels = (native != Some(config.channels()), std::cmp::Reverse(config.channels()));
-	let rate = match preferred_rate(config, running) {
-		// Opening at the rate the device already runs changes nothing on it, so
-		// it cannot be refused; that beats saving a resample.
-		Some(rate) if Some(rate) == running => (0, rate),
-		Some(rate) => (1 + RATES.iter().position(|r| *r == rate).expect("from RATES"), rate),
+	let rate = match preferred_rate(config) {
+		Some(rate) => (RATES.iter().position(|r| *r == rate).expect("from RATES"), rate),
 		// Nothing we asked for, so take the most the device offers: resampling
 		// down is kinder than resampling up.
-		None => (1 + RATES.len(), config.max_sample_rate()),
+		None => (RATES.len(), config.max_sample_rate()),
 	};
 	(
 		channels,
@@ -253,12 +232,11 @@ fn preference(
 	)
 }
 
-/// The rate to open this configuration at, if it covers one we would pick: the
-/// rate the device is running at, else the first in [`RATES`].
-fn preferred_rate(config: &cpal::SupportedStreamConfigRange, running: Option<u32>) -> Option<u32> {
-	running
-		.into_iter()
-		.chain(RATES.iter().copied())
+/// The first rate in [`RATES`] this configuration covers, if any.
+fn preferred_rate(config: &cpal::SupportedStreamConfigRange) -> Option<u32> {
+	RATES
+		.iter()
+		.copied()
 		.find(|rate| config.min_sample_rate() <= *rate && *rate <= config.max_sample_rate())
 }
 
@@ -297,7 +275,6 @@ mod tests {
 		let chosen = choose(
 			[range(1, 48_000, SampleFormat::F32), range(2, 48_000, SampleFormat::F32)].into_iter(),
 			None,
-			None,
 		)
 		.expect("a config");
 		assert_eq!(chosen.channels(), 2);
@@ -306,14 +283,14 @@ mod tests {
 	/// Preferring stereo must not refuse a device that has no stereo to offer.
 	#[test]
 	fn mono_is_taken_when_that_is_all_there_is() {
-		let chosen = choose([range(1, 48_000, SampleFormat::F32)].into_iter(), None, None).expect("a config");
+		let chosen = choose([range(1, 48_000, SampleFormat::F32)].into_iter(), None).expect("a config");
 		assert_eq!(chosen.channels(), 1);
 	}
 
 	/// A surround-only sink opens at its own width rather than being refused.
 	#[test]
 	fn a_surround_only_device_opens() {
-		let chosen = choose([range(6, 48_000, SampleFormat::F32)].into_iter(), None, None).expect("a config");
+		let chosen = choose([range(6, 48_000, SampleFormat::F32)].into_iter(), None).expect("a config");
 		assert_eq!(chosen.channels(), 6);
 	}
 
@@ -321,8 +298,8 @@ mod tests {
 	#[test]
 	fn six_channels_are_chosen_when_offered() {
 		let offered = || [range(2, 48_000, SampleFormat::F32), range(6, 48_000, SampleFormat::F32)].into_iter();
-		assert_eq!(choose(offered(), None, None).expect("a config").channels(), 6);
-		assert_eq!(choose(offered(), Some(6), None).expect("a config").channels(), 6);
+		assert_eq!(choose(offered(), None).expect("a config").channels(), 6);
+		assert_eq!(choose(offered(), Some(6)).expect("a config").channels(), 6);
 	}
 
 	/// A sound server's plugin accepts every count up to its limit, so the
@@ -331,14 +308,14 @@ mod tests {
 	#[test]
 	fn the_native_count_beats_the_widest() {
 		let offered = (1..=8).map(|channels| range(channels, 48_000, SampleFormat::F32));
-		assert_eq!(choose(offered, Some(2), None).expect("a config").channels(), 2);
+		assert_eq!(choose(offered, Some(2)).expect("a config").channels(), 2);
 	}
 
 	/// Past 7.1 there is no convention naming the speakers, so there is nothing
 	/// to remix into.
 	#[test]
 	fn counts_without_a_layout_are_refused() {
-		assert!(choose([range(12, 48_000, SampleFormat::F32)].into_iter(), Some(12), None).is_none());
+		assert!(choose([range(12, 48_000, SampleFormat::F32)].into_iter(), Some(12)).is_none());
 		let chosen = choose(
 			[
 				range(12, 48_000, SampleFormat::F32),
@@ -346,7 +323,6 @@ mod tests {
 			]
 			.into_iter(),
 			Some(12),
-			None,
 		)
 		.expect("a config");
 		assert_eq!(chosen.channels(), 2);
@@ -360,7 +336,6 @@ mod tests {
 		let chosen = choose(
 			[range(1, 48_000, SampleFormat::F32), range(2, 44_100, SampleFormat::F32)].into_iter(),
 			None,
-			None,
 		)
 		.expect("a config");
 		assert_eq!((chosen.channels(), chosen.sample_rate()), (2, 44_100));
@@ -373,7 +348,6 @@ mod tests {
 		let chosen = choose(
 			[range(2, 48_000, SampleFormat::I16), range(2, 48_000, SampleFormat::F32)].into_iter(),
 			None,
-			None,
 		)
 		.expect("a config");
 		assert_eq!(chosen.sample_format(), SampleFormat::F32);
@@ -383,8 +357,8 @@ mod tests {
 	/// stream that plays noise.
 	#[test]
 	fn a_device_we_cannot_write_to_is_rejected() {
-		assert!(choose([range(2, 48_000, SampleFormat::I8)].into_iter(), None, None).is_none());
-		assert!(choose(std::iter::empty(), None, None).is_none());
+		assert!(choose([range(2, 48_000, SampleFormat::I8)].into_iter(), None).is_none());
+		assert!(choose(std::iter::empty(), None).is_none());
 	}
 
 	/// Channels lead even when neither preferred rate is on offer.
@@ -397,7 +371,6 @@ mod tests {
 	fn stereo_at_an_awkward_rate_beats_mono_at_a_preferred_one() {
 		let chosen = choose(
 			[range(1, 48_000, SampleFormat::F32), range(2, 96_000, SampleFormat::F32)].into_iter(),
-			None,
 			None,
 		)
 		.expect("a config");
@@ -414,7 +387,6 @@ mod tests {
 				range(2, 96_000, SampleFormat::F32),
 			]
 			.into_iter(),
-			None,
 			None,
 		)
 		.expect("a config");
@@ -433,75 +405,11 @@ mod tests {
 			]
 			.into_iter(),
 			None,
-			None,
 		)
 		.expect("a config");
 		assert_eq!(
 			(chosen.sample_rate(), chosen.sample_format()),
 			(96_000, SampleFormat::F32)
 		);
-	}
-
-	/// A Bluetooth headset with its microphone open: held at its call rate,
-	/// still listing its music rate. Asking for 44.1 kHz there makes every open
-	/// time out on macOS, so the rate it is running at has to win.
-	#[test]
-	fn the_rate_the_device_is_running_at_beats_the_ones_we_prefer() {
-		let offered = || [range(1, 16_000, SampleFormat::F32), range(1, 44_100, SampleFormat::F32)].into_iter();
-		assert_eq!(
-			choose(offered(), Some(1), Some(16_000))
-				.expect("a config")
-				.sample_rate(),
-			16_000
-		);
-		// Back in music mode the same list opens at the music rate.
-		assert_eq!(
-			choose(offered(), Some(1), Some(44_100))
-				.expect("a config")
-				.sample_rate(),
-			44_100
-		);
-		// Without a running rate the usual order stands.
-		assert_eq!(
-			choose(offered(), Some(1), None).expect("a config").sample_rate(),
-			44_100
-		);
-	}
-
-	/// The running rate is picked from inside a range too, not only from a range
-	/// that is that one rate.
-	#[test]
-	fn the_running_rate_is_taken_from_inside_a_range() {
-		let offered = [SupportedStreamConfigRange::new(
-			2,
-			8_000,
-			96_000,
-			SupportedBufferSize::Unknown,
-			SampleFormat::F32,
-		)];
-		let chosen = choose(offered.into_iter(), Some(2), Some(24_000)).expect("a config");
-		assert_eq!(chosen.sample_rate(), 24_000);
-	}
-
-	/// A running rate no configuration covers (a stale reading mid-switch) is
-	/// ignored, not a reason to refuse the device.
-	#[test]
-	fn a_running_rate_nothing_covers_changes_nothing() {
-		let chosen =
-			choose([range(2, 48_000, SampleFormat::F32)].into_iter(), Some(2), Some(16_000)).expect("a config");
-		assert_eq!(chosen.sample_rate(), 48_000);
-	}
-
-	/// The channel count still leads: the running rate picks among rates, it
-	/// does not buy a downmix.
-	#[test]
-	fn the_running_rate_does_not_outrank_the_channel_count() {
-		let chosen = choose(
-			[range(1, 16_000, SampleFormat::F32), range(2, 48_000, SampleFormat::F32)].into_iter(),
-			Some(2),
-			Some(16_000),
-		)
-		.expect("a config");
-		assert_eq!((chosen.channels(), chosen.sample_rate()), (2, 48_000));
 	}
 }
