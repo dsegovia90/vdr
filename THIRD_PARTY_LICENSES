@@ -33,6 +33,7 @@ Mozilla Public License 2.0
 ISC License
 zlib License
 Community Data License Agreement Permissive 2.0
+Independent JPEG Group License
 
 ========================================================================
 Apache License 2.0 (Apache-2.0)
@@ -1629,6 +1630,7 @@ Used by:
   blake3 1.8.7  https://github.com/BLAKE3-team/BLAKE3
   constant_time_eq 0.4.2  https://github.com/cesarb/constant_time_eq
   dunce 1.0.5  https://gitlab.com/kornelski/dunce
+  isolang 2.4.0  https://github.com/humenda/isolang-rs
   libcrux-hacl-rs 0.0.7  https://github.com/cryspen/libcrux
   libcrux-macros 0.0.4  https://github.com/cryspen/libcrux
   libcrux-poly1305 0.0.8  https://github.com/cryspen/libcrux
@@ -3931,7 +3933,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 ========================================================================
 Used by:
-  kongest 0.1.2  https://github.com/moq-dev/moq
+  kongest 0.1.4  https://github.com/moq-dev/moq
 
 Copyright (c) 2011, The WebRTC project authors. All rights reserved.
 
@@ -4120,7 +4122,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 ========================================================================
 Used by:
-  kodecs-opus 0.1.9  https://github.com/moq-dev/kodecs
+  kodecs-opus 0.2.1  https://github.com/moq-dev/kodecs
 
 Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
                     Jean-Marc Valin, Timothy B. Terriberry,
@@ -4172,9 +4174,9 @@ https://datatracker.ietf.org/ipr/1526/
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 ========================================================================
 Used by:
-  kodecs-h265 0.2.8  https://github.com/moq-dev/kodecs
-  kodecs-vaapi 0.3.4  https://github.com/moq-dev/kodecs
-  kodecs-vaapi 0.3.4  https://github.com/moq-dev/kodecs
+  kodecs-h265 0.3.1  https://github.com/moq-dev/kodecs
+  kodecs-vaapi 0.5.1  https://github.com/moq-dev/kodecs
+  kodecs-vaapi 0.5.1  https://github.com/moq-dev/kodecs
 
 Copyright 2022 The ChromiumOS Authors
 
@@ -4305,6 +4307,52 @@ agreement.
 5.4. "Results" means any outcome obtained by computational analysis
 of Data, including for example machine learning models and models'
 insights.
+
+
+========================================================================
+Independent JPEG Group License (IJG)
+========================================================================
+Used by:
+  jpeg-encoder 0.7.1  https://github.com/vstroebel/jpeg-encoder
+
+Independent JPEG Group License
+
+LEGAL ISSUES
+
+In plain English:
+
+1. We don't promise that this software works. (But if you find any bugs, please let us know!)
+2. You can use this software for whatever you want. You don't have to pay us.
+3. You may not pretend that you wrote this software. If you use it in a program, you must acknowledge somewhere in your documentation that you've used the IJG code.
+
+In legalese:
+
+The authors make NO WARRANTY or representation, either express or implied, with respect to this software, its quality, accuracy, merchantability, or fitness for a particular purpose. This software is provided "AS IS", and you, its user, assume the entire risk as to its quality and accuracy.
+
+This software is copyright (C) 1991-1998, Thomas G. Lane. All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this software (or portions thereof) for any purpose, without fee, subject to these conditions:
+
+     (1) If any part of the source code for this software is distributed, then this README file must be included, with this copyright and no-warranty notice unaltered; and any additions, deletions, or changes to the original files must be clearly indicated in accompanying documentation.
+     (2) If only executable code is distributed, then the accompanying documentation must state that "this software is based in part on the work of the Independent JPEG Group".
+     (3) Permission for use of this software is granted only if the user accepts full responsibility for any undesirable consequences; the authors accept NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code, not just to the unmodified library. If you use our work, you ought to acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name in advertising or publicity relating to this software or products derived from it. This software may be referred to only as "the Independent JPEG Group's software".
+
+We specifically permit and encourage the use of this software as the basis of commercial products, provided that all warranty or liability claims are assumed by the product vendor.
+
+ansi2knr.c is included in this distribution by permission of L. Peter Deutsch, sole proprietor of its copyright holder, Aladdin Enterprises of Menlo Park, CA. ansi2knr.c is NOT covered by the above copyright and conditions, but instead by the usual distribution terms of the Free Software Foundation; principally, that you must include source code if you redistribute it. (See the file ansi2knr.c for full details.) However, since ansi2knr.c is not needed as part of any program generated from the IJG code, this does not limit you more than the foregoing paragraphs do.
+
+The Unix configuration script "configure" was produced with GNU Autoconf. It is copyright by the Free Software Foundation but is freely distributable. The same holds for its supporting scripts (config.guess, config.sub, ltconfig, ltmain.sh). Another support script, install-sh, is copyright by M.I.T. but is also freely distributable.
+
+It appears that the arithmetic coding option of the JPEG spec is covered by patents owned by IBM, AT&T, and Mitsubishi. Hence arithmetic coding cannot legally be used without obtaining one or more licenses. For this reason, support for arithmetic coding has been removed from the free JPEG software. (Since arithmetic coding provides only a marginal gain over the unpatented Huffman mode, it is unlikely that very many implementations will support it.) So far as we are aware, there are no patent restrictions on the remaining code.
+
+The IJG distribution formerly included code to read and write GIF files. To avoid entanglement with the Unisys LZW patent, GIF reading support has been removed altogether, and the GIF writer has been simplified to produce "uncompressed GIFs". This technique does not use the LZW algorithm; the resulting GIF files are larger than usual, but are readable by all standard GIF decoders.
+
+We are required to state that
+     "The Graphics Interchange Format(c) is the Copyright property of CompuServe Incorporated. GIF(sm) is a Service Mark property of CompuServe Incorporated."
 
 
 ========================================================================
@@ -6601,7 +6649,10 @@ MIT License (MIT)
 ========================================================================
 Used by:
   lock_api 0.4.14  https://github.com/Amanieu/parking_lot
+  lock_api 0.5.0  https://github.com/Amanieu/parking_lot
   parking_lot 0.12.5  https://github.com/Amanieu/parking_lot
+  parking_lot 0.13.0  https://github.com/Amanieu/parking_lot
+  parking_lot_core 0.10.0  https://github.com/Amanieu/parking_lot
   parking_lot_core 0.9.12  https://github.com/Amanieu/parking_lot
   thread_local 1.1.10  https://github.com/Amanieu/thread_local-rs
 
@@ -7704,9 +7755,9 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  kongest 0.1.2  https://github.com/moq-dev/moq
-  kuic-sock 0.1.1  https://github.com/moq-dev/moq
-  kuic 0.1.3  https://github.com/moq-dev/moq
+  kongest 0.1.4  https://github.com/moq-dev/moq
+  kuic-sock 0.1.3  https://github.com/moq-dev/moq
+  kuic 0.1.6  https://github.com/moq-dev/moq
 
 Copyright (c) 2018 The quinn Developers
 
@@ -9278,6 +9329,38 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License (MIT)
 ========================================================================
 Used by:
+  jpeg-encoder 0.7.1  https://github.com/vstroebel/jpeg-encoder
+
+Copyright (c) 2021 Volker Ströbel <volkerstroebel@mysurdity.de>
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+========================================================================
+MIT License (MIT)
+========================================================================
+Used by:
   pem-rfc7468 1.0.0  https://github.com/RustCrypto/formats
 
 Copyright (c) 2021-2025 The RustCrypto Project Developers
@@ -10117,7 +10200,7 @@ SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  libc 0.2.189  https://github.com/rust-lang/libc
+  libc 0.2.192  https://github.com/rust-lang/libc
 
 Copyright (c) The Rust Project Developers
 
@@ -10646,7 +10729,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  kodecs-nvenc 0.1.0  https://github.com/moq-dev/kodecs
+  kodecs-nvenc 0.5.0  https://github.com/moq-dev/kodecs
 
 Copyright 2023 Viliam Vadocz
 
@@ -11491,7 +11574,7 @@ SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  kodecs-v4l 0.1.0  https://github.com/moq-dev/kodecs
+  kodecs-v4l 0.3.3  https://github.com/moq-dev/kodecs
   v4l 0.14.0  https://github.com/raymanfx/libv4l-rs
 
 MIT License
@@ -12026,8 +12109,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License (MIT)
 ========================================================================
 Used by:
-  moq-audio 0.22.4  https://github.com/moq-dev/moq
-  moq-tokio 0.22.3  https://github.com/moq-dev/moq
+  moq-audio 0.22.11  https://github.com/moq-dev/moq
+  moq-tokio 0.22.6  https://github.com/moq-dev/moq
 
 MIT License
 
@@ -12324,8 +12407,37 @@ SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
-  kodecs-h264 0.3.3  https://github.com/moq-dev/kodecs
-  kodecs-h264 0.4.2  https://github.com/moq-dev/kodecs
+  oxideav-ac3 0.0.13  https://github.com/OxideAV/oxideav-ac3
+  oxideav-core 0.1.45  https://github.com/OxideAV/oxideav-core
+
+MIT License
+
+Copyright (c) 2026 Karpelès Lab Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+========================================================================
+MIT License (MIT)
+========================================================================
+Used by:
+  kodecs-h264 0.5.3  https://github.com/moq-dev/kodecs
 
 MIT License
 
@@ -12434,24 +12546,25 @@ Used by:
   ebml-iterable-specification 0.4.0  https://github.com/austinleroy/ebml-iterable
   enum-assoc 1.4.1  https://github.com/Eolu/enum-assoc
   generational-box 0.7.10  https://github.com/DioxusLabs/dioxus/
-  hang 0.22.3  https://github.com/moq-dev/moq
+  hang 0.22.7  https://github.com/moq-dev/moq
   iroh-base 1.5.0  https://github.com/n0-computer/iroh
   iroh-dns 1.5.0  https://github.com/n0-computer/iroh
   iroh-metrics-derive 1.0.1  https://github.com/n0-computer/iroh-metrics
   iroh-relay 1.5.0  https://github.com/n0-computer/iroh
   iroh 1.5.0  https://github.com/n0-computer/iroh
-  kio-macros 0.1.1  https://github.com/moq-dev/moq
-  kio 0.7.2  https://github.com/moq-dev/moq
+  kio-macros 0.7.0  https://github.com/moq-dev/moq
+  kio 0.7.4  https://github.com/moq-dev/moq
+  kixel-net 0.1.2  https://github.com/moq-dev/moq
   libm 0.2.16  https://github.com/rust-lang/compiler-builtins
   manganis-core 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/manganis/manganis-core
   manganis-macro 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/manganis/manganis-macro
   manganis 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/manganis/manganis
-  moq-crypto 0.22.0  https://github.com/moq-dev/moq
-  moq-json 0.22.3  https://github.com/moq-dev/moq
-  moq-msf 0.22.0  https://github.com/moq-dev/moq
-  moq-mux 0.22.4  https://github.com/moq-dev/moq
-  moq-net 0.22.3  https://github.com/moq-dev/moq
-  moq-video 0.22.4  https://github.com/moq-dev/moq
+  moq-crypto 0.22.2  https://github.com/moq-dev/moq
+  moq-json 0.22.6  https://github.com/moq-dev/moq
+  moq-msf 0.22.2  https://github.com/moq-dev/moq
+  moq-mux 0.22.11  https://github.com/moq-dev/moq
+  moq-net 0.22.6  https://github.com/moq-dev/moq
+  moq-video 0.22.11  https://github.com/moq-dev/moq
   n0-error-macros 1.0.1  https://github.com/n0-computer/n0-error
   netlink-packet-core 0.9.0  https://github.com/rust-netlink/netlink-packet-core
   netlink-proto 0.13.0  https://github.com/rust-netlink/netlink-proto
@@ -12488,10 +12601,9 @@ Used by:
   objc2 0.6.5  https://github.com/madsmtm/objc2
   portmapper 0.20.2  https://github.com/n0-computer/net-tools
   profiling 1.0.18  https://github.com/aclysma/profiling
-  qmux 0.8.3  https://github.com/moq-dev/moq
+  qmux 0.8.6  https://github.com/moq-dev/moq
   rcgen 0.14.10  https://github.com/rustls/rcgen
   rind 0.5.0  https://github.com/kixel-ai/rind
-  siphasher 1.0.3  https://github.com/jedisct1/rust-siphash
   subsecond-types 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/subsecond
   subsecond 0.7.10  https://github.com/DioxusLabs/dioxus/tree/main/packages/subsecond
   taffy 0.15.1  https://github.com/DioxusLabs/taffy
@@ -12503,7 +12615,7 @@ Used by:
   void 1.0.2  https://github.com/reem/rust-void.git
   warnings-macro 0.2.0  https://github.com/dioxuslabs/warnings
   warnings 0.2.1  https://github.com/dioxuslabs/warnings
-  web-transport-proto 0.7.0  https://github.com/moq-dev/web-transport
+  web-transport-proto 0.7.1  https://github.com/moq-dev/web-transport
   wgpu_context 0.10.0  https://github.com/dioxuslabs/anyrender
   wuff 0.2.10  https://github.com/nicoburns/wuff
   zune-core 0.4.12
@@ -13142,6 +13254,7 @@ MIT License (MIT)
 ========================================================================
 Used by:
   raw-window-metal 1.1.0  https://github.com/rust-windowing/raw-window-metal
+  siphasher 1.0.6  https://github.com/jedisct1/rust-siphash
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -13349,9 +13462,11 @@ SOFTWARE.
 MIT License (MIT)
 ========================================================================
 Used by:
+  phf 0.11.3  https://github.com/rust-phf/rust-phf
   phf 0.14.0  https://github.com/rust-phf/rust-phf
   phf_generator 0.14.0  https://github.com/rust-phf/rust-phf
   phf_macros 0.14.0  https://github.com/rust-phf/rust-phf
+  phf_shared 0.11.3  https://github.com/rust-phf/rust-phf
   phf_shared 0.14.0  https://github.com/rust-phf/rust-phf
 
 The MIT License (MIT)
@@ -13418,6 +13533,35 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+========================================================================
+MIT License (MIT)
+========================================================================
+Used by:
+  nix 0.32.0  https://github.com/nix-rust/nix
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Carl Lerche + nix-rust Authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -14309,39 +14453,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-
-========================================================================
-MIT License (MIT)
-========================================================================
-Used by:
-  hashlink 0.12.3  https://github.com/djc/hashlink
-
-This work is derived in part from the `linked-hash-map` crate, Copyright (c)
-2015 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 Mozilla Public License 2.0 (MPL-2.0)

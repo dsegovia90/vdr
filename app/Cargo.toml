@@ -145,12 +145,12 @@ kio = { version = "0.7", default-features = false, features = ["async"] }
 moq-video = { version = "0.22", default-features = false, features = ["openh264", "capture"] }
 # The echo canceller is no longer a feature: it is always built in. Pinned
 # exactly because it is patched: see the `[patch.crates-io]` below.
-moq-audio = { version = "=0.22.4", default-features = false, features = ["capture", "playback"] }
+moq-audio = { version = "=0.22.11", default-features = false, features = ["capture", "playback"] }
 # Was `moq-native`, renamed upstream. It has no features to choose any more:
 # its QUIC stack and crypto are its own, and it no longer carries iroh, which
 # `vdr-p2p` brings, through the dial and accept hook of our patch. Pinned
 # exactly because it is patched: see the `[patch.crates-io]` below.
-moq-tokio = { version = "=0.22.3", default-features = false }
+moq-tokio = { version = "=0.22.6", default-features = false }
 # Peer-to-peer sessions (direct calls, hosting, a room's hosts): see
 # `net/p2p.rs`.
 vdr-p2p = { path = "../crates/vdr-p2p" }
@@ -196,7 +196,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 # vendor/moq-audio/PATCH.md), so the microphone's owner is tested with no
 # audio device. A dev-dependency's feature is not in the app's own build.
 [dev-dependencies]
-moq-audio = { version = "=0.22.4", default-features = false, features = ["capture", "playback", "memory"] }
+moq-audio = { version = "=0.22.11", default-features = false, features = ["capture", "playback", "memory"] }
 
 # A patched blitz-dom: its hit test unwraps child ids that a DOM change has
 # already removed, and panics if the pointer moves before the next layout.

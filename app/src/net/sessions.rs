@@ -899,8 +899,9 @@ impl Offer {
 /// `Connecting`: "is never retried ... call `Client::connect` again"), where
 /// 0.19 retried it within the call's retry budget. Without this, a relay
 /// that is briefly unreachable as the join starts ends the join at once.
-/// The waits are moq-net's own reconnect backoff (1 s doubling to 5 s, read
-/// in its `reconnect.rs`), as a dropped session is redialled. A refusal is
+/// The waits are moq-net's own reconnect backoff (200 ms doubling to 5 s,
+/// read in 0.22.6's `reconnect.rs`; it began at 1 s up to 0.22.4), as a
+/// dropped session is redialled. A refusal is
 /// not an ending, so it still fails at once.
 pub(super) fn first_dial_again(joined: bool, attempts: u32, since: Duration, budget: Duration) -> Option<Duration> {
     if joined {
@@ -2212,11 +2213,12 @@ mod tests {
     fn a_first_dial_is_tried_again_on_the_backoff_until_the_budget() {
         let budget = Duration::from_secs(30);
         let secs = Duration::from_secs;
-        let waits: Vec<Option<Duration>> = (0..5).map(|attempts| first_dial_again(false, attempts, Duration::ZERO, budget)).collect();
-        assert_eq!(waits, [Some(secs(1)), Some(secs(2)), Some(secs(4)), Some(secs(5)), Some(secs(5))]);
+        let ms = Duration::from_millis;
+        let waits: Vec<Option<Duration>> = (0..6).map(|attempts| first_dial_again(false, attempts, Duration::ZERO, budget)).collect();
+        assert_eq!(waits, [Some(ms(200)), Some(ms(400)), Some(ms(800)), Some(ms(1_600)), Some(ms(3_200)), Some(secs(5))]);
         assert_eq!(first_dial_again(false, 20, Duration::ZERO, budget), Some(secs(5)), "capped, never overflowing");
-        assert_eq!(first_dial_again(false, 4, secs(25), budget), Some(secs(5)), "ends exactly at the budget");
-        assert_eq!(first_dial_again(false, 4, secs(26), budget), None, "past the budget it ends");
+        assert_eq!(first_dial_again(false, 5, secs(25), budget), Some(secs(5)), "ends exactly at the budget");
+        assert_eq!(first_dial_again(false, 5, secs(26), budget), None, "past the budget it ends");
         assert_eq!(first_dial_again(true, 0, Duration::ZERO, budget), None, "it has been up");
     }
 

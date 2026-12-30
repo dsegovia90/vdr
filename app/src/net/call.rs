@@ -1143,8 +1143,9 @@ const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 /// come back. The two have to agree or one side tears down a call the other is
 /// still repairing.
 ///
-/// The escalation itself is left alone: 1 s, doubling to 5 s, is a sensible
-/// climb, and the jitter matters even between two peers.
+/// The escalation itself is left to the library: 200 ms doubling to 5 s
+/// since moq-net 0.22.5 (1 s before), and the jitter matters even between
+/// two peers.
 fn backoff() -> moq_tokio::Backoff {
     let mut backoff = moq_tokio::Backoff::default();
     backoff.timeout = Some(RETRY_BUDGET.into());
