@@ -67,6 +67,7 @@ capture = [
 ]
 default = []
 filter = ["dep:nnnoiseless"]
+memory = ["capture"]
 pipewire = [
     "cpal?/pipewire",
     "dep:pipewire",

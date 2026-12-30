@@ -264,7 +264,7 @@ pub(crate) struct Samples {
 impl Samples {
 	/// Test samples stamped now, as a source without host capture times stamps a buffer when it
 	/// receives it.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "memory"))]
 	pub(crate) fn plain(data: Vec<f32>, gap: bool, dropped_samples: u64) -> Self {
 		Self {
 			data,
@@ -370,6 +370,13 @@ pub(crate) enum Stream {
 		layout: Layout,
 		samples: kio::Queue<Result<Samples, Error>>,
 	},
+	#[cfg(feature = "memory")]
+	Memory {
+		layout: Layout,
+		samples: kio::Queue<Result<Samples, Error>>,
+		/// Dropped with the stream, which is how [`Memory::is_open`] knows.
+		_open: std::sync::Arc<()>,
+	},
 }
 
 impl Stream {
@@ -379,6 +386,8 @@ impl Stream {
 			Self::Microphone(mic) => Some(&mic.device),
 			#[cfg(test)]
 			Self::Test { .. } => None,
+			#[cfg(feature = "memory")]
+			Self::Memory { .. } => None,
 			#[cfg(target_os = "macos")]
 			Self::System(_) => None,
 			#[cfg(target_os = "windows")]
@@ -394,6 +403,8 @@ impl Stream {
 			Self::Microphone(mic) => mic.layout,
 			#[cfg(test)]
 			Self::Test { layout, .. } => *layout,
+			#[cfg(feature = "memory")]
+			Self::Memory { layout, .. } => *layout,
 			#[cfg(target_os = "macos")]
 			Self::System(system) => system.layout(),
 			#[cfg(target_os = "windows")]
@@ -411,6 +422,11 @@ impl Stream {
 			Self::Microphone(mic) => mic.read().await,
 			#[cfg(test)]
 			Self::Test { samples, .. } => match samples.pop().await {
+				Ok(samples) => samples.map(Some),
+				Err(_) => Ok(None),
+			},
+			#[cfg(feature = "memory")]
+			Self::Memory { samples, .. } => match samples.pop().await {
 				Ok(samples) => samples.map(Some),
 				Err(_) => Ok(None),
 			},
@@ -611,6 +627,76 @@ impl Producer {
 		};
 		self.shared.abort(error.clone());
 		Err(error)
+	}
+}
+
+/// The feeding end of a capture source in memory, from
+/// [`Producer::memory`]: what a device would deliver, pushed by hand.
+///
+/// For testing code that owns a capture (when it opens one, what it does with
+/// the consumers, what reaches an encoded track) without an audio device.
+/// Behind the `memory` feature, which a crate enables for its tests only.
+#[cfg(feature = "memory")]
+#[derive(Clone)]
+pub struct Memory {
+	samples: kio::Queue<Result<Samples, Error>>,
+	open: std::sync::Weak<()>,
+}
+
+#[cfg(feature = "memory")]
+impl Memory {
+	/// Deliver one buffer of interleaved `f32` samples in the producer's
+	/// layout, stamped as captured now, as a host with no capture time stamps
+	/// a buffer when it receives it. False once the producer is gone, as a
+	/// closed device takes nothing.
+	pub fn push(&self, samples: Vec<f32>) -> bool {
+		self.is_open() && self.samples.try_push(Ok(Samples::plain(samples, false, 0))).is_ok()
+	}
+
+	/// Fail the source as a device does: [`Producer::run`] and every
+	/// consumer end with `error`.
+	pub fn fail(&self, error: Error) {
+		let _ = self.samples.try_push(Err(error));
+	}
+
+	/// Stop the source, as a device that delivers nothing more.
+	pub fn stop(&self) {
+		self.samples.close();
+	}
+
+	/// Whether the producer still exists: dropping it, or its
+	/// [`run`](Producer::run) future, is what releases a real device.
+	pub fn is_open(&self) -> bool {
+		self.open.strong_count() > 0
+	}
+}
+
+#[cfg(feature = "memory")]
+impl Producer {
+	/// A capture source fed from memory at `sample_rate` with `channels`,
+	/// with the handle that feeds it. Everything downstream of the device is
+	/// the same as for [`open`](Self::open), with no channel selection and no
+	/// filters.
+	pub fn memory(sample_rate: u32, channels: u32) -> Result<(Self, Memory), Error> {
+		let samples = kio::Queue::new();
+		let open = std::sync::Arc::new(());
+		let memory = Memory {
+			samples: samples.clone(),
+			open: std::sync::Arc::downgrade(&open),
+		};
+		let stream = Stream::Memory {
+			layout: Layout { sample_rate, channels },
+			samples,
+			_open: open,
+		};
+		let producer = Self::from_stream(
+			stream,
+			Source::default(),
+			None,
+			#[cfg(feature = "filter")]
+			&crate::filter::Chain::default(),
+		)?;
+		Ok((producer, memory))
 	}
 }
 
