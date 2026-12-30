@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `aec::Control::statistics` returns the echo canceller's latest `aec::Stats` for the microphone attached through `capture::Config::aec`, the device path's counterpart of `aec::Processor::statistics`. It never contends with the microphone callback, which copies the figures out after each buffer.
+
 ### Fixed
 
 - On macOS, playback opens the output device at the sample rate it is already running at when that rate is supported, ahead of 48 and 44.1 kHz. Asking for another rate made cpal change the device's nominal rate and wait for it, which a Bluetooth headset held at its hands-free rate (its microphone open) never does: every reopen of the output failed with "Sample rate update timed out" until the microphone closed.
