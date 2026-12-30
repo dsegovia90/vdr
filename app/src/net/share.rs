@@ -51,14 +51,72 @@ impl ShareSource {
         }
     }
 
+    /// The source as moq-video names it, everywhere but Wayland's portal
+    /// (see [`Grant::source`]). On Linux a display is X11's, XWayland's
+    /// included; moq-video refuses one on Wayland.
     fn capture(&self) -> moq_video::capture::Source {
         match self {
-            // On Wayland a display no longer opens the desktop portal: that
-            // takes `Source::Portal` with a selection kept per share, which
-            // the Linux build does not use yet.
             Self::Display(id) => moq_video::capture::Source::Display(id.clone().map(moq_video::capture::DisplaySelection::new).unwrap_or_default()),
             Self::Window(id) => moq_video::capture::Source::Window(id.clone()),
         }
+    }
+}
+
+/// Whether a share of `source` goes through the desktop portal's picker
+/// rather than X11. Only the display with no id, which is all a Wayland
+/// session is offered (there is no list, see [`lists_sources`]), and only on
+/// Wayland with the portal built in. Wayland is told apart by
+/// `WAYLAND_DISPLAY`, the test moq-video's X11 capture uses to refuse a
+/// display: anything it would capture by X11 still goes there.
+#[cfg_attr(not(all(target_os = "linux", feature = "wayland-share")), allow(dead_code))]
+fn through_portal(source: &ShareSource, wayland: bool, portal: bool) -> bool {
+    portal && wayland && *source == ShareSource::Display(None)
+}
+
+/// The screen a share was granted by the system's picker, held for that one
+/// share. Only Wayland's portal grants one; elsewhere this holds nothing.
+///
+/// **One per share, never one per process.** moq-video keeps the portal's
+/// restore token on the selection a capture is opened with, and an open with
+/// a token restores that screen without the picker. So a reopen of the same
+/// screen mid-share (a resize, a renegotiation) passes the share's own grant
+/// and is not asked again, while anything a person asks for (Share, Change
+/// screen) starts from an empty one and gets the picker: a second share must
+/// never be handed the first one's screen unasked. Nothing is kept past the
+/// share or saved between runs.
+#[derive(Clone, Default)]
+struct Grant {
+    #[cfg(all(target_os = "linux", feature = "wayland-share"))]
+    selection: Option<moq_video::capture::portal::Selection>,
+}
+
+impl Grant {
+    /// The grant to open with: an empty one when a person asked, so the
+    /// picker comes up, else this one, so the portal may restore its screen.
+    fn for_opening(&self, opening: Opening) -> Self {
+        if opening.asks_afresh() {
+            Self::default()
+        } else {
+            self.clone()
+        }
+    }
+
+    /// The source to capture `source` from, taking this grant's selection
+    /// for the portal (made on the first open).
+    fn source(&mut self, source: &ShareSource) -> moq_video::capture::Source {
+        self.source_on(source, std::env::var_os("WAYLAND_DISPLAY").is_some())
+    }
+
+    /// [`source`](Self::source), told whether this is a Wayland session.
+    #[cfg_attr(not(all(target_os = "linux", feature = "wayland-share")), allow(unused_variables))]
+    fn source_on(&mut self, source: &ShareSource, wayland: bool) -> moq_video::capture::Source {
+        #[cfg(all(target_os = "linux", feature = "wayland-share"))]
+        if through_portal(source, wayland, true) {
+            use moq_video::capture::portal::{Kind, Selection};
+            let selection = self.selection.get_or_insert_with(|| Selection::new(Kind::Screen));
+            return moq_video::capture::Source::Portal(selection.clone());
+        }
+        source.capture()
     }
 }
 
@@ -529,44 +587,37 @@ enum Opening {
 
 impl Opening {
     /// Whether the system's picker must be shown rather than the last grant
-    /// restored. On Wayland moq-video replays the portal's restore token on
-    /// every open, which is right for a reopen and wrong for a press: with a
-    /// token in hand the portal restores the last screen without a picker, so
-    /// a person could never choose another one until the app was restarted.
+    /// restored. With the portal's restore token in hand the portal restores
+    /// the last screen without a picker, which is right for a reopen and
+    /// wrong for a press: a person could never choose another screen (see
+    /// [`Grant`]).
     fn asks_afresh(self) -> bool {
         self == Self::Asked
     }
-
-    /// Readies the capture backend for this opening. Does nothing off
-    /// Wayland's portal.
-    fn prepare(self) {
-        // moq-video keeps the portal's restore token on the selection a
-        // share passes in, not in the process, so there is no grant to
-        // forget here: a fresh selection asks afresh and a kept one
-        // restores. Choosing which one to pass is the Wayland share's work,
-        // still to do, so this has nothing to ready yet.
-        let _ = self.asks_afresh();
-    }
 }
 
-/// The capture config for a share of `source`.
-fn capture_config(source: &ShareSource) -> moq_video::capture::Config {
+/// The capture config for a share of `source`, under `grant`.
+fn capture_config(source: &ShareSource, grant: &mut Grant) -> moq_video::capture::Config {
     let mut config = moq_video::capture::Config::default();
-    config.source = source.capture();
+    config.source = grant.source(source);
     config.framerate = Some(share_rate());
     config.cursor = moq_video::capture::Cursor::Drawn;
     config
 }
 
+/// A capture just opened, with the grant it was opened under.
+type Opened = (moq_video::capture::Stream, Grant);
+
 /// A pick of another screen, opened while the current one goes on.
-type Pick = std::pin::Pin<Box<dyn std::future::Future<Output = Result<moq_video::capture::Stream, moq_video::Error>>>>;
+type Pick = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Opened, moq_video::Error>>>>;
 
 /// Puts the system's picker up for another screen. Owns its config, so the
 /// share loop can hold it across frames.
 fn pick(source: &ShareSource) -> Pick {
-    let config = capture_config(source);
-    Opening::Asked.prepare();
-    Box::pin(async move { moq_video::capture::open(&config).await })
+    // Empty, as for any opening a person asked for.
+    let mut grant = Grant::default();
+    let config = capture_config(source, &mut grant);
+    Box::pin(async move { moq_video::capture::open(&config).await.map(|stream| (stream, grant)) })
 }
 
 /// What went wrong, in words for the bar.
@@ -749,21 +800,23 @@ impl Drop for Ended {
 }
 
 /// Opens the capture, or reports why not. `None` when stopped first or refused.
+/// `held` is the share's grant so far, empty before its first open.
 async fn open(
     source: &ShareSource,
     opening: Opening,
+    held: &Grant,
     stop: &mut oneshot::Receiver<()>,
     local: &PeerStats,
     turn: u64,
-) -> Option<moq_video::capture::Stream> {
-    let config = capture_config(source);
-    opening.prepare();
+) -> Option<Opened> {
+    let mut grant = held.for_opening(opening);
+    let config = capture_config(source, &mut grant);
     // Raced against the stop: on macOS the open can sit behind the permission
     // alert, on Wayland behind the portal's picker.
     tokio::select! {
         _ = stop => None,
         opened = moq_video::capture::open(&config) => match opened {
-            Ok(stream) => Some(stream),
+            Ok(stream) => Some((stream, grant)),
             Err(error) => {
                 tracing::warn!("[share] could not open {}: {error:#}", source.key());
                 local.set_own_share_problem(turn, problem(&error, cfg!(target_os = "macos")));
@@ -800,7 +853,7 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
     // A press of Change screen before this share began is not for it.
     switches.borrow_and_update();
     let fail = |text: String| local.set_own_share_problem(turn, text);
-    let Some(mut stream) = open(&source, Opening::Asked, &mut stop, &local, turn).await else {
+    let Some((mut stream, mut grant)) = open(&source, Opening::Asked, &Grant::default(), &mut stop, &local, turn).await else {
         return;
     };
     let (width, height) = share_size(stream.width(), stream.height());
@@ -905,7 +958,7 @@ async fn share(source: ShareSource, call: Call, turn: u64, mut stop: oneshot::Re
                 move || local.share_is_current(turn)
             }),
         });
-        let outcome = pump(&source, &mut stream, &mut encoder, &mut producer, &mut config, Steering {
+        let outcome = pump(&source, (&mut stream, &mut grant), &mut encoder, &mut producer, &mut config, Steering {
             keyframe: &keyframe,
             stop: &mut stop,
             local: &local,
@@ -1047,7 +1100,7 @@ struct Stopped;
 async fn settle(
     pending: Pick,
     stop: &mut oneshot::Receiver<()>,
-) -> Result<Option<moq_video::capture::Stream>, Stopped> {
+) -> Result<Option<Opened>, Stopped> {
     tracing::info!("[share] the shared screen ended while another was being picked; waiting for the pick");
     tokio::select! {
         _ = stop => Err(Stopped),
@@ -1061,9 +1114,12 @@ async fn settle(
 ///
 /// `Ok` for an ending that is nobody's fault: a stop, or the source going away
 /// (a closed window, the system's own "stop sharing"). `Err` for a failure.
+///
+/// The capture and its grant are replaced together: after Change screen a
+/// reopen must restore the screen picked last, not the one before it.
 async fn pump(
     source: &ShareSource,
-    stream: &mut moq_video::capture::Stream,
+    (stream, grant): (&mut moq_video::capture::Stream, &mut Grant),
     encoder: &mut moq_video::encode::Encoder,
     producer: &mut super::fresh::Video,
     config: &mut moq_video::encode::Config,
@@ -1108,11 +1164,12 @@ async fn pump(
     let mut switchable = true;
     // A new capture to take over from the current one: the same source
     // reopened, or another screen picked.
-    let mut incoming: Option<moq_video::capture::Stream> = None;
+    let mut incoming: Option<Opened> = None;
     loop {
-        if let Some(fresh) = incoming.take() {
+        if let Some((fresh, held)) = incoming.take() {
             // The old capture goes here, closing its portal session.
             *stream = fresh;
+            *grant = held;
             last = None;
             let (width, height) = share_size(stream.width(), stream.height());
             if (width, height) != (config.width, config.height) {
@@ -1149,7 +1206,7 @@ async fn pump(
                 picking = None;
                 match picked {
                     Ok(fresh) => {
-                        tracing::info!("[share] switching to {}", fresh.label());
+                        tracing::info!("[share] switching to {}", fresh.0.label());
                         incoming = Some(fresh);
                     }
                     // The portal's refusal: the person closed or cancelled
@@ -1200,7 +1257,7 @@ async fn pump(
                 }
                 reopened = Some(Instant::now());
                 tracing::info!("[share] {} ended; reopening it", source.key());
-                let Some(fresh) = open(source, Opening::Reopened, stop, local, turn).await else {
+                let Some(fresh) = open(source, Opening::Reopened, grant, stop, local, turn).await else {
                     return Ok(());
                 };
                 incoming = Some(fresh);
@@ -1450,6 +1507,44 @@ mod tests {
         assert!(wish.get().is_some());
         wish.clear_if(&ShareSource::Display(None));
         assert_eq!((wish.generation(), wish.get()), (start + 2, None));
+    }
+
+    #[test]
+    fn only_wayland_s_unnamed_display_goes_through_the_portal() {
+        let main = ShareSource::Display(None);
+        assert!(through_portal(&main, true, true));
+        assert!(!through_portal(&main, false, true), "X11 captures the main display itself");
+        assert!(!through_portal(&main, true, false), "no portal built in");
+        assert!(
+            !through_portal(&ShareSource::Display(Some("x11:0".into())), true, true),
+            "an XWayland display named by id is X11's"
+        );
+        assert!(!through_portal(&ShareSource::Window("1".into()), true, true));
+    }
+
+    /// The portal's grant itself, on a build that has one: a reopen shares
+    /// the share's selection (and so its restore token), anything asked for
+    /// gets a new one.
+    #[cfg(all(target_os = "linux", feature = "wayland-share"))]
+    #[test]
+    fn a_reopen_keeps_the_share_s_grant_and_a_press_does_not() {
+        let main = ShareSource::Display(None);
+        let mut held = Grant::default();
+        let first = held.source_on(&main, true);
+        let selection = held.selection.clone().expect("made on the first open");
+        assert_eq!(first, moq_video::capture::Source::Portal(selection.clone()));
+        assert_eq!(held.source_on(&main, true), first, "made once, then kept");
+
+        let mut reopened = held.for_opening(Opening::Reopened);
+        assert_eq!(reopened.source_on(&main, true), first, "a reopen restores the same grant");
+
+        let mut asked = held.for_opening(Opening::Asked);
+        assert!(asked.selection.is_none(), "a press starts empty");
+        assert_ne!(asked.source_on(&main, true), first, "a new selection, so the picker comes up");
+
+        let mut x11 = Grant::default();
+        assert_eq!(x11.source_on(&main, false), main.capture(), "X11 is not the portal's");
+        assert!(x11.selection.is_none());
     }
 
     #[test]

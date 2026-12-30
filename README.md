@@ -485,6 +485,8 @@ generated from the merged pull requests. Downloads are on the
 To get packages without a release, use *Run workflow* on the Release workflow
 in the Actions tab: both archives are attached to that run as artifacts. A pull
 request that changes the workflow or `deploy/client/` builds them the same way.
+Those builds are not signed with the release keys: the macOS app is signed ad
+hoc and `SHA256SUMS` comes without a signature. Only a tag's run signs.
 
 The macOS app is signed with the project's own certificate, not with an Apple
 Developer ID. That keeps its camera, microphone and screen permissions across

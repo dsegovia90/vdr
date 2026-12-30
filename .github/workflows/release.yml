@@ -3,7 +3,9 @@ name: Release
 # A `v*` tag builds both packages and publishes them as a GitHub Release.
 # "Run workflow" builds them as downloadable artifacts, without a Release, and
 # so does a pull request that changes the packaging, so a tag never meets an
-# untested build.
+# untested build. Those test builds touch no release key: the macOS app is
+# signed ad hoc and the checksums are left unsigned (see the two signing
+# steps).
 on:
   push:
     tags: ['v*']
@@ -144,10 +146,14 @@ jobs:
       # same app and keeps its camera, microphone and screen grants. It is
       # self-signed: it proves "the same publisher as last time", not who that
       # is. A run without the secret (a fork) signs ad hoc instead.
+      #
+      # Only a tag's run is given it. A pull request's or "Run workflow"'s
+      # build is a test, and a test build signed with the release
+      # certificate would be one more copy macOS takes for the real app.
       - name: signing certificate
         env:
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_CERT_P12: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_CERT_P12 || '' }}
+          MACOS_CERT_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_CERT_PASSWORD || '' }}
         run: |
           if [ -z "$MACOS_CERT_P12" ]; then
             if [ -n "$LABEL" ] && [ "$GITHUB_REPOSITORY" = "dsegovia90/vdr" ]; then
@@ -250,9 +256,12 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Only a tag's run is given the key, as with the certificate above: a
+      # signed SHA256SUMS is what an installed copy accepts an update by, so
+      # none is made for a build that is not a release.
       - name: sign
         env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.UPDATE_SIGNING_KEY || '' }}
         run: |
           (cd dist && sha256sum vdr-* > SHA256SUMS && cat SHA256SUMS)
           if [ -z "$UPDATE_SIGNING_KEY" ]; then

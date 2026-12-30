@@ -242,11 +242,6 @@ focus.
     published, measured or tapped, and the canceller's held frame is
     emptied when the hush lifts, which is how a mute leaves a Bluetooth
     headset in call mode instead of flipping it.
-  - `moq-video`: its PipeWire capture dropped every DMA-BUF frame from
-    Hyprland's portal. It also replays the portal's restore token on every
-    open, so a second share silently got the first one's screen;
-    `capture::forget_screen_grant` lets `net/share.rs` ask afresh when a
-    person asks, and only then.
   - `blitz-dom`: hit-testing a node that was just removed panicked. So did a
     button mounted and unmounted within one batch of DOM changes (a call
     status flipping twice in a millisecond), when the batch ended. It also keeps
@@ -317,7 +312,18 @@ focus.
   Changing either, or the crate version, means checking the cmake line in a
   `cargo build -vv` and `nm -m` on `libggml-metal.a` again.
 - **The `wayland-share` feature is off by default** so that clippy and tests
-  need no PipeWire headers; the Linux package turns it on.
+  need no PipeWire headers; the Linux package turns it on. CI's "Linux with
+  wayland-share" job is the only place its code is linted and tested.
+- **`ashpd` is on its `async-io` backend, never `tokio`** (`awake.rs` uses it
+  directly): moq-video's `pipewire` feature asks for `async-io`, and ashpd
+  refuses to build with both. zbus keeps its `tokio` feature, and from zbus
+  5.19 the two mix: a connection made inside our runtime runs on tokio.
+- **A Wayland share holds its own portal grant** (`net/share.rs`, `Grant`):
+  moq-video keeps the portal's restore token on the `portal::Selection` a
+  capture is opened with. A reopen mid-share passes the share's selection,
+  so the portal may restore the screen without asking; Share and Change
+  screen pass a new one, so the picker comes up. Never one selection for
+  the process: a second share would silently get the first one's screen.
 
 ## Deliberate, though it looks like a bug
 
