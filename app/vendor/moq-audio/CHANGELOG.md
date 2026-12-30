@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, playback opens the output device at the sample rate it is already running at when that rate is supported, ahead of 48 and 44.1 kHz. Asking for another rate made cpal change the device's nominal rate and wait for it, which a Bluetooth headset held at its hands-free rate (its microphone open) never does: every reopen of the output failed with "Sample rate update timed out" until the microphone closed.
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.10...moq-audio-v0.22.11) - 2026-12-26
 
 ### Other
